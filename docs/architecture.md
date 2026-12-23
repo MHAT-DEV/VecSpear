@@ -334,3 +334,13 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
 42. **Scale evidence is bounded.** Multi-peer tests cover 2, 4, 8, 16 and the
     32-peer maximum on loopback with explicit attempt permits; they do not
     prove carrier-scale or multi-device behavior.
+43. **Recovery reliability is reported with sample sizes.** Thirty-round
+    matrices are bounded samples on virtual networks. Failures are listed, not
+    hidden, and no P95/P99 claim is made where the sample does not support it.
+44. **Cross-environment interoperability is not field evidence.** WSL2 <->
+    VMware Ubuntu traffic runs over the Windows host's routing. It proves
+    protocol interoperability across independent kernels, not carrier NAT
+    behavior.
+45. **Platform readiness documents are not support.** macOS and Android API
+    and lifecycle notes (ADR 0041) do not mean an adapter exists or was
+    compiled.

@@ -4,13 +4,12 @@
 core\
 **Primary implementation:** Rust\
 **Initial release target:** Direct-only MVP\
-**Status:** Round 19 complete: OS network event adapters on Windows and Linux,
-bounded fresh-ticket exchange, recovery-aware messaging with durable-storage
-boundary documented, and multi-peer scale records up to the 32-peer maximum.
-Validated on the Windows host, in WSL2, and natively in the VMware Ubuntu 26.04
-VM. Real NAT/CGNAT, carrier, Wi-Fi/mobile and multi-device field evidence remain
-blocked. See section 12 for the authoritative Adaptive Direct Connectivity
-roadmap and section 16 for the progress log.
+**Status:** Round 20 complete: 30-round recovery qualification in WSL2 and
+VMware Ubuntu, expanded Windows adapter test seams, direct WSL2 <-> VMware
+interoperability, and platform-readiness documentation. Real NAT/CGNAT,
+carrier, Wi-Fi/mobile and multi-device field evidence remain blocked. See
+section 12 for the authoritative Adaptive Direct Connectivity roadmap and
+section 16 for the progress log.
 
 ## 1. Vision
 
@@ -564,6 +563,17 @@ explicitly. Durable outbox persistence is deferred behind a documented
 sealed-store interface because VecSpear has no application-message key
 authority. Real Wi-Fi/mobile transition evidence remains blocked.
 
+Round 20 progress: reliability was qualified instead of widened. Five recovery
+scenarios ran 30 rounds each in WSL2 and VMware Ubuntu; WSL2 succeeded 150/150
+and VMware 147/150, with every failed round followed by a successful one.
+Fresh-ticket reconnect, cancellation and forced bounded recovery each passed 30
+repetitions per environment, as did the 8-peer recovery stress. Windows adapter
+coverage now includes injected interface/address notifications, deduplication,
+overflow, concurrent storms and callback-lifetime tests; a real Windows
+interface change is still not induced. WSL2 and VMware Ubuntu interoperated
+directly (1/1 per side). Punch V3 stays static (ADR 0040), and macOS/Android
+adapter requirements are documented without a support claim (ADR 0041).
+
 ### 12.5 Phase D --- Router Assistance
 
 - **R6 PCP, NAT-PMP and UPnP IGD**: explicit per-mapping consent, bounded lease
@@ -627,24 +637,25 @@ These are done foundations, not part of the new phase numbering:
 - Candidate-pair check list, group topology planning, opaque-ciphertext mailbox,
   durable identity-update log and C ABI foundation.
 
-### 12.9 Current implementation status (updated Round 18)
+### 12.9 Current implementation status (updated Round 20)
 
 | Area | Status | Honest limit |
 | --- | --- | --- |
 | Direct QUIC session | IMPLEMENTED, TESTED | Loopback and same-host LAN address only |
 | Punch V2 / V3 | IMPLEMENTED, TESTED | Same-host/WSL2/VMware namespace only; no real NAT traversal evidence |
-| Per-ACK punch scheduling | IMPLEMENTED (V2), STATIC (V3) | Loopback model improvement; V3 keeps static order after a baseline-only evaluation |
-| Session recovery | IMPLEMENTED (loopback, WSL2, VMware) | Fresh-ticket reconnect works; no transparent migration or exactly-once claim |
+| Per-ACK punch scheduling | IMPLEMENTED (V2), STATIC (V3) | V2 loopback improvement; V3 static per ADR 0040 |
+| Session recovery | IMPLEMENTED (loopback, WSL2, VMware) | 30-round qualification; no transparent migration or exactly-once claim |
 | Fresh-ticket recovery protocol | IMPLEMENTED, TESTED | Application supplies the ticket out of band; no signaling service |
 | Recovery-aware messaging | IMPLEMENTED, TESTED | At-least-once with a bounded duplicate window, not exactly once |
 | Network event interface | IMPLEMENTED (caller-supplied) | No OS interface watcher ships; automatic monitoring not claimed |
 | NAT behavior discovery | IMPLEMENTED, TESTED (mock/loopback) | No real NAT; filtering depends on server support; `MESSAGE-INTEGRITY` unverified |
 | Connectivity observability | IMPLEMENTED, TESTED | Local-only; percentiles are windowed; no external reporting |
-| Network simulation | PARTIAL | WSL2 and VMware recovery rows executed; carrier NAT still simulated only |
+| Network simulation | PARTIAL | 30-round recovery matrix in WSL2 and VMware; carrier NAT still simulated only |
 | OS network event adapters | IMPLEMENTED (Windows, Linux) | IP Helper and netlink; macOS/Android unsupported; Windows live change not induced |
 | Fresh-ticket exchange channel | IMPLEMENTED | Application-owned bounded channel; no signaling service |
 | Durable outbox | DEFERRED | Interface documented; pending delivery is memory-only |
 | Multi-peer scale | TESTED (2/4/8/16/32) | Loopback only, explicit attempt permits |
+| Platform adapter readiness | DOCUMENTED ONLY (macOS, Android) | Native APIs and lifecycle recorded; no implementation or support claim |
 | Path migration / resume | PARTIAL | Initiator-only; manager recovery added; no OS watcher; no Wi-Fi/mobile evidence |
 | Multi-candidate engine | IMPLEMENTED (bounded racing) | One adopted session per node |
 | IPv6-first selection | IMPLEMENTED | Family planning and bounded fallback; no dual-stack field evidence |
@@ -907,6 +918,63 @@ Implementation order: this plan, OS adapters, two-peer lifecycle harness,
 ticket exchange API, durability investigation, stress matrix, security/docs,
 verification, commit.
 
+### 12.15 Round 20 plan --- Reliability qualification and platform hardening
+
+Round 20 continues from af7f629. It qualifies Round 19's reliability claims
+with repeated trials and hardens platform boundaries instead of adding a new
+protocol.
+
+Dependencies: Round 17 typed recovery, Round 18 fresh-ticket recovery and
+messaging continuity, Round 19 OS adapters and scale records, WSL2 and the
+VMware Ubuntu 26.04 VM.
+
+Workstreams and acceptance criteria:
+
+- **A (P0) --- recovery reliability qualification.** Extend the Linux labs to
+  at least 30 independent trials per critical scenario where practical:
+  one-sided renumber, both-sided renumber, temporary filter, repeated filter,
+  lossy/delayed path, concurrent multi-peer recovery, fresh-ticket plus
+  simultaneous recovery, and cancellation/stale-generation races. Report per
+  environment: attempts, successes, failures with reasons, recovery latency
+  distribution, timeouts/retries, probes, bytes, duplicate suppression and
+  acknowledgement results. Do not hide failed trials. Small samples get no P95
+  or P99 claim.
+- **B (P1) --- Windows adapter qualification.** Exercise initial seeding,
+  interface and address notifications, deduplication, callback lifetime and
+  Drop, resync after missed events, concurrent storms, overflow and shutdown
+  races through safe seams or injected notifications. Never disable host
+  interfaces, change routes or edit the firewall to induce an event. Keep
+  injected evidence separate from real interface-change evidence.
+- **C (P1) --- cross-environment interoperability.** Inspect WSL2 and VMware
+  routes/NAT first. If routing permits, test ticket exchange, authenticated
+  connect, recovery and messaging between independent processes. Otherwise
+  record the exact limitation. Never blame VecSpear for infrastructure
+  routing, and never modify host networking without authorization.
+- **D (P2) --- Punch V3 adaptive scheduling.** Establish which ACK/probe
+  evidence is authenticated, ensure only verified evidence can move scheduler
+  state, preserve V3 format, signature semantics, verification and probe
+  budgets, and compare static vs adaptive under delayed/lossy/reordered
+  scenarios. Keep V3 static if the evidence is insufficient.
+- **E (P2) --- platform readiness.** Document macOS and Android native APIs,
+  lifecycle constraints and the platform-neutral contract. Add compile checks
+  only where targets and dependencies already exist. Interface definitions or
+  cross-compilation are not support claims.
+- **F --- persistence and messaging guarantees.** Keep payload persistence
+  application-owned. Ensure `DurableResumeStore` documentation covers
+  application encryption, atomic storage and corruption, retention/deletion,
+  restart behavior, at-least-once delivery and the bounded duplicate window.
+  No VecSpear-generated key, no exactly-once claim.
+
+Non-negotiable: direct P2P application payloads only; QUIC-first; no relay,
+TURN or proxy forwarding; no silent downgrade; Punch V2/V3 compatibility;
+identity-generation, replay and revocation checks preserved; typed errors,
+bounded resources and cancellation safety; no homemade cryptography; no
+unsupported NAT or platform claims.
+
+Implementation order: this plan, git synchronization, Windows adapter seams
+and tests, recovery trial matrix, cross-environment routing probe, V3 evidence,
+platform readiness docs, persistence docs, verification, commit.
+
 ## 12A. Legacy product phase plan (superseded; retained for history)
 
 ### Phase 0 --- Repository and Architecture Foundation
@@ -1075,15 +1143,17 @@ acceptance criteria have been tested and evidenced.**
 
 ## 16. Implementation Progress
 
-**Current status (Round 19):** Phase A is implemented. Phase B has coordinated
+**Current status (Round 20):** Phase A is implemented. Phase B has coordinated
 racing, generation-safe adoption, bounded pair scheduling and per-ACK V2
-scheduling. Phase C now has OS network event adapters for Windows and Linux,
+scheduling. Phase C has OS network event adapters for Windows and Linux,
 bounded fresh-ticket exchange, recovery-aware reliable messaging and scale
-records up to 32 loopback peers. One shared `NodeIdentity` serves all peers.
-Punch V3 remains static. Durable outbox persistence is deferred behind a
-documented sealed-store interface. Real NAT/CGNAT, carrier, Wi-Fi/mobile and
-multi-device field evidence remain blocked. OpenMLS group encryption remains
-blocked. The detailed round-by-round log follows.
+records up to 32 loopback peers. Round 20 qualified recovery with 30-round
+matrices in WSL2 and VMware Ubuntu and proved direct WSL2 <-> VM
+interoperability. One shared `NodeIdentity` serves all peers. Punch V3 remains
+static. Durable outbox persistence is deferred behind a documented sealed-store
+interface. Real NAT/CGNAT, carrier, Wi-Fi/mobile and multi-device field evidence
+remain blocked. OpenMLS group encryption remains blocked. The detailed
+round-by-round log follows.
 
 ### Session 2026-12-22 - Phase 0 complete, Phase 1 PoC implemented
 
@@ -2604,3 +2674,73 @@ Explicitly not done:
 
 Round 19 adds real OS awareness and bounded scale evidence without weakening
 the direct-only data plane or claiming exactly-once delivery.
+
+### Session 2026-12-23 (twenty-fifth session) --- Reliability qualification and platform hardening (round 20)
+
+Git state: local main was af7f629, origin/main was e6e75f5. `git fetch origin`
+showed no remote changes, then af7f629 was pushed to main. The Round 19 commit
+is now on origin. Round 20 continued from it.
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: exit 0.
+- Windows host: 876 passed, 0 failed, 3 ignored.
+- WSL2 Ubuntu 26.04 netns: 861 passed, 0 failed, 3 ignored.
+- VMware Ubuntu 26.04 VM: 861 passed, 0 failed, 3 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`:
+  exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+- License check: passed (`MIT OR Apache-2.0` unchanged).
+- 30-round recovery matrix: WSL2 150/150 attempts, VMware 147/150 (one
+  `quic_connect_timeout`, two `punch_timeout`, each followed by recovery).
+- 30 repetitions each of fresh-ticket reconnect, cancellation, forced bounded
+  recovery and 8-peer recovery: 30/30 in both Linux environments.
+- Cross-environment WSL2 <-> VMware Ubuntu session: 1/1 per side,
+  authenticated, two acknowledged messages.
+- 16- and 32-peer records: passed in both Linux environments (single explicit
+  runs, plus 32-peer on the host).
+
+Workstream status:
+- A --- recovery reliability qualification: **PARTIAL**. Five network
+  scenarios ran 30 rounds per environment, plus 30 repetitions of the key
+  manager tests and multi-peer recovery. A dedicated stale-generation adoption
+  race and 30-round 16/32-peer samples remain unproven.
+- B --- Windows adapter qualification: **IMPLEMENTED**. Injected-notification
+  tests cover seeding, interface/address updates, dedup, overflow, concurrent
+  storm, callback lifetime, repeated Drop and typed errors; live registration
+  and resync run against the OS. A real interface change is not induced.
+- C --- cross-environment interoperability: **IMPLEMENTED**. WSL2 reached the
+  VMware VM through the host route; authenticated session and acknowledged
+  messages succeeded both ways. No host networking was changed.
+- D --- Punch V3 adaptive scheduling: **DEFERRED**. V3 stays static; ADR 0040
+  records the authenticated-evidence analysis and the missing benchmark.
+- E --- platform readiness: **IMPLEMENTED (documentation only)**. ADR 0041
+  records macOS `NWPathMonitor`/`getifaddrs`/SystemConfiguration and Android
+  `ConnectivityManager.NetworkCallback`/`ACCESS_NETWORK_STATE` requirements and
+  lifecycle constraints. No target or SDK exists here, so no compile check and
+  no support claim.
+- F --- persistence and messaging guarantees: **IMPLEMENTED (review)**.
+  `DurableResumeStore`/ADR 0037 keep storage application-owned and encrypted;
+  the at-least-once and bounded-duplicate guarantee is unchanged.
+
+Completed:
+- [x] Round 19 push before new work.
+- [x] 30-round recovery matrix in both Linux environments with counters.
+- [x] 30 repetitions of fresh-ticket, cancellation, forced recovery and
+      8-peer recovery.
+- [x] Windows adapter injected-notification test seams.
+- [x] WSL2 <-> VMware Ubuntu authenticated interoperability.
+- [x] ADR 0040 (V3 static) and ADR 0041 (macOS/Android readiness).
+
+Explicitly not done:
+- No real Windows interface-change induction (would modify host networking).
+- No dedicated stale-generation adoption race at 30 repetitions.
+- No 30-round samples for 16/32 peers.
+- No cross-environment recovery rounds, only one session.
+- No macOS or Android adapter or compile check.
+- No durable outbox implementation.
+- No Wi-Fi/mobile, carrier CGNAT or multi-device field evidence.
+- Punch V3 remains static.
+
+Round 20 hardens and measures the existing direct-only system; it adds no
+relay, downgrade or exactly-once claim.

@@ -246,6 +246,10 @@ impl WindowsNetworkWatcher {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
+        // Hold the state lock across the snapshot and replacement so a
+        // callback cannot slip an update between them. Callbacks only take this
+        // same mutex and never block on I/O, so there is no lock inversion.
+        let mut state = self.shared.lock();
         let mut interfaces = BTreeMap::new();
         // SAFETY: table is null-initialized and freed below on success.
         let mut interface_table: *mut windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_TABLE =
@@ -293,7 +297,6 @@ impl WindowsNetworkWatcher {
             }
         }
 
-        let mut state = self.shared.lock();
         state.queue.clear();
         state.overflow = false;
         state.dropped = 0;
@@ -459,5 +462,85 @@ mod tests {
             Err(NetworkEventError::PermissionDenied)
         );
         assert_eq!(watcher.resync(), Err(NetworkEventError::PermissionDenied));
+    }
+
+    fn watcher_for_tests() -> WindowsNetworkWatcher {
+        WindowsNetworkWatcher::failed(NetworkEventError::PermissionDenied)
+    }
+
+    #[test]
+    fn initial_state_is_seeded_without_emitting() {
+        let watcher = watcher_for_tests();
+        let shared = Arc::clone(&watcher.shared);
+        shared.on_interface(7, true, true);
+        shared.on_address(7, "10.0.0.7".parse().unwrap(), true, true);
+        let state = shared.lock();
+        assert_eq!(state.interfaces.get(&7), Some(&true));
+        assert!(state.addresses.contains(&(7, "10.0.0.7".parse().unwrap())));
+        assert!(state.queue.is_empty());
+    }
+
+    #[test]
+    fn notifications_are_deduplicated() {
+        let watcher = watcher_for_tests();
+        let shared = Arc::clone(&watcher.shared);
+        shared.on_interface(7, true, false);
+        shared.on_interface(7, true, false);
+        shared.on_address(7, "10.0.0.7".parse().unwrap(), true, false);
+        shared.on_address(7, "10.0.0.7".parse().unwrap(), true, false);
+        let mut state = shared.lock();
+        assert_eq!(state.queue.len(), 2);
+        assert!(state.counters.deduplicated >= 2);
+        assert!(matches!(
+            state.queue.pop_front(),
+            Some(NetworkEvent::InterfaceUp { index: 7 })
+        ));
+    }
+
+    #[test]
+    fn overflow_is_bounded_and_requires_resync() {
+        let watcher = watcher_for_tests();
+        let shared = Arc::clone(&watcher.shared);
+        for index in 0..=(DEFAULT_QUEUE_CAPACITY as u32) {
+            shared.on_interface(index, true, false);
+        }
+        let state = shared.lock();
+        assert!(state.overflow);
+        assert!(state.queue.len() <= DEFAULT_QUEUE_CAPACITY);
+        assert!(state.counters.lost_events >= 1);
+    }
+
+    #[test]
+    fn concurrent_storm_stays_bounded() {
+        let watcher = watcher_for_tests();
+        let shared = Arc::clone(&watcher.shared);
+        let mut threads = Vec::new();
+        for thread in 0..4u32 {
+            let shared = Arc::clone(&shared);
+            threads.push(std::thread::spawn(move || {
+                for step in 0..100u32 {
+                    let index = thread * 100 + step;
+                    shared.on_interface(index, step % 2 == 0, false);
+                    shared.on_address(index, "10.1.2.3".parse().unwrap(), true, false);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("storm thread");
+        }
+        let state = shared.lock();
+        assert!(state.queue.len() <= DEFAULT_QUEUE_CAPACITY);
+        assert!(state.interfaces.len() <= 400);
+    }
+
+    #[test]
+    fn repeated_open_and_drop_keeps_callback_context_valid() {
+        for _ in 0..16 {
+            match WindowsNetworkWatcher::open() {
+                Ok(watcher) => drop(watcher),
+                Err(NetworkEventError::PermissionDenied) => return,
+                Err(error) => panic!("open: {error}"),
+            }
+        }
     }
 }

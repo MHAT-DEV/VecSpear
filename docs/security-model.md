@@ -86,6 +86,8 @@ Last updated: 2026-12-23 (Round 16).
 | T43 | An event storm exhausts memory or hides a real change | deduplication by interface/address, bounded queue, overflow clears stale events and requires explicit resync; counters carry no addresses | implemented, tested |
 | T44 | A stale or foreign ticket enters through the application channel | the exchange is only a bounded handoff; the ticket book re-verifies identity, expiry, generation and single-use nonce before use | implemented, tested |
 | T45 | Pending payloads leak through persistence | no persistence is implemented; the documented `DurableResumeStore` contract requires application-owned encryption, authentication and atomic writes | deferred by design; no plaintext write path exists |
+| T46 | A callback outlives its adapter or races shutdown | registrations are cancelled before the callback context is released; callback state is Arc-backed and mutex-guarded; repeated open/drop is tested | implemented; Windows Drop repetition tested |
+| T47 | A restart silently duplicates or loses pending messages | no persistence ships; without a store pending state is lost and never reported delivered; with a future store ids and ack state must be restored | deferred by design; bounded dedup remains, exactly-once not claimed |
 
 ## 4. Assumptions
 

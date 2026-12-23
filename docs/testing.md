@@ -824,3 +824,24 @@ Not covered by an automated test: a live Windows interface change. The adapter
 registers and resyncs against the real OS, but inducing an interface change
 would modify the host's networking, so the notification callback path is only
 structurally exercised there. Linux has the live veth test.
+
+## 11. Round 20 reliability qualification
+
+- Windows adapter: injected-notification tests for initial seeding, interface
+  and address changes, deduplication, overflow, a four-thread concurrent storm,
+  repeated open/drop callback lifetime and typed failure/resync. No host
+  interface was disabled or reconfigured.
+- Recovery trial matrix: five two-peers scenarios with 30 rounds each in WSL2
+  and VMware Ubuntu. WSL2: 150/150 rounds succeeded. VMware: 147/150 (one
+  `quic_connect_timeout`, two `punch_timeout`), each followed by a successful
+  round. Results and counters are in `docs/linux-lab.md`.
+- Repeated manager tests: 30 runs each of fresh-ticket reconnect, cancellation,
+  forced bounded recovery and 8-peer recovery in both Linux environments; all
+  passed (30/30 each).
+- Cross-environment: WSL2 <-> VMware Ubuntu authenticated session and
+  acknowledged messages, 1/1 per side.
+- Punch V3: static only; ADR 0040 records why no adaptive path was added.
+
+These are bounded sample sizes on virtual networks. No P95/P99 claim is made
+for the 30-round matrix beyond the reported nearest-rank values, and none of it
+is carrier NAT evidence.

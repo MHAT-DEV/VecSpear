@@ -1095,8 +1095,8 @@ Round 19 adds OS adapters:
 
 `PathEventPump` composes a source with the current socket addresses and yields
 `PathEvent` values for `PeerManager::note_path_event`. macOS and Android have no
-adapter and report `Unsupported`; they are not claimed to monitor
-automatically.
+adapter and report `Unsupported`; their native API and lifecycle requirements
+are recorded in ADR 0041, which is not a support claim.
 
 ### 11.3 Reliable messaging across recovery
 

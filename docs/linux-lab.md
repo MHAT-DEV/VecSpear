@@ -335,3 +335,70 @@ round.
 - No live Windows interface-change induction.
 - macOS and Android have no network event adapter.
 - Durable outbox persistence is not implemented.
+
+## Round 20: reliability qualification
+
+### 30-round recovery matrix
+
+Five two-peers scenarios, 30 recovery rounds each, 300 ms between rounds.
+Each round rebinds and re-exchanges fresh tickets through the shared directory.
+
+| Scenario | VMware successes/attempts | WSL2 successes/attempts | VMware P50/P95 ms | WSL2 P50/P95 ms |
+| --- | --- | --- | --- | --- |
+| `recovery_renumber_client` | 29/30 | 30/30 | 59 / 61 | 84 / 87 |
+| `recovery_renumber_both` | 29/30 | 30/30 | 59 / 74 | 84 / 86 |
+| `recovery_temporary_filter` | 30/30 | 30/30 | 59 / 65 | 84 / 104 |
+| `recovery_filter_repeated` | 29/30 | 30/30 | 59 / 65 | 83 / 117 |
+| `recovery_lossy_path` | 30/30 | 30/30 | 206 / 1137 | 197 / 473 |
+| **Total** | **147/150** | **150/150** | | |
+
+VMware failures were one `quic_connect_timeout` and two `punch_timeout`
+rounds. WSL2 had no failed rounds. A failed round is followed by a successful
+round in the same scenario; no scenario ended without recovery. These are
+nearest-rank P95 values over 30 samples, not a claim about tail behavior.
+
+### Counters for `recovery_renumber_both`, 30 rounds
+
+Parsed from the per-attempt JSONL records:
+
+| Environment / role | Attempts | Success | Probes sent | Probes recv | Punch ACKs | Bytes sent | Bytes recv (new) | App ACKs sent | Duplicates suppressed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| VMware dial | 30 | 29 | 89 | 32 | 29 | 4912 | 172 | 58 | 56 |
+| VMware listen | 29 | 28 | 61 | 55 | 28 | 4854 | 168 | 56 | 54 |
+| WSL2 dial | 30 | 30 | 60 | 30 | 29 | 5080 | 172 | 60 | 58 |
+| WSL2 listen | 30 | 30 | 30 | 58 | 30 | 5200 | 168 | 60 | 58 |
+
+"Bytes recv (new)" counts only first deliveries. Every later round reuses the
+same stable ids and is suppressed by the bounded dedup window, which is why
+the number stays at the first round's two messages while duplicate suppression
+grows. This is at-least-once delivery with a bounded window, not exactly once.
+
+### Repeated focused tests
+
+Thirty repetitions each, in both Linux environments:
+
+| Test | VMware | WSL2 |
+| --- | --- | --- |
+| `fresh_ticket_recovery_reconnects_and_rejects_bad_tickets` | 30/30 | 30/30 |
+| `recovery_is_cancelled_and_never_overwrites_cancellation` | 30/30 | 30/30 |
+| `forced_recovery_is_typed_and_bounded` | 30/30 | 30/30 |
+| `eight_peer_recovery_stays_bounded` | 30/30 | 30/30 |
+
+The 16-peer and 32-peer records also passed once per environment (VMware 1.99 s
+and 3.84 s; WSL2 2.75 s and 5.55 s in the Round 19 run). They are explicit
+resource-heavy records, not 30-round samples.
+
+### Cross-environment interoperability
+
+WSL2 (`10.1.15.105/24`) reaches the VMware Ubuntu VM (`192.168.187.131`)
+through the Windows host's routing. Independent two-peers processes exchanged
+tickets through separate directories copied by the orchestrator:
+
+- WSL2 dial: 1/1 success, authenticated peer, two acknowledged messages.
+- VMware listen: 1/1 success, same session id, two messages received and two
+  ACKs sent.
+
+This proves protocol and authentication interoperability across independent
+kernels. It is not carrier NAT evidence. Windows host <-> VM was already tested
+in Round 18. A cross-environment *recovery* run was not executed: the ticket
+exchange is manual and each attempt would need orchestrated file copies.

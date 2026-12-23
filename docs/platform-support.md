@@ -114,15 +114,26 @@ untested/unsupported as listed. Encrypted production storage on Linux remains
   scenarios. Their timings are not directly comparable.
 - Windows host <-> Ubuntu VM direct sessions were tested with independently
   running processes and exchanged tickets over VMware NAT (`192.168.187.1` to
-  `192.168.187.131`): both peers authenticated and exchanged messages. WSL2 <->
-  VM was not tested because this WSL instance falls back to `VirtioProxy`
-  networking.
+  `192.168.187.131`): both peers authenticated and exchanged messages.
 - `NetworkEvent` is a platform-neutral interface. Round 19 adds Windows and
   Linux OS adapters; macOS and Android have no adapter and return
   `Unsupported`. Applications can still supply events through
   `ManualNetworkSource`.
 - Punch V3 keeps static target order. Only V2 uses the per-ACK attempt
   scheduler.
+
+### Round 20 platform notes
+
+- WSL2 <-> VMware Ubuntu interoperability was tested: WSL is `10.1.15.105/24`
+  and reaches the VM through the Windows host's routing. Independent processes
+  exchanged tickets, authenticated, and exchanged acknowledged messages 1/1 on
+  each side. This is a private virtual network, not carrier NAT.
+- Windows adapter coverage now includes injected-notification tests for seeding,
+  interface/address updates, deduplication, overflow, concurrent storms,
+  callback lifetime and repeated Drop. A real Windows interface change is still
+  not induced, because that would modify host networking.
+- macOS and Android adapter requirements are documented in ADR 0041; neither
+  is implemented or claimed.
 
 ## Related documents
 

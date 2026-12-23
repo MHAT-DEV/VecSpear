@@ -36,9 +36,17 @@ COMMON=(--bind 0.0.0.0:0 --dir "$TICKET_DIR" --attempts "$ATTEMPTS" --recovery
     --attempt-delay-ms "$DELAY_MS" --messages 2 --punch-secs 3
     --connect-secs 5 --handshake-secs 5 --wait-secs 20)
 
+CLIENT_CMD="$BIN --role dial ${COMMON[*]}"
+SERVER_CMD="$BIN --role listen ${COMMON[*]}"
+if [[ -n "${VS_JSON_OUT:-}" ]]; then
+    mkdir -p "$VS_JSON_OUT"
+    CLIENT_CMD+=" --json-out $VS_JSON_OUT/dial.jsonl"
+    SERVER_CMD+=" --json-out $VS_JSON_OUT/listen.jsonl"
+fi
+
 # The route address is resolved inside each network namespace, where run.sh
 # exports VS_CLIENT_IP / VS_SERVER_IP. The probe picks the current source
 # address, so it follows a mid-run renumber. Keep the dollar signs literal.
 exec bash "$SCRIPT_DIR/run.sh" "$SCENARIO" \
-    "$BIN --role dial ${COMMON[*]} --advertise-route \$VS_SERVER_IP" \
-    "$BIN --role listen ${COMMON[*]} --advertise-route \$VS_CLIENT_IP"
+    "$CLIENT_CMD --advertise-route \$VS_SERVER_IP" \
+    "$SERVER_CMD --advertise-route \$VS_CLIENT_IP"

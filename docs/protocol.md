@@ -235,3 +235,8 @@ It does **not** provide exactly-once delivery. A duplicate older than the dedup
 window can be delivered again, the outbox is in memory only, and an
 acknowledgement proves the remote application-level layer accepted the id, not
 that a user processed the content.
+
+Persistence of pending messages is application-owned: VecSpear ships no
+plaintext outbox file and generates no storage key. `DurableResumeStore`
+documents the required sealed, atomic, corruption-detecting storage contract
+(ADR 0037).
