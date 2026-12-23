@@ -821,7 +821,11 @@ impl Node {
     /// reached from the local socket family is dropped instead of producing a
     /// send error every round. An empty list is a typed error, never a silent
     /// fallback to an unvalidated address.
-    fn punch_targets(&self, peer: &VerifiedTicket) -> Result<Vec<SocketAddr>, NodeError> {
+    fn punch_targets(
+        &self,
+        peer: &VerifiedTicket,
+        lane: Option<(usize, usize)>,
+    ) -> Result<Vec<SocketAddr>, NodeError> {
         let checklist =
             CheckList::build(self.candidates(), peer.candidates(), &PairPolicy::default())
                 .map_err(|error| {
@@ -836,6 +840,19 @@ impl Node {
         if targets.is_empty() {
             return Err(NodeError::NoCandidates {
                 diagnostics: vec!["no candidate pair fits the local socket".into()],
+            });
+        }
+        let targets = match lane {
+            Some((lane, lanes)) if lanes > 1 => targets
+                .into_iter()
+                .skip(lane)
+                .step_by(lanes)
+                .collect::<Vec<_>>(),
+            _ => targets,
+        };
+        if targets.is_empty() {
+            return Err(NodeError::NoCandidates {
+                diagnostics: vec!["race lane had no candidate pair".into()],
             });
         }
         Ok(targets)
@@ -931,7 +948,29 @@ impl Node {
     /// probe, acknowledgement and completion counters), or
     /// [`NodeError::Transport`] when QUIC or authentication fails, including
     /// typed timeouts. There is no relay fallback.
-    pub async fn connect(mut self, peer_ticket: &Ticket) -> Result<PeerSession, NodeError> {
+    pub async fn connect(self, peer_ticket: &Ticket) -> Result<PeerSession, NodeError> {
+        self.connect_inner(peer_ticket, None).await
+    }
+
+    /// Dial using only one lane of the ordered pair targets.
+    ///
+    /// The lane is a subset of the same validated target list, so it cannot
+    /// introduce an address the peer did not advertise.
+    pub(crate) async fn connect_lane(
+        self,
+        peer_ticket: &Ticket,
+        lane: usize,
+        lanes: usize,
+    ) -> Result<PeerSession, NodeError> {
+        self.connect_inner(peer_ticket, Some((lane, lanes.max(1))))
+            .await
+    }
+
+    async fn connect_inner(
+        mut self,
+        peer_ticket: &Ticket,
+        lane: Option<(usize, usize)>,
+    ) -> Result<PeerSession, NodeError> {
         let started = Instant::now();
         let local_device_id = self.device_id();
         let identity_generation = self.config.identity_generation;
@@ -950,7 +989,7 @@ impl Node {
         };
         let socket = self.socket.take().ok_or(NodeError::SocketConsumed)?;
         let cookie = punch_cookie(&self.verified, &peer);
-        let targets = self.punch_targets(&peer)?;
+        let targets = self.punch_targets(&peer, lane)?;
         let punch = self.punch_peer(&socket, &targets, cookie, &peer).await?;
 
         let std_socket = socket.into_std()?;
@@ -1063,7 +1102,7 @@ impl Node {
         };
         let socket = self.socket.take().ok_or(NodeError::SocketConsumed)?;
         let cookie = punch_cookie(&self.verified, &peer);
-        let targets = self.punch_targets(&peer)?;
+        let targets = self.punch_targets(&peer, None)?;
         let punch = self.punch_peer(&socket, &targets, cookie, &peer).await?;
 
         let std_socket = socket.into_std()?;

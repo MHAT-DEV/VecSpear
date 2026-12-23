@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 use vecspear_connectivity::candidate::CandidatePolicy;
 use vecspear_connectivity::nat::{Confidence, NatFiltering, NatMapping, NatProfile};
@@ -28,7 +28,7 @@ use vecspear_connectivity::observability::{
 use vecspear_connectivity::punch::{PunchConfig, PunchWire};
 use vecspear_connectivity::strategy::{
     decide, plan_families, profile_status, AdaptiveStrategyConfig, FamilyPreference, FamilyReason,
-    ProfileStatus, StrategyDecision, StrategyEvidence, StrategyReason,
+    FamilySelection, ProfileStatus, StrategyDecision, StrategyEvidence, StrategyReason,
 };
 use vecspear_connectivity::ticket::{unix_now, Ticket, VerifiedTicket};
 use vecspear_identity::DeviceId;
@@ -77,6 +77,10 @@ pub const DEFAULT_PEER_EVENTS: usize = 32;
 pub const MIN_PEER_EVENTS: usize = 8;
 /// Largest retained events per peer.
 pub const MAX_PEER_EVENTS: usize = 256;
+/// Default number of racing family lanes.
+pub const DEFAULT_RACE_LANES: usize = 2;
+/// Hard maximum racing family lanes.
+pub const MAX_RACE_LANES: usize = 4;
 
 /// Role of one managed peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -192,6 +196,14 @@ pub struct PeerManagerConfig {
     pub ipv4_bind_ip: Option<Ipv4Addr>,
     /// IPv6 bind address for attempts. `None` binds the unspecified address.
     pub ipv6_bind_ip: Option<Ipv6Addr>,
+    /// Race address-family lanes concurrently for dial attempts.
+    ///
+    /// Off by default. When on, each planned family gets its own bounded
+    /// `Node`/socket and the first authenticated session wins. Accept mode and
+    /// single-family plans stay sequential.
+    pub race_families: bool,
+    /// Maximum racing lanes when `race_families` is on.
+    pub max_race_lanes: usize,
 }
 
 impl Default for PeerManagerConfig {
@@ -217,6 +229,8 @@ impl Default for PeerManagerConfig {
             observability: ObservabilityConfig::default(),
             ipv4_bind_ip: None,
             ipv6_bind_ip: None,
+            race_families: false,
+            max_race_lanes: DEFAULT_RACE_LANES,
         }
     }
 }
@@ -259,6 +273,9 @@ impl PeerManagerConfig {
         }
         if self.latency_samples == 0 || self.latency_samples > 2048 {
             return Err("latency samples out of bounds");
+        }
+        if self.max_race_lanes == 0 || self.max_race_lanes > MAX_RACE_LANES {
+            return Err("race lanes out of bounds");
         }
         self.strategy.validate()?;
         self.candidate_policy
@@ -361,6 +378,13 @@ pub enum PeerState {
         /// Address family currently attempted.
         family: AddressFamily,
     },
+    /// Several family lanes are racing for this peer.
+    Racing {
+        /// Attempt number, 1-based.
+        attempt: u8,
+        /// Number of lanes started.
+        lanes: u8,
+    },
     /// A direct session is established and owned by the peer actor.
     Connected {
         /// Selected family.
@@ -398,6 +422,7 @@ impl PeerState {
         match self {
             Self::Registered => "registered",
             Self::Connecting { .. } => "connecting",
+            Self::Racing { .. } => "racing",
             Self::Connected { .. } => "connected",
             Self::Reconnecting { .. } => "reconnecting",
             Self::Failed { .. } => "failed",
@@ -439,7 +464,8 @@ pub enum PeerEvent {
         attempt: u8,
         /// Family.
         family: AddressFamily,
-        /// Whether a session was established.
+        /// Whether this lane authenticated a session. A successful lane can
+        /// still lose the race; adoption is reported by `SessionEstablished`.
         success: bool,
         /// Duration.
         duration_ms: u64,
@@ -471,6 +497,38 @@ pub enum PeerEvent {
         attempt: u8,
         /// Delay.
         delay_ms: u64,
+    },
+    /// Racing lanes started for one attempt.
+    RaceStarted {
+        /// Attempt number.
+        attempt: u8,
+        /// Lanes started.
+        lanes: u8,
+    },
+    /// One racing lane lost.
+    RaceLost {
+        /// Family of the losing lane.
+        family: AddressFamily,
+        /// Failure class, or `None` when the lane had authenticated a session
+        /// that was then discarded because another lane won.
+        class: Option<FailureClass>,
+        /// Lane duration.
+        duration_ms: u64,
+    },
+    /// Racing finished with one adopted session.
+    RaceFinished {
+        /// Winning family.
+        winner: AddressFamily,
+        /// Losing lanes, including lanes that failed and lanes aborted after
+        /// the winner.
+        losers: u8,
+        /// Race duration.
+        duration_ms: u64,
+    },
+    /// A completed attempt belonged to an older generation and was closed.
+    StaleAttemptDiscarded {
+        /// Family of the discarded attempt.
+        family: AddressFamily,
     },
     /// Cancelled by the caller.
     Cancelled,
@@ -659,6 +717,7 @@ impl PeerCounters {
 #[derive(Debug)]
 struct PeerRuntime {
     state: PeerState,
+    generation: u64,
     counters: PeerCounters,
     strategy: Option<StrategySnapshot>,
     events: VecDeque<PeerEventRecord>,
@@ -672,6 +731,7 @@ impl PeerRuntime {
     fn new(config: &PeerManagerConfig) -> Self {
         Self {
             state: PeerState::Registered,
+            generation: 0,
             counters: PeerCounters::new(config.latency_samples),
             strategy: None,
             events: VecDeque::new(),
@@ -883,12 +943,13 @@ impl PeerManager {
         }
         let slot = self.slot(peer_id)?;
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        {
+        let generation = {
             let mut runtime = slot.lock();
             if runtime.command.is_some()
                 || matches!(
                     runtime.state,
                     PeerState::Connecting { .. }
+                        | PeerState::Racing { .. }
                         | PeerState::Connected { .. }
                         | PeerState::Reconnecting { .. }
                 )
@@ -908,17 +969,21 @@ impl PeerManager {
                 }
             }
             runtime.cancel = Some(cancel_tx);
+            runtime.generation = runtime.generation.wrapping_add(1);
+            let generation = runtime.generation;
             let family = if slot.verified.candidates().iter().any(|c| c.addr.is_ipv6()) {
                 AddressFamily::Ipv6
             } else {
                 AddressFamily::Ipv4
             };
             runtime.state = PeerState::Connecting { attempt: 1, family };
-        }
+            generation
+        };
         let task = tokio::spawn(run_peer(
             Arc::clone(&self.inner),
             Arc::clone(&slot),
             cancel_rx,
+            generation,
         ));
         slot.lock().task = Some(task);
         Ok(())
@@ -1061,7 +1126,9 @@ impl PeerManager {
             .filter(|peer| {
                 matches!(
                     peer.state,
-                    PeerState::Connecting { .. } | PeerState::Reconnecting { .. }
+                    PeerState::Connecting { .. }
+                        | PeerState::Racing { .. }
+                        | PeerState::Reconnecting { .. }
                 )
             })
             .count();
@@ -1153,6 +1220,7 @@ impl PeerManager {
     async fn stop_slot(&self, slot: &Arc<PeerSlot>, final_state: PeerState) {
         let (cancel, mut task, mut actor, command) = {
             let mut runtime = slot.lock();
+            runtime.generation = runtime.generation.wrapping_add(1);
             (
                 runtime.cancel.take(),
                 runtime.task.take(),
@@ -1296,9 +1364,22 @@ fn record_attempt_started(
     attempt: u8,
     family: AddressFamily,
     strategy: &StrategyDecision,
-) {
+    racing_lanes: Option<u8>,
+    generation: u64,
+) -> bool {
     let mut runtime = slot.lock();
-    runtime.state = PeerState::Connecting { attempt, family };
+    if runtime.generation != generation
+        || !matches!(
+            runtime.state,
+            PeerState::Connecting { .. } | PeerState::Racing { .. }
+        )
+    {
+        return false;
+    }
+    runtime.state = match racing_lanes {
+        Some(lanes) => PeerState::Racing { attempt, lanes },
+        None => PeerState::Connecting { attempt, family },
+    };
     runtime.counters.attempts = runtime.counters.attempts.saturating_add(1);
     match family {
         AddressFamily::Ipv4 => {
@@ -1340,6 +1421,7 @@ fn record_attempt_started(
     );
     let mut aggregate = inner.aggregate();
     aggregate.attempts = aggregate.attempts.saturating_add(1);
+    true
 }
 
 fn record_attempt_finished(
@@ -1353,29 +1435,15 @@ fn record_attempt_finished(
     let mut runtime = slot.lock();
     runtime.counters.latency.record(duration);
     let class = outcome.err();
-    match class {
-        Some(_) => {
-            runtime.counters.failures = runtime.counters.failures.saturating_add(1);
-            let mut aggregate = inner.aggregate();
+    if class.is_some() {
+        runtime.counters.failures = runtime.counters.failures.saturating_add(1);
+    }
+    {
+        let mut aggregate = inner.aggregate();
+        if class.is_some() {
             aggregate.failures = aggregate.failures.saturating_add(1);
-            aggregate.latency.record(duration);
         }
-        None => {
-            runtime.counters.successes = runtime.counters.successes.saturating_add(1);
-            match family {
-                AddressFamily::Ipv4 => {
-                    runtime.counters.ipv4_successes =
-                        runtime.counters.ipv4_successes.saturating_add(1)
-                }
-                AddressFamily::Ipv6 => {
-                    runtime.counters.ipv6_successes =
-                        runtime.counters.ipv6_successes.saturating_add(1)
-                }
-            }
-            let mut aggregate = inner.aggregate();
-            aggregate.successes = aggregate.successes.saturating_add(1);
-            aggregate.latency.record(duration);
-        }
+        aggregate.latency.record(duration);
     }
     slot.push_event(
         &mut runtime,
@@ -1410,15 +1478,333 @@ fn record_fallback(
     );
 }
 
-fn set_failed(slot: &PeerSlot, class: FailureClass) {
+fn set_failed(slot: &PeerSlot, class: FailureClass, generation: u64) {
     let mut runtime = slot.lock();
+    if runtime.generation != generation {
+        return;
+    }
     runtime.state = PeerState::Failed { class };
+}
+
+fn record_cancelled(inner: &PeerManagerInner, slot: &PeerSlot, generation: u64) {
+    let mut runtime = slot.lock();
+    if runtime.generation != generation {
+        return;
+    }
+    runtime.state = PeerState::Cancelled;
+    runtime.counters.cancellations = runtime.counters.cancellations.saturating_add(1);
+    {
+        let mut aggregate = inner.aggregate();
+        aggregate.cancellations = aggregate.cancellations.saturating_add(1);
+    }
+    slot.push_event(&mut runtime, inner.now_ms(), PeerEvent::Cancelled);
+}
+
+fn record_race_lost(
+    inner: &PeerManagerInner,
+    slot: &PeerSlot,
+    family: AddressFamily,
+    class: Option<FailureClass>,
+    duration: Duration,
+) {
+    let mut runtime = slot.lock();
+    slot.push_event(
+        &mut runtime,
+        inner.now_ms(),
+        PeerEvent::RaceLost {
+            family,
+            class,
+            duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
+        },
+    );
+}
+
+fn record_race_finished(
+    inner: &PeerManagerInner,
+    slot: &PeerSlot,
+    winner: AddressFamily,
+    losers: u8,
+    duration: Duration,
+) {
+    let mut runtime = slot.lock();
+    slot.push_event(
+        &mut runtime,
+        inner.now_ms(),
+        PeerEvent::RaceFinished {
+            winner,
+            losers,
+            duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
+        },
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RaceOutcome {
+    Won,
+    Failed,
+    Stale,
+}
+
+struct LaneOutcome {
+    family: AddressFamily,
+    duration: Duration,
+    result: Result<PeerSession, FailureClass>,
+}
+
+/// Distribute bounded lanes across families, giving every family one lane and
+/// the preferred family the extra lanes.
+fn lane_distribution(
+    families: &FamilySelection,
+    max_lanes: usize,
+) -> Vec<(AddressFamily, usize, usize)> {
+    let families = families.plan.as_slice();
+    if families.is_empty() {
+        return Vec::new();
+    }
+    let total = max_lanes.min(MAX_RACE_LANES);
+    if total < families.len() {
+        return Vec::new();
+    }
+    let mut counts = vec![0usize; families.len()];
+    for index in 0..total {
+        counts[index % families.len()] += 1;
+    }
+    let mut lanes = Vec::with_capacity(total);
+    for (index, family) in families.iter().enumerate() {
+        for lane in 0..counts[index] {
+            lanes.push((*family, lane, counts[index]));
+        }
+    }
+    lanes
+}
+
+async fn race_attempt(
+    inner: &Arc<PeerManagerInner>,
+    slot: &Arc<PeerSlot>,
+    strategy: &StrategyDecision,
+    attempt: u8,
+    families: &FamilySelection,
+    generation: u64,
+) -> RaceOutcome {
+    let lanes = lane_distribution(families, inner.config.max_race_lanes);
+    if lanes.is_empty() {
+        return RaceOutcome::Failed;
+    }
+    let lane_count = lanes.len();
+    let lane_label = lane_count.min(u8::MAX as usize) as u8;
+    {
+        let mut runtime = slot.lock();
+        if runtime.generation != generation {
+            return RaceOutcome::Stale;
+        }
+        runtime.state = PeerState::Racing {
+            attempt,
+            lanes: lane_label,
+        };
+        slot.push_event(
+            &mut runtime,
+            inner.now_ms(),
+            PeerEvent::RaceStarted {
+                attempt,
+                lanes: lane_label,
+            },
+        );
+    }
+
+    let mut set = JoinSet::new();
+    for (family, lane, family_lanes) in lanes {
+        let inner = Arc::clone(inner);
+        let slot = Arc::clone(slot);
+        let peer_ticket = slot.ticket.clone();
+        let strategy = *strategy;
+        set.spawn(async move {
+            race_lane(
+                inner,
+                slot,
+                peer_ticket,
+                attempt,
+                family,
+                strategy,
+                generation,
+                lane,
+                family_lanes,
+            )
+            .await
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(LaneOutcome {
+                family,
+                duration,
+                result: Ok(session),
+            }) => {
+                set.abort_all();
+                while let Some(other) = set.join_next().await {
+                    if let Ok(LaneOutcome {
+                        family,
+                        duration,
+                        result,
+                    }) = other
+                    {
+                        match result {
+                            Ok(loser) => {
+                                loser.close(0, "race lost").await;
+                                record_race_lost(inner, slot, family, None, duration);
+                            }
+                            Err(class) => {
+                                record_race_lost(inner, slot, family, Some(class), duration)
+                            }
+                        }
+                    }
+                }
+                if establish_session(inner, slot, session, family, generation) {
+                    record_race_finished(
+                        inner,
+                        slot,
+                        family,
+                        lane_count.saturating_sub(1) as u8,
+                        duration,
+                    );
+                    return RaceOutcome::Won;
+                }
+                return RaceOutcome::Stale;
+            }
+            Ok(LaneOutcome {
+                family,
+                duration,
+                result: Err(class),
+            }) => record_race_lost(inner, slot, family, Some(class), duration),
+            Err(error) if error.is_cancelled() => {}
+            Err(_) => {}
+        }
+    }
+    RaceOutcome::Failed
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn race_lane(
+    inner: Arc<PeerManagerInner>,
+    slot: Arc<PeerSlot>,
+    peer_ticket: Ticket,
+    attempt: u8,
+    family: AddressFamily,
+    strategy: StrategyDecision,
+    generation: u64,
+    lane: usize,
+    lanes: usize,
+) -> LaneOutcome {
+    let started = Instant::now();
+    let permit = match Arc::clone(&inner.attempts).acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return LaneOutcome {
+                family,
+                duration: started.elapsed(),
+                result: Err(FailureClass::Other),
+            }
+        }
+    };
+    if slot.lock().generation != generation {
+        drop(permit);
+        return LaneOutcome {
+            family,
+            duration: started.elapsed(),
+            result: Err(FailureClass::Cancelled),
+        };
+    }
+    let config = node_config(&inner, &slot, family, &strategy);
+    if !record_attempt_started(
+        &inner,
+        &slot,
+        attempt,
+        family,
+        &strategy,
+        Some(lanes.min(u8::MAX as usize) as u8),
+        generation,
+    ) {
+        drop(permit);
+        return LaneOutcome {
+            family,
+            duration: started.elapsed(),
+            result: Err(FailureClass::Cancelled),
+        };
+    }
+    let node = match Node::bind_with_metrics(config, Arc::clone(&inner.metrics)).await {
+        Ok(node) => node,
+        Err(error) => {
+            drop(permit);
+            let duration = started.elapsed();
+            let class = error.failure_class();
+            record_attempt_finished(&inner, &slot, attempt, family, duration, Err(class));
+            return LaneOutcome {
+                family,
+                duration,
+                result: Err(class),
+            };
+        }
+    };
+    if let Some(sender) = &slot.local_tickets {
+        if sender.try_send(node.ticket().clone()).is_err() {
+            drop(permit);
+            let duration = started.elapsed();
+            record_attempt_finished(
+                &inner,
+                &slot,
+                attempt,
+                family,
+                duration,
+                Err(FailureClass::Resource),
+            );
+            return LaneOutcome {
+                family,
+                duration,
+                result: Err(FailureClass::Resource),
+            };
+        }
+    }
+    let duration_timeout = if family == AddressFamily::Ipv6 {
+        inner.config.ipv6_attempt_timeout
+    } else {
+        inner.config.attempt_timeout
+    };
+    let outcome = timeout(
+        duration_timeout,
+        node.connect_lane(&peer_ticket, lane, lanes),
+    )
+    .await;
+    drop(permit);
+    let duration = started.elapsed();
+    let result = match outcome {
+        Ok(Ok(session)) => Ok(session),
+        Ok(Err(error)) => Err(error.failure_class()),
+        Err(_) => Err(FailureClass::Timeout),
+    };
+    let class = result.as_ref().err().copied();
+    record_attempt_finished(
+        &inner,
+        &slot,
+        attempt,
+        family,
+        duration,
+        match class {
+            Some(class) => Err(class),
+            None => Ok(()),
+        },
+    );
+    LaneOutcome {
+        family,
+        duration,
+        result,
+    }
 }
 
 async fn run_peer(
     inner: Arc<PeerManagerInner>,
     slot: Arc<PeerSlot>,
     mut cancel: oneshot::Receiver<()>,
+    generation: u64,
 ) {
     let mut attempt = 0u8;
     loop {
@@ -1428,138 +1814,148 @@ async fn run_peer(
         let has_ipv4 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv4());
         let families = plan_families(has_ipv6, has_ipv4, strategy.family_preference);
         if families.plan.as_slice().is_empty() {
-            set_failed(&slot, FailureClass::NoCandidates);
+            set_failed(&slot, FailureClass::NoCandidates, generation);
             return;
         }
-        let mut tried_ipv6 = false;
-        for family in families.plan.as_slice() {
-            if *family == AddressFamily::Ipv4 && tried_ipv6 {
-                record_fallback(
-                    &inner,
-                    &slot,
-                    AddressFamily::Ipv6,
-                    AddressFamily::Ipv4,
-                    families.reason,
-                );
-            }
-            if *family == AddressFamily::Ipv6 {
-                tried_ipv6 = true;
-            }
-            let permit = tokio::select! {
-                _ = &mut cancel => {
-                    let mut runtime = slot.lock();
-                    runtime.state = PeerState::Cancelled;
-                    runtime.counters.cancellations = runtime.counters.cancellations.saturating_add(1);
-                    {
-                        let mut aggregate = inner.aggregate();
-                        aggregate.cancellations = aggregate.cancellations.saturating_add(1);
-                    }
-                    slot.push_event(&mut runtime, inner.now_ms(), PeerEvent::Cancelled);
-                    return;
-                }
-                permit = Arc::clone(&inner.attempts).acquire_owned() => permit,
-            };
-            let Ok(permit) = permit else {
-                set_failed(&slot, FailureClass::Other);
-                return;
-            };
-            let duration_timeout = if *family == AddressFamily::Ipv6 {
-                inner.config.ipv6_attempt_timeout
-            } else {
-                inner.config.attempt_timeout
-            };
-            let config = node_config(&inner, &slot, *family, &strategy);
-            let started = Instant::now();
-            record_attempt_started(&inner, &slot, attempt, *family, &strategy);
-            let node = match Node::bind_with_metrics(config, Arc::clone(&inner.metrics)).await {
-                Ok(node) => node,
-                Err(error) => {
-                    drop(permit);
-                    record_attempt_finished(
-                        &inner,
-                        &slot,
-                        attempt,
-                        *family,
-                        started.elapsed(),
-                        Err(error.failure_class()),
-                    );
-                    continue;
-                }
-            };
-            if let Some(sender) = &slot.local_tickets {
-                if sender.try_send(node.ticket().clone()).is_err() {
-                    drop(permit);
-                    record_attempt_finished(
-                        &inner,
-                        &slot,
-                        attempt,
-                        *family,
-                        started.elapsed(),
-                        Err(FailureClass::Resource),
-                    );
-                    set_failed(&slot, FailureClass::Resource);
-                    return;
-                }
-            }
-            let peer_ticket = slot.ticket.clone();
+        if inner.config.race_families
+            && slot.mode == PeerMode::Dial
+            && families.plan.as_slice().len() > 1
+            && inner.config.max_race_lanes >= families.plan.as_slice().len()
+        {
+            let race = race_attempt(&inner, &slot, &strategy, attempt, &families, generation);
             let outcome = tokio::select! {
                 _ = &mut cancel => {
-                    drop(permit);
-                    let mut runtime = slot.lock();
-                    runtime.state = PeerState::Cancelled;
-                    runtime.counters.cancellations = runtime.counters.cancellations.saturating_add(1);
-                    {
-                        let mut aggregate = inner.aggregate();
-                        aggregate.cancellations = aggregate.cancellations.saturating_add(1);
-                    }
-                    slot.push_event(&mut runtime, inner.now_ms(), PeerEvent::Cancelled);
+                    // Dropping the race future aborts every lane.
+                    record_cancelled(&inner, &slot, generation);
                     return;
                 }
-                result = timeout(duration_timeout, async {
-                    match slot.mode {
-                        PeerMode::Dial => node.connect(&peer_ticket).await,
-                        PeerMode::Accept => node.accept(&peer_ticket).await,
-                    }
-                }) => result,
+                outcome = race => outcome,
             };
-            drop(permit);
             match outcome {
-                Ok(Ok(session)) => {
-                    record_attempt_finished(
+                RaceOutcome::Won | RaceOutcome::Stale => return,
+                RaceOutcome::Failed => {}
+            }
+        } else {
+            let mut tried_ipv6 = false;
+            for family in families.plan.as_slice() {
+                if *family == AddressFamily::Ipv4 && tried_ipv6 {
+                    record_fallback(
                         &inner,
                         &slot,
-                        attempt,
-                        *family,
-                        started.elapsed(),
-                        Ok(()),
+                        AddressFamily::Ipv6,
+                        AddressFamily::Ipv4,
+                        families.reason,
                     );
-                    establish_session(&inner, &slot, session, *family).await;
+                }
+                if *family == AddressFamily::Ipv6 {
+                    tried_ipv6 = true;
+                }
+                let permit = tokio::select! {
+                    _ = &mut cancel => {
+                        record_cancelled(&inner, &slot, generation);
+                        return;
+                    }
+                    permit = Arc::clone(&inner.attempts).acquire_owned() => permit,
+                };
+                let Ok(permit) = permit else {
+                    set_failed(&slot, FailureClass::Other, generation);
+                    return;
+                };
+                let duration_timeout = if *family == AddressFamily::Ipv6 {
+                    inner.config.ipv6_attempt_timeout
+                } else {
+                    inner.config.attempt_timeout
+                };
+                let config = node_config(&inner, &slot, *family, &strategy);
+                let started = Instant::now();
+                if !record_attempt_started(
+                    &inner, &slot, attempt, *family, &strategy, None, generation,
+                ) {
                     return;
                 }
-                Ok(Err(error)) => {
-                    record_attempt_finished(
-                        &inner,
-                        &slot,
-                        attempt,
-                        *family,
-                        started.elapsed(),
-                        Err(error.failure_class()),
-                    );
+                let node = match Node::bind_with_metrics(config, Arc::clone(&inner.metrics)).await {
+                    Ok(node) => node,
+                    Err(error) => {
+                        drop(permit);
+                        record_attempt_finished(
+                            &inner,
+                            &slot,
+                            attempt,
+                            *family,
+                            started.elapsed(),
+                            Err(error.failure_class()),
+                        );
+                        continue;
+                    }
+                };
+                if let Some(sender) = &slot.local_tickets {
+                    if sender.try_send(node.ticket().clone()).is_err() {
+                        drop(permit);
+                        record_attempt_finished(
+                            &inner,
+                            &slot,
+                            attempt,
+                            *family,
+                            started.elapsed(),
+                            Err(FailureClass::Resource),
+                        );
+                        set_failed(&slot, FailureClass::Resource, generation);
+                        return;
+                    }
                 }
-                Err(_) => {
-                    record_attempt_finished(
-                        &inner,
-                        &slot,
-                        attempt,
-                        *family,
-                        started.elapsed(),
-                        Err(FailureClass::Timeout),
-                    );
+                let peer_ticket = slot.ticket.clone();
+                let outcome = tokio::select! {
+                    _ = &mut cancel => {
+                        drop(permit);
+                        record_cancelled(&inner, &slot, generation);
+                        return;
+                    }
+                    result = timeout(duration_timeout, async {
+                        match slot.mode {
+                            PeerMode::Dial => node.connect(&peer_ticket).await,
+                            PeerMode::Accept => node.accept(&peer_ticket).await,
+                        }
+                    }) => result,
+                };
+                drop(permit);
+                match outcome {
+                    Ok(Ok(session)) => {
+                        record_attempt_finished(
+                            &inner,
+                            &slot,
+                            attempt,
+                            *family,
+                            started.elapsed(),
+                            Ok(()),
+                        );
+                        let _ = establish_session(&inner, &slot, session, *family, generation);
+                        return;
+                    }
+                    Ok(Err(error)) => {
+                        record_attempt_finished(
+                            &inner,
+                            &slot,
+                            attempt,
+                            *family,
+                            started.elapsed(),
+                            Err(error.failure_class()),
+                        );
+                    }
+                    Err(_) => {
+                        record_attempt_finished(
+                            &inner,
+                            &slot,
+                            attempt,
+                            *family,
+                            started.elapsed(),
+                            Err(FailureClass::Timeout),
+                        );
+                    }
                 }
             }
         }
         if attempt >= inner.config.max_attempts_per_peer {
-            set_failed(&slot, FailureClass::Timeout);
+            set_failed(&slot, FailureClass::Timeout, generation);
             return;
         }
         {
@@ -1583,14 +1979,7 @@ async fn run_peer(
         }
         tokio::select! {
             _ = &mut cancel => {
-                let mut runtime = slot.lock();
-                runtime.state = PeerState::Cancelled;
-                runtime.counters.cancellations = runtime.counters.cancellations.saturating_add(1);
-                {
-                    let mut aggregate = inner.aggregate();
-                    aggregate.cancellations = aggregate.cancellations.saturating_add(1);
-                }
-                slot.push_event(&mut runtime, inner.now_ms(), PeerEvent::Cancelled);
+                record_cancelled(&inner, &slot, generation);
                 return;
             }
             _ = tokio::time::sleep(inner.config.retry_backoff) => {}
@@ -1598,30 +1987,61 @@ async fn run_peer(
     }
 }
 
-async fn establish_session(
+fn establish_session(
     inner: &Arc<PeerManagerInner>,
     slot: &Arc<PeerSlot>,
     session: PeerSession,
     family: AddressFamily,
-) {
+    generation: u64,
+) -> bool {
     let (command_tx, command_rx) = mpsc::channel(inner.config.command_capacity);
-    {
-        let mut runtime = slot.lock();
-        runtime.state = PeerState::Connected { family };
-        runtime.command = Some(command_tx);
+    let mut runtime = slot.lock();
+    let current = runtime.generation == generation
+        && matches!(
+            runtime.state,
+            PeerState::Connecting { .. } | PeerState::Racing { .. }
+        );
+    if !current {
         slot.push_event(
             &mut runtime,
             inner.now_ms(),
-            PeerEvent::SessionEstablished { family },
+            PeerEvent::StaleAttemptDiscarded { family },
         );
+        // Close off the async path; no mutex guard may cross an await.
+        tokio::spawn(async move {
+            session.close(0, "stale attempt").await;
+        });
+        return false;
     }
+    runtime.state = PeerState::Connected { family };
+    runtime.command = Some(command_tx);
+    runtime.counters.successes = runtime.counters.successes.saturating_add(1);
+    match family {
+        AddressFamily::Ipv4 => {
+            runtime.counters.ipv4_successes = runtime.counters.ipv4_successes.saturating_add(1)
+        }
+        AddressFamily::Ipv6 => {
+            runtime.counters.ipv6_successes = runtime.counters.ipv6_successes.saturating_add(1)
+        }
+    }
+    slot.push_event(
+        &mut runtime,
+        inner.now_ms(),
+        PeerEvent::SessionEstablished { family },
+    );
     let actor = tokio::spawn(session_actor(
         Arc::clone(inner),
         Arc::clone(slot),
         session,
         command_rx,
     ));
-    slot.lock().actor = Some(actor);
+    runtime.actor = Some(actor);
+    drop(runtime);
+    {
+        let mut aggregate = inner.aggregate();
+        aggregate.successes = aggregate.successes.saturating_add(1);
+    }
+    true
 }
 
 async fn session_actor(

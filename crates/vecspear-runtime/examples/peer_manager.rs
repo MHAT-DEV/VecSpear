@@ -36,6 +36,8 @@ fn manager_config() -> PeerManagerConfig {
         ipv6_attempt_timeout: Duration::from_millis(250),
         retry_backoff: Duration::from_millis(10),
         command_timeout: Duration::from_secs(2),
+        race_families: true,
+        max_race_lanes: 2,
         punch: PunchConfig {
             timeout: Duration::from_secs(1),
             probe_interval: Duration::from_millis(25),

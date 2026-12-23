@@ -7,7 +7,8 @@ ABI foundations are implemented; group encryption and language SDKs are not.
 Round 13 adds Phase A of the Adaptive Direct Connectivity roadmap: NAT behavior
 discovery, bounded observability and a Linux simulation plan. Round 14 adds the
 bounded multi-peer manager, IPv6-first family planning, adaptive cadence and
-dual licensing. Last updated: 2026-12-23.
+dual licensing. Round 15 adds bounded family-lane racing and documents the
+shared-socket decision. Last updated: 2026-12-23.
 
 ## 1. Invariants
 
@@ -41,7 +42,7 @@ review cover that gap.
 | planned.md layer | Phase 1 crate | Status |
 | --- | --- | --- |
 | Public API | `vecspear-runtime` | `Node`, `PeerSession` |
-| Runtime | `vecspear-runtime` | Tokio-based, one session per node, explicit punch wire selection; `PeerManager` bounds several peers and attempts on one shared identity |
+| Runtime | `vecspear-runtime` | Tokio-based, one session per node, explicit punch wire selection; `PeerManager` bounds several peers, attempts and optional family-lane races on one shared identity |
 | Identity | `vecspear-identity` | Ed25519 device key/id, `DeviceSigner`, encrypted `KeyStore` (v2 AEAD; DPAPI key on Windows), lifecycle rotation/revocation; `NodeIdentity` shares one signer without cloning the key |
 | Discovery | `vecspear-connectivity` (tickets, peer directory) | Out-of-band signed tickets; bounded discovery records and directory (no mDNS/DHT transport, not yet consumed by the runtime) |
 | Connectivity | `vecspear-connectivity` | candidates, STUN, typed NAT behavior discovery, bounded local observability, adaptive strategy, UDP hole punching (V2 default, authenticated V3 opt-in), ticket replay policy |
@@ -263,3 +264,13 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
 23. **`NodeConfig::identity` type changed** from `DeviceKey` to `NodeIdentity`.
     `NodeConfig::new` still accepts a `DeviceKey`, but external code that names
     the field type breaks. Pre-1.0, no semver promise.
+24. **Racing multiplies sockets and tickets.** Each lane is a full bounded
+    `Node`; the global attempt semaphore is the only aggregate cap. Racing is
+    opt-in and dial-only, and the peer side must accept several tickets
+    (ADR 0030).
+25. **Shared-socket punching is not implemented.** Quinn can carry several
+    connections on one endpoint, but punch ownership, immediate QUIC handoff
+    and endpoint-wide path rebind block a safe runtime flow (ADR 0029).
+26. **Stale-lane protection is a generation check, not a distributed epoch.**
+    It covers in-process restarts and removals; it cannot coordinate two
+    processes using the same peer id.

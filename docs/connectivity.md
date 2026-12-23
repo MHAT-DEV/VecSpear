@@ -291,6 +291,41 @@ A profile never authorizes a peer, bypasses ticket or QUIC authentication, or
 admits a candidate. It only changes timing and family order. Defaults apply
 when evidence is weak or contradictory.
 
+### Candidate-pair racing (Round 15)
+
+`PeerManagerConfig::race_families` (off by default) races family lanes for dial
+attempts:
+
+- Each planned family gets one lane; extra lanes (up to `max_race_lanes`, max 4)
+  go to the preferred family.
+- Each lane owns one bounded `Node`, UDP socket and ticket, all sharing one
+  `NodeIdentity`.
+- `Node::connect_lane` gives each lane a subset of the same validated punch
+  target list (`targets[lane::lanes]`). A lane cannot add an unadvertised
+  address.
+- Lanes run in a `JoinSet`. The first authenticated session wins; the rest are
+  aborted and their sockets and permits are dropped. Already-authenticated
+  losers are closed.
+- A per-peer generation counter is bumped by start and stop. A stale lane
+  cannot adopt a session or overwrite a newer one.
+- Concurrent replay-cache begins are bounded by its `max_in_flight` (default
+  4). Only one session is adopted.
+- Punch V2/V3 wire formats and completion evidence are unchanged. Racing is
+  dial-only in this round.
+
+Release measurement on this host with a dead IPv6 candidate and a live IPv4
+peer (5 samples): sequential p50 318.3 ms / p95 323.1 ms; racing p50 8.1 ms /
+p95 18.2 ms. This proves the loopback mechanism, not NAT traversal improvement.
+
+### Shared UDP socket
+
+One Quinn endpoint can carry several direct connections on one UDP socket;
+`vecspear-transport/tests/shared_endpoint.rs` proves four authenticated
+connections per endpoint. Full shared-socket punching is deferred: punch needs
+exclusive socket ownership, `Node` hands the socket to QUIC immediately, and an
+endpoint-wide path rebind would affect every connection. The manager keeps one
+socket per concurrent attempt. See ADR 0029.
+
 ## 6. QUIC handoff
 
 `QuicTransport::new(std::net::UdpSocket, ...)` uses `quinn::Endpoint::new`, which
@@ -337,6 +372,8 @@ window, and probe bytes are a lower bound that excludes QUIC.
 | NAT behavior discovery (mock STUN, loopback) | PASS (mechanism only) | `tests/nat.rs`: mapping, filtering, unsupported, inconclusive, timeout, malformed, wrong source, retries, rate limit, cache, cancellation, IPv6 |
 | Connectivity observability | PASS | connectivity unit tests: bounded ring, percentiles, conditional stats, failure classes, CBOR round-trip, no address fields |
 | Multi-peer manager, shared identity | PASS (loopback) | runtime `manager` tests: four concurrent sessions, independent failure, cancellation, removal, reconnect, shutdown |
+| Candidate-pair racing | PASS (loopback mechanism) | runtime tests: racing beats sequential with dead IPv6; lanes bounded; race events; release bench p50 8.1 ms vs 318.3 ms |
+| Shared UDP endpoint (QUIC layer) | PASS (transport only) | four authenticated connections on one endpoint per side; punching not included |
 | IPv6-first plan with IPv4 fallback | PASS (mechanism only) | strategy unit tests and manager tests: IPv6 success, IPv6 timeout then IPv4, IPv6 bind failure then IPv4, bounded exhaustion |
 | Adaptive cadence from NAT profile/metrics | PASS (unit/manager) | fresh profile changes applied interval and probe cap; metrics can flip family preference; no real-world benefit measured |
 | Linux network simulation matrix | NOT RUN | `scripts/net-sim/`; host is Windows. Only the portable manifest test runs. |
@@ -393,11 +430,11 @@ or gate reason, and the raw JSONL. Never pool roles or network classes.
 
 ## 9. Next steps
 
-1. Round 15 (Phase B remainder): race and order several candidate pairs inside
-   one attempt (R2/R4), with the Punch V2/V3 wire format and completion evidence
-   unchanged.
-2. Feed observed per-pair acknowledgements back into the bounded strategy
-   instead of only family-level history.
+1. Round 16 (Phase B remainder): per-ack pair adaptation and accept-side
+   coordination for racing, with the Punch V2/V3 wire format and completion
+   evidence unchanged.
+2. Redesign path migration for a possible shared endpoint before implementing
+   socket multiplexing; prove pinhole preservation on real NATs (ADR 0029).
 3. Execute the Linux simulation matrix on a Linux host and record every
    scenario; the scripts exist but have not run here.
 4. Real-device LAN/NAT/CGNAT and Wi-Fi/mobile field testing remains blocked
@@ -408,8 +445,8 @@ or gate reason, and the raw JSONL. Never pool roles or network classes.
 7. Extend the punch to IPv6 link-local candidates if scope ids are added to
    the ticket format.
 
-The Round 14 manager already bounds several peers and attempts on one identity.
-Parallel QUIC attempts per candidate and multipath remain future work
+The Round 15 manager races bounded family lanes on one identity. Parallel QUIC
+attempts inside one endpoint and multipath remain future work
 (`docs/architecture.md` section 7).
 
 ## 10. Reproducible test procedures

@@ -102,6 +102,7 @@ integrity.
 | Network path state + validated migration | EXPERIMENTAL | Initiator-only QUIC rebind validated by a peer frame; loopback tests; no Wi-Fi/mobile evidence |
 | Multi-peer connection manager | IMPLEMENTED, TESTED (loopback) | `PeerManager`: bounded peers, attempts and commands on one shared `NodeIdentity`; per-peer failure isolation and snapshots |
 | IPv6-first family planning | IMPLEMENTED, TESTED (loopback) | Bounded IPv6 attempt then IPv4 fallback; no claim that IPv6 is always reachable |
+| Candidate-pair racing | IMPLEMENTED, TESTED (loopback) | Opt-in dial-only family lanes, bounded and generation-safe; release loopback p50 8.1 ms vs 318.3 ms sequential with a dead IPv6 path |
 | Adaptive punch cadence | PARTIAL | Fresh NAT profile and bounded metrics change interval, probe cap and family order; no field benefit measured |
 | Shared device identity | IMPLEMENTED, TESTED | `NodeIdentity` shares one signer without cloning or exporting the key |
 | Stable-id resume + bounded dedup | EXPERIMENTAL | `Outbox`, `InboundDedup`; at-least-once, never exactly-once |
@@ -225,8 +226,9 @@ Details: `docs/security-model.md`, `docs/architecture.md`, ADRs under
   discovery, bounded observability and a Linux simulation plan are implemented;
   the simulation matrix is not executed on this host.
 - **Phase B** direct connectivity intelligence: the bounded multi-peer
-  manager, IPv6-first family plan and adaptive cadence are implemented and
-  loopback-tested (R2-R4); per-pair racing and real-network evidence remain.
+  manager, IPv6-first family plan, adaptive cadence and bounded family-lane
+  racing are implemented and loopback-tested (R2-R4); accept-side racing,
+  per-ack tuning and real-network evidence remain.
 - **Phase C** network mobility: partial (manual validated migration and resume).
 - **Phase D** router assistance (PCP/NAT-PMP/UPnP): planned, disabled by
   default.

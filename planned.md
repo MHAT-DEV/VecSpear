@@ -4,12 +4,12 @@
 core\
 **Primary implementation:** Rust\
 **Initial release target:** Direct-only MVP\
-**Status:** Round 14 complete: bounded multi-peer connection manager on one
-shared device identity, IPv6-first family planning with IPv4 fallback,
-conservative adaptive punch cadence, per-peer observability and dual licensing
-(MIT OR Apache-2.0). See section 12 for the authoritative Adaptive Direct
-Connectivity roadmap and section 16 for the progress log. Real NAT/CGNAT,
-field and Linux matrix evidence remain blocked.
+**Status:** Round 15 complete: bounded candidate-pair racing integrated with the
+multi-peer manager, generation-safe session adoption, shared-socket decision
+documented with QUIC-layer evidence, and reproducible sequential-versus-racing
+measurements. See section 12 for the authoritative Adaptive Direct Connectivity
+roadmap and section 16 for the progress log. Real NAT/CGNAT, field and Linux
+matrix evidence remain blocked.
 
 ## 1. Vision
 
@@ -402,9 +402,9 @@ real-world NAT or platform claim.
 | R8 | Connectivity observability and measurement | A + all | 13 | **IMPLEMENTED** (bounded, local-only) |
 | - | Reproducible network simulation foundation | A / F | 13 | **PARTIAL** (Linux scripts written, not executed here) |
 | - | Baseline connectivity metrics | A / F | 13 | **PARTIAL** (loopback baseline only) |
-| R2 | Multi-candidate direct connectivity engine | B | 14 | **PARTIAL** (bounded multi-peer manager implemented; per-attempt pair racing remains) |
+| R2 | Multi-candidate direct connectivity engine | B | 14-15 | **IMPLEMENTED** (bounded family-lane racing with per-lane pair subsets; dial only) |
 | R3 | IPv4/IPv6 dual-stack and IPv6-first selection | B | 14 | **IMPLEMENTED** (bounded IPv6-first attempt with IPv4 fallback in the manager) |
-| R4 | Adaptive UDP hole punching | B | 14-15 | **PARTIAL** (family ordering and cadence adapt from profile/metrics; per-pair ordering and real-network evidence remain) |
+| R4 | Adaptive UDP hole punching | B | 14-15 | **PARTIAL** (family ordering, cadence and lane racing from profile/metrics; per-ack tuning and real-network evidence remain) |
 | R5 | QUIC path migration and recovery | C | 16 | **PARTIAL** (manual initiator migration + resume) |
 | R6 | PCP, NAT-PMP and UPnP IGD | D | 17 | **PLANNED** (evaluated in ADR 0011) |
 | R7 | Multi-interface connectivity | E | 18 | **PLANNED** (multipath also not implemented) |
@@ -484,6 +484,15 @@ changes the applied interval and probe cap, and recorded IPv6 failures can flip
 the family preference. Remaining for R2/R4: racing several candidate pairs
 inside one attempt, per-pair ordering driven by observed acks, and any
 real-network evidence.
+
+Round 15 progress: dial attempts can race up to four family lanes, each on its
+own bounded socket and ticket, with per-lane subsets of the same validated pair
+list. The first authenticated session wins and aborts the rest. A generation
+counter prevents stale lanes from adopting a session after removal or restart.
+Release benchmark on a dead-IPv6/ live-IPv4 loopback: sequential p50 318.3 ms,
+racing p50 8.1 ms. Accept-mode racing, per-ack pair tuning and real NAT evidence
+remain open. Shared-socket punching is deferred with a documented limitation
+(ADR 0029).
 
 ### 12.4 Phase C --- Network Mobility
 
@@ -780,14 +789,16 @@ acceptance criteria have been tested and evidenced.**
 
 ## 16. Implementation Progress
 
-**Current status (Round 14):** Phase A of the Adaptive Direct Connectivity
-roadmap is implemented, and Phase B has its first real slice: a bounded
-multi-peer connection manager on one shared device identity, IPv6-first family
-planning with a bounded IPv4 fallback, and conservative adaptive punch cadence
-driven by NAT profile and metrics. Per-peer observability and dual licensing
-(MIT OR Apache-2.0) are in place. Punch V2/V3 are unchanged. Direct connectivity
-is still proven only on loopback and the same-host LAN address; real
-NAT/CGNAT, Wi-Fi/mobile, Linux matrix and cross-platform evidence remain
+**Current status (Round 15):** Phase A of the Adaptive Direct Connectivity
+roadmap is implemented, and Phase B now has bounded candidate-pair racing on top
+of the multi-peer manager: dial attempts race up to four family lanes on one
+shared identity, the first authenticated session wins and the losers are
+aborted, and a generation counter prevents stale adoption. IPv6-first planning
+with bounded IPv4 fallback, adaptive cadence, per-peer observability and dual
+licensing (MIT OR Apache-2.0) remain in place. Shared-socket punching is
+deferred with documented QUIC-layer evidence. Punch V2/V3 are unchanged. Direct
+connectivity is still proven only on loopback and the same-host LAN address;
+real NAT/CGNAT, Wi-Fi/mobile, Linux matrix and cross-platform evidence remain
 blocked. OpenMLS group encryption remains blocked. The detailed round-by-round
 log follows.
 
@@ -1942,4 +1953,60 @@ Explicitly not done:
 Round 14 makes the R2/R3/R4 mechanisms real on loopback; it does not prove better
 NAT traversal. Round 15 should target per-pair racing/ordering with Punch
 V2/V3 unchanged, then run the Linux matrix on a real Linux host.
+
+### Session 2026-12-23 (twentieth session) - Candidate-pair racing, generation safety and shared-socket decision (round 15)
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 827 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 827 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+- License check: passed (`MIT OR Apache-2.0` unchanged).
+- Linux simulation matrix: BLOCKED / NOT EXECUTED (Windows host).
+
+Completed:
+- [x] Bounded family-lane racing (R2, ADR 0030): `PeerManagerConfig::race_families`
+      and `max_race_lanes` (off by default, dial only). Lanes get one family each
+      plus extra lanes for the preferred family. Each lane owns a bounded
+      `Node`/socket/ticket and a subset of the same validated pair targets
+      through `Node::connect_lane`. `JoinSet` aborts losers after the first
+      authenticated session. Losing authenticated sessions are closed.
+- [x] Generation safety: a per-peer generation is bumped on start and stop. A
+      stale lane cannot mark an attempt started or adopt a session; a stale
+      completed session is closed and recorded.
+- [x] PeerManager integration and lifecycle: `PeerState::Racing`, race events
+      (`RaceStarted`, `RaceLost`, `RaceFinished`, `StaleAttemptDiscarded`),
+      per-lane attempt counters, adopted-session success counters, bounded
+      events, and no mutex across await.
+- [x] Shared-socket investigation (ADR 0029): the Quinn endpoint supports
+      several connections on one socket, proven by a transport test with four
+      authenticated connections per endpoint. Full shared-socket punching is
+      deferred because punch needs exclusive socket ownership, `Node` hands the
+      socket to QUIC immediately, and endpoint-wide path rebind would affect
+      every connection. No multiplexing is claimed.
+- [x] Performance evidence: new harness-free `race` benchmark. Release run on
+      this host with a dead IPv6 candidate and a live IPv4 peer: sequential
+      p50 318.3 ms / p95 323.1 ms; racing p50 8.1 ms / p95 18.2 ms (5 samples
+      each). The integration test also measures the mechanism in debug mode.
+- [x] ADR 0029 and ADR 0030; docs updated.
+
+Explicitly not done:
+- Accept-mode racing: the accept side needs multi-dial coordination.
+- Per-ack pair tuning and a fully adaptive pair order: lanes are planned from
+  family priority and target index, not from live ack evidence.
+- Shared-socket punching: deferred, not implemented.
+- Linux simulation matrix: not executed.
+- Real NAT/CGNAT, firewall, Wi-Fi/mobile and multi-device field evidence:
+  still blocked.
+- Router assistance, interface enumeration and multipath (R6/R7) remain
+  planned.
+- OpenMLS group encryption, language SDKs and non-Windows vaults remain
+  blocked or planned.
+
+Round 15 improves connection-establishment latency on loopback when a family
+lane is dead. It does not prove better NAT traversal. Round 16 should add
+per-ack pair adaptation and accept-side coordination, then execute the Linux
+matrix on a real Linux host.
 

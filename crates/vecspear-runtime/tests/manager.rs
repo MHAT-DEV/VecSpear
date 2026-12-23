@@ -16,8 +16,8 @@ use vecspear_connectivity::strategy::{ProfileStatus, StrategyReason};
 use vecspear_connectivity::ticket::{unix_now, Ticket};
 use vecspear_identity::{DeviceId, DeviceKey};
 use vecspear_runtime::{
-    FailureClass, Node, NodeConfig, NodeIdentity, PeerManager, PeerManagerConfig, PeerManagerError,
-    PeerMode, PeerRegistration, PeerState,
+    FailureClass, Node, NodeConfig, NodeIdentity, PeerEvent, PeerManager, PeerManagerConfig,
+    PeerManagerError, PeerMode, PeerRegistration, PeerState,
 };
 
 fn key(seed: u8) -> DeviceKey {
@@ -511,6 +511,152 @@ async fn ipv6_timeout_falls_back_to_ipv4() {
     manager.shutdown().await;
 }
 
+/// One dead-IPv6, live-IPv4 manager run. Returns elapsed time, the manager and
+/// the peer id, or `None` when IPv6 loopback is unavailable.
+async fn run_fallback(race: bool, seed: u8) -> Option<(Duration, PeerManager, DeviceId)> {
+    if UdpSocket::bind(loopback_v6()).await.is_err() {
+        return None;
+    }
+    let mut config = manager_config();
+    config.race_families = race;
+    config.max_race_lanes = 2;
+    config.ipv6_attempt_timeout = Duration::from_millis(300);
+    config.attempt_timeout = Duration::from_secs(2);
+    config.punch.timeout = Duration::from_millis(500);
+    config.max_attempts_per_peer = 1;
+    let manager = PeerManager::new(NodeIdentity::from_key(key(seed)), config).expect("manager");
+    let remote = Node::bind(remote_config(seed.wrapping_add(1), loopback()))
+        .await
+        .expect("remote");
+    let remote_id = remote.device_id();
+    let policy = CandidatePolicy::loopback_for_tests();
+    let remote_nonce = remote
+        .ticket()
+        .verify(&policy, unix_now())
+        .expect("remote ticket")
+        .nonce();
+    let peer_ticket = Ticket::issue(
+        &key(seed.wrapping_add(1)),
+        vec![
+            Candidate::host(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1)),
+            Candidate::host(remote.local_addr()),
+        ],
+        remote_nonce,
+        unix_now(),
+        Duration::from_secs(60),
+        &policy,
+    )
+    .expect("peer ticket");
+    let (sender, receiver) = mpsc::channel(8);
+    manager
+        .register(PeerRegistration::dial(remote_id, peer_ticket).with_local_tickets(sender))
+        .expect("register");
+    let accept = spawn_family_aware_accept(remote, receiver, policy);
+    let started = Instant::now();
+    manager.start(remote_id).await.expect("start");
+    let _session = timeout(Duration::from_secs(10), accept)
+        .await
+        .expect("accept join")
+        .expect("accept task")
+        .expect("remote accept");
+    wait_connected(&manager, remote_id).await;
+    Some((started.elapsed(), manager, remote_id))
+}
+
+#[tokio::test]
+async fn racing_families_is_faster_than_sequential_with_dead_ipv6() {
+    let Some((sequential, sequential_manager, _)) = run_fallback(false, 25).await else {
+        return;
+    };
+    let Some((racing, racing_manager, racing_peer)) = run_fallback(true, 27).await else {
+        return;
+    };
+    sequential_manager.shutdown().await;
+    println!("sequential={sequential:?} racing={racing:?}");
+    assert!(
+        racing + Duration::from_millis(100) < sequential,
+        "racing={racing:?} sequential={sequential:?}"
+    );
+
+    let snapshot = racing_manager
+        .peer_snapshot(racing_peer)
+        .expect("racing snapshot");
+    assert!(matches!(
+        snapshot.state,
+        PeerState::Connected {
+            family: vecspear_runtime::AddressFamily::Ipv4
+        }
+    ));
+    assert_eq!(snapshot.counters.successes, 1);
+    assert!(snapshot
+        .recent_events
+        .iter()
+        .any(|record| matches!(record.event, PeerEvent::RaceStarted { .. })));
+    assert!(snapshot.recent_events.iter().any(|record| matches!(
+        record.event,
+        PeerEvent::RaceFinished {
+            winner: vecspear_runtime::AddressFamily::Ipv4,
+            ..
+        }
+    )));
+    racing_manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn racing_lanes_are_bounded_by_configuration() {
+    if UdpSocket::bind(loopback_v6()).await.is_err() {
+        return;
+    }
+    let mut config = manager_config();
+    config.race_families = true;
+    config.max_race_lanes = 4;
+    config.ipv6_attempt_timeout = Duration::from_millis(200);
+    config.attempt_timeout = Duration::from_secs(2);
+    config.punch.timeout = Duration::from_millis(500);
+    config.max_attempts_per_peer = 1;
+    let manager = PeerManager::new(NodeIdentity::from_key(key(29)), config).expect("manager");
+    let remote = Node::bind(remote_config(30, loopback()))
+        .await
+        .expect("remote");
+    let remote_id = remote.device_id();
+    let policy = CandidatePolicy::loopback_for_tests();
+    let remote_nonce = remote
+        .ticket()
+        .verify(&policy, unix_now())
+        .expect("remote ticket")
+        .nonce();
+    let peer_ticket = Ticket::issue(
+        &key(30),
+        vec![
+            Candidate::host(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1)),
+            Candidate::host(remote.local_addr()),
+        ],
+        remote_nonce,
+        unix_now(),
+        Duration::from_secs(60),
+        &policy,
+    )
+    .expect("peer ticket");
+    let (sender, receiver) = mpsc::channel(8);
+    manager
+        .register(PeerRegistration::dial(remote_id, peer_ticket).with_local_tickets(sender))
+        .expect("register");
+    let accept = spawn_family_aware_accept(remote, receiver, policy);
+    manager.start(remote_id).await.expect("start");
+    let _session = timeout(Duration::from_secs(10), accept)
+        .await
+        .expect("accept join")
+        .expect("accept task")
+        .expect("remote accept");
+    wait_connected(&manager, remote_id).await;
+    let snapshot = manager.peer_snapshot(remote_id).expect("snapshot");
+    // Four lanes: three IPv6 (preferred family gets the extra lanes) and one
+    // IPv4. Only the winner is adopted.
+    assert!(snapshot.counters.attempts <= 4);
+    assert_eq!(snapshot.counters.successes, 1);
+    manager.shutdown().await;
+}
+
 #[tokio::test]
 async fn ipv6_bind_failure_still_reaches_ipv4() {
     let mut config = manager_config();
@@ -650,6 +796,42 @@ async fn reconnection_after_failure_reuses_the_peer_identity() {
     assert!(snapshot.aggregate.attempts >= 2);
     assert!(snapshot.aggregate.failures >= 1);
     assert!(snapshot.aggregate.successes >= 1);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_a_connected_peer_invalidates_its_session() {
+    let manager =
+        PeerManager::new(NodeIdentity::from_key(key(113)), manager_config()).expect("manager");
+    let (peer, remote_task) = accept_peer(&manager, 31, loopback()).await;
+    manager.start(peer).await.expect("start");
+    let old = timeout(Duration::from_secs(10), remote_task)
+        .await
+        .expect("join")
+        .expect("task");
+    wait_connected(&manager, peer).await;
+
+    manager.remove(peer).await.expect("remove connected");
+    timeout(Duration::from_secs(2), old.wait_closed())
+        .await
+        .expect("old session closed");
+
+    // The same peer id can be registered again with a fresh ticket. The old
+    // task generation must not be able to replace the new session.
+    let (again, remote_task) = accept_peer(&manager, 31, loopback()).await;
+    assert_eq!(again, peer);
+    manager.start(again).await.expect("start again");
+    let mut new = timeout(Duration::from_secs(10), remote_task)
+        .await
+        .expect("join")
+        .expect("task");
+    wait_connected(&manager, peer).await;
+    manager.send(peer, b"new session").await.expect("send");
+    let frame = timeout(Duration::from_secs(2), new.recv_frame())
+        .await
+        .expect("recv timeout")
+        .expect("recv");
+    assert!(matches!(frame, vecspear_protocol::Frame::Message(_)));
     manager.shutdown().await;
 }
 

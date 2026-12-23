@@ -1,6 +1,6 @@
 # VecSpear Testing
 
-Last executed: 2026-12-23 (Round 14; earlier recorded runs are retained below).
+Last executed: 2026-12-23 (Round 15; earlier recorded runs are retained below).
 Environment: Windows 11 (10.0.26200), Rust 1.99.1 stable, x86_64-pc-windows-msvc,
 single host. `192.168.187.1` is the LAN interface used for the recorded
 same-host LAN-address run; other virtual adapters exist. Commands run from the
@@ -16,7 +16,7 @@ pwsh -NoProfile -File scripts/check-licenses.ps1
 ```
 
 All checks pass at integration (Lead-run). `cargo test --workspace`:
-**823 passed, 0 failed, 1 ignored** (the ignored test is the punch completion
+**827 passed, 0 failed, 1 ignored** (the ignored test is the punch completion
 benchmark). `cargo test --workspace --locked` and `--locked --offline` give the
 same result. `cargo doc --workspace --no-deps --locked --offline` with
 `RUSTDOCFLAGS=-D warnings`, `cargo audit --no-fetch` and the license script also
@@ -60,12 +60,13 @@ pass.
 | vecspear-runtime | tests/identity_persistence.rs | 2 | pass |
 | vecspear-runtime | tests/identity_session.rs | 18 | pass |
 | vecspear-runtime | tests/lifecycle.rs | 14 | pass |
-| vecspear-runtime | tests/manager.rs | 14 | pass |
+| vecspear-runtime | tests/manager.rs | 17 | pass |
 | vecspear-runtime | tests/paths.rs | 6 | pass |
 | vecspear-runtime | tests/reliability.rs | 7 | pass |
 | vecspear-runtime | tests/resilience.rs | 15 | pass |
 | vecspear-transport | lib | 33 | pass |
 | vecspear-transport | tests/messaging.rs | 9 | pass |
+| vecspear-transport | tests/shared_endpoint.rs | 1 | pass |
 | vecspear-transport | tests/accept_race.rs | 1 | pass |
 | vecspear-transport | tests/accept_resilience.rs | 1 | pass |
 | vecspear-transport | tests/admission.rs | 9 | pass |
@@ -90,7 +91,7 @@ pass.
 | vecspear-example-two-peers | tests/two_process.rs | 1 | pass |
 | doc-tests (all crates) | - | 3 | pass |
 
-Total: **823 automated tests, 0 failed, 1 ignored**.
+Total: **827 automated tests, 0 failed, 1 ignored**.
 
 ## 3. Coverage added or strengthened
 
@@ -174,6 +175,20 @@ Round 14 (multi-peer manager, adaptive strategy, licensing):
   third-party inventory.
 - **Example**: `peer_manager` runs four loopback sessions and an aggregate
   snapshot.
+
+Round 15 (racing, generation safety, shared endpoint):
+
+- **Racing**: dead-IPv6 / live-IPv4 dial races; measured latency lower than
+  sequential; lane count bounded by `max_race_lanes`; `RaceStarted` and
+  `RaceFinished` events; exactly one adopted session; attempt counters bounded.
+- **Generation safety**: a connected peer is removed and re-registered with the
+  same peer id; the old session closes and the new one is usable. A failed peer
+  is removed and reconnected with the same identity.
+- **Shared endpoint**: four authenticated QUIC connections on one endpoint per
+  side, with four distinct matching session ids. Punching is not part of that
+  test.
+- **Benchmark**: `cargo bench -p vecspear-runtime --bench race` prints
+  sequential and racing P50/P95/P99.
 
 Connectivity and identity hardening (later sessions):
 
@@ -483,7 +498,7 @@ lines are counted and cause exit code 1.
 
 ### Workspace
 
-`cargo test --workspace`: 823 passed, 0 failed, 1 ignored (Lead-run integration;
+`cargo test --workspace`: 827 passed, 0 failed, 1 ignored (Lead-run integration;
 `--locked` and `--locked --offline` give the same result and the inventory above
 sums to the total).
 
@@ -563,7 +578,14 @@ decode: samples=20000 p50=0.4us p95=0.5us p99=0.6us mean=0.4us 2222222 ops/s 224
 cargo bench -p vecspear-runtime --bench loopback
 establish: samples=50 p50=10.3ms p95=10.6ms p99=14.5ms max=14.5ms
 throughput: messages=2000 payload=1024B elapsed=39.5ms 49.5 MiB/s 50653 msg/s
+
+cargo bench -p vecspear-runtime --bench race
+sequential: samples=5 p50=318.3ms p95=323.1ms p99=323.1ms max=323.1ms
+racing: samples=5 p50=8.1ms p95=18.2ms p99=18.2ms max=18.2ms
 ```
+
+The race benchmark uses a dead IPv6 candidate and a live IPv4 peer on
+loopback. It measures the family-lane mechanism, not NAT traversal.
 
 Establishment is one full bind + punch + QUIC + auth session on loopback.
 Throughput is one direction over one session. These numbers do not describe

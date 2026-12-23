@@ -42,6 +42,8 @@ platform this workspace has been exercised on.
 | Connectivity observability | **Tested** | **Not tested** | **Not tested** | **Not tested** | Pure in-memory recorder; no platform dependency and no external reporting. |
 | Multi-peer manager (shared identity) | **Tested** (loopback, 4 sessions) | **Not tested** | **Not tested** | **Not tested** | Runtime `manager` tests; each attempt owns a socket. No real multi-device evidence. |
 | IPv6-first family planning | **Tested** (loopback) | **Not tested** | **Not tested** | **Not tested** | Strategy unit tests and manager IPv6/fallback tests; no dual-stack interface evidence. |
+| Candidate-pair racing (PeerManager) | **Tested** (loopback) | **Not tested** | **Not tested** | **Not tested** | Dial-only, opt-in, at most 4 lanes; release bench p50 8.1 ms vs 318.3 ms sequential on a dead-IPv6/live-IPv4 loopback. No real NAT. |
+| Shared QUIC endpoint (multi-connection) | **Tested** (transport layer) | **Not tested** | **Not tested** | **Not tested** | Four authenticated connections per endpoint in `shared_endpoint.rs`; punching is not included. |
 | Linux network simulation matrix | **Not supported** (Linux-only scripts) | **Specified only** (scripts unexecuted) | **Not supported** | **Not supported** | `scripts/net-sim/`; the portable manifest test runs on the host. |
 
 ## Notes

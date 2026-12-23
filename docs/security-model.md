@@ -1,7 +1,7 @@
 # VecSpear Security Model
 
 Status: Phase 1 prototype. Not audited. Not production-ready.
-Last updated: 2026-12-23 (Round 14).
+Last updated: 2026-12-23 (Round 15).
 
 ## 1. Assets
 
@@ -69,6 +69,9 @@ Last updated: 2026-12-23 (Round 14).
 | T26 | A stale or wrong NAT profile steers punch cadence badly | profile age bound, only fresh measured behavior is used, defaults on weak evidence, interval/probe clamps, no authorization or candidate bypass | partial; no real-world benefit evidence |
 | T27 | Shared identity conflates two peers or duplicates a key | one `Arc<dyn DeviceSigner>`, peer device id verified from the ticket and the QUIC handshake, per-peer sessions | implemented, tested |
 | T28 | Local ticket signaling leaks or grows unbounded | caller-owned bounded channel, one ticket per attempt, no payload, tickets are already bearer documents | partial; the application owns the out-of-band channel |
+| T29 | A stale racing lane replaces a newer session | per-peer generation bumped on start/stop; lane checks generation before starting or adopting; only one session is adopted; stale sessions are closed | implemented, tested (remove-while-connected and reconnect) |
+| T30 | Racing multiplies tasks, sockets or replay entries | global attempt semaphore, at most 4 lanes, bounded replay `max_in_flight` (default 4), timeouts, `JoinSet` abort, one adopted session | partial; loopback tested, no real-network evidence |
+| T31 | Shared endpoint confuses per-peer migration or punch state | shared-socket punching is deferred; one socket per attempt remains; transport-level sharing is tested only at the QUIC layer | documented limitation (ADR 0029) |
 
 ## 4. Assumptions
 
@@ -279,6 +282,12 @@ The six parallel agents added:
 19. **Adaptive cadence has no field evidence.** The strategy changes bounded
     timing and family order; it is not proven to improve traversal and may
     order the wrong family on a network the profile misdescribes.
+20. **Racing has loopback evidence only.** Up to four lanes were measured on
+    one host with a dead IPv6 candidate. Real NATs, multi-device accept
+    coordination and accept-mode racing are not tested.
+21. **The shared-endpoint evidence is QUIC-only.** Four connections shared one
+    endpoint in a transport test, but no punching happened there. A shared
+    socket in the runtime is not implemented.
 
 ## 6. Key handling rules
 

@@ -207,11 +207,13 @@ material.
 
 **The peer manager is bounded and per-peer.** `PeerManager` owns one
 `NodeIdentity` and a bounded registry. Each peer has one connection task and,
-once connected, one session actor. Snapshots (`PeerManager::snapshot`,
-`PeerManager::peer_snapshot`) carry labels, counters, failure classes and
-bounded event rings, never addresses, payloads or keys. A NAT profile only
-changes family order and punch timing; it never authorizes a peer. See ADR 0027
-and ADR 0028.
+once connected, one session actor. With `race_families` enabled, a dial attempt
+may run up to four family lanes in a `JoinSet`; the first authenticated session
+is adopted, the rest are aborted, and a generation counter rejects stale lanes.
+Snapshots (`PeerManager::snapshot`, `PeerManager::peer_snapshot`) carry labels,
+counters, failure classes and bounded event rings, never addresses, payloads or
+keys. A NAT profile only changes family order and punch timing; it never
+authorizes a peer. See ADR 0027, ADR 0028, ADR 0029 and ADR 0030.
 
 **Licensing is checked, not assumed.** Project code is MIT OR Apache-2.0.
 `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and every member manifest are checked by

@@ -217,6 +217,13 @@ boundary.
 - **Reconnection is explicit.** `ReconnectPolicy` plus `retry_with_backoff` or
   `connect_with_retry` bound attempts and backoff. Only punch failures and
   transient transport errors are retried.
+- **Racing is opt-in and dial-only.** `PeerManagerConfig::race_families` races up
+  to `max_race_lanes` family lanes on separate sockets and adopts the first
+  authenticated session. Each lane publishes its own ticket, so the peer side
+  must accept the matching tickets. The default is sequential.
+- **One socket per concurrent attempt.** Quinn can carry several connections on
+  one endpoint (transport test), but punching still owns a socket per attempt.
+  See ADR 0029.
 
 ## Where to read next
 
