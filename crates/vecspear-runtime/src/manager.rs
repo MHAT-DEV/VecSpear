@@ -140,6 +140,11 @@ pub struct PeerRegistration {
     pub race_tickets: Option<mpsc::Sender<RaceTicket>>,
     /// Optional lane-tagged peer ticket channel for coordinated racing.
     pub peer_race_tickets: Option<mpsc::Receiver<RaceTicket>>,
+    /// Optional bounded channel of fresh peer tickets for recovery.
+    ///
+    /// The application owns the other end and its authentication. Tickets are
+    /// validated by the manager before they can steer an attempt.
+    pub recovery_tickets: Option<mpsc::Receiver<Ticket>>,
     /// Optional NAT profile measured for this network. The manager records its
     /// age and never treats it as a reachability guarantee.
     pub nat_profile: Option<NatProfile>,
@@ -156,6 +161,7 @@ impl PeerRegistration {
             local_tickets: None,
             race_tickets: None,
             peer_race_tickets: None,
+            recovery_tickets: None,
             nat_profile: None,
         }
     }
@@ -170,6 +176,7 @@ impl PeerRegistration {
             local_tickets: None,
             race_tickets: None,
             peer_race_tickets: None,
+            recovery_tickets: None,
             nat_profile: None,
         }
     }
@@ -189,6 +196,16 @@ impl PeerRegistration {
     /// Attach a bounded lane-tagged peer ticket channel.
     pub fn with_peer_race_tickets(mut self, receiver: mpsc::Receiver<RaceTicket>) -> Self {
         self.peer_race_tickets = Some(receiver);
+        self
+    }
+
+    /// Attach a bounded fresh-ticket channel used during recovery.
+    ///
+    /// The application receives the peer's freshly issued ticket through its
+    /// own authenticated signaling path and pushes it here. The manager
+    /// verifies identity, lifetime, generation and nonce before use.
+    pub fn with_recovery_tickets(mut self, receiver: mpsc::Receiver<Ticket>) -> Self {
+        self.recovery_tickets = Some(receiver);
         self
     }
 
@@ -1270,6 +1287,7 @@ struct PeerSlot {
     local_tickets: Option<mpsc::Sender<Ticket>>,
     race_tickets: Option<mpsc::Sender<RaceTicket>>,
     peer_race_tickets: Mutex<Option<mpsc::Receiver<RaceTicket>>>,
+    recovery_tickets: Mutex<Option<mpsc::Receiver<Ticket>>>,
     nat_profile: Option<NatProfile>,
     /// Messages not yet acknowledged, kept across recovery.
     outbox: Mutex<Outbox>,
@@ -1487,6 +1505,7 @@ impl PeerManager {
             local_tickets: registration.local_tickets,
             race_tickets: registration.race_tickets,
             peer_race_tickets: Mutex::new(registration.peer_race_tickets),
+            recovery_tickets: Mutex::new(registration.recovery_tickets),
             nat_profile: registration.nat_profile,
             outbox: Mutex::new(
                 Outbox::new(
@@ -1777,40 +1796,7 @@ impl PeerManager {
             );
             return Err(PeerManagerError::NotRecovering { peer_id, state });
         }
-        let now = unix_now();
-        match self.inner.recovery_tickets.submit(
-            peer_id,
-            ticket,
-            generation,
-            now,
-            &self.inner.config.candidate_policy,
-        ) {
-            Ok(grant) => {
-                let bound = grant.generation();
-                let mut runtime = slot.lock();
-                runtime.counters.recovery_tickets_accepted =
-                    runtime.counters.recovery_tickets_accepted.saturating_add(1);
-                slot.push_event(
-                    &mut runtime,
-                    self.inner.now_ms(),
-                    PeerEvent::RecoveryTicketAccepted { generation: bound },
-                );
-                Ok(bound)
-            }
-            Err(error) => {
-                let mut runtime = slot.lock();
-                runtime.counters.recovery_tickets_rejected =
-                    runtime.counters.recovery_tickets_rejected.saturating_add(1);
-                slot.push_event(
-                    &mut runtime,
-                    self.inner.now_ms(),
-                    PeerEvent::RecoveryTicketRejected {
-                        reason: RecoveryTicketRejectReason::from(&error),
-                    },
-                );
-                Err(PeerManagerError::RecoveryTicket(error))
-            }
-        }
+        accept_recovery_ticket(&self.inner, &slot, generation, ticket)
     }
 
     /// Fresh-ticket book counters and bounds.
@@ -2178,6 +2164,48 @@ fn queue_reliable(
         outbox.queue(id, payload)?;
     }
     Ok(outbox.status(id).unwrap_or(OutboxStatus::Queued))
+}
+
+/// Validate and remember a fresh ticket for one recovery generation.
+fn accept_recovery_ticket(
+    inner: &PeerManagerInner,
+    slot: &PeerSlot,
+    generation: u64,
+    ticket: Ticket,
+) -> Result<u64, PeerManagerError> {
+    match inner.recovery_tickets.submit(
+        slot.peer_id,
+        ticket,
+        generation,
+        unix_now(),
+        &inner.config.candidate_policy,
+    ) {
+        Ok(grant) => {
+            let bound = grant.generation();
+            let mut runtime = slot.lock();
+            runtime.counters.recovery_tickets_accepted =
+                runtime.counters.recovery_tickets_accepted.saturating_add(1);
+            slot.push_event(
+                &mut runtime,
+                inner.now_ms(),
+                PeerEvent::RecoveryTicketAccepted { generation: bound },
+            );
+            Ok(bound)
+        }
+        Err(error) => {
+            let mut runtime = slot.lock();
+            runtime.counters.recovery_tickets_rejected =
+                runtime.counters.recovery_tickets_rejected.saturating_add(1);
+            slot.push_event(
+                &mut runtime,
+                inner.now_ms(),
+                PeerEvent::RecoveryTicketRejected {
+                    reason: RecoveryTicketRejectReason::from(&error),
+                },
+            );
+            Err(PeerManagerError::RecoveryTicket(error))
+        }
+    }
 }
 
 fn snapshot_outbox(outbox: &Outbox) -> OutboxSnapshot {
@@ -3232,6 +3260,28 @@ async fn run_peer(
     loop {
         attempt = attempt.saturating_add(1);
         if recovery.is_some() {
+            // Drain a bounded number of application-delivered fresh tickets.
+            // The channel itself bounds buffering; the app owns authentication.
+            {
+                let mut guard = slot
+                    .recovery_tickets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(receiver) = guard.as_mut() {
+                    for _ in 0..8 {
+                        match receiver.try_recv() {
+                            Ok(ticket) => {
+                                let _ = accept_recovery_ticket(&inner, &slot, generation, ticket);
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                *guard = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             if fresh_ticket.is_none() {
                 match inner
                     .recovery_tickets

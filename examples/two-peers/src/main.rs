@@ -21,7 +21,7 @@ use vecspear_connectivity::candidate::{Candidate, CandidatePolicy};
 use vecspear_connectivity::ticket::{Ticket, TicketReplayCache};
 use vecspear_connectivity::PunchError;
 use vecspear_identity::DeviceKey;
-use vecspear_protocol::{Frame, Ping, Pong};
+use vecspear_protocol::{ack_control, parse_ack_control, Frame, Ping, Pong};
 use vecspear_runtime::{Node, NodeConfig, NodeDiagnostic, NodeError, PeerSession, SessionMetrics};
 use vecspear_transport::{SessionError, TransportError};
 
@@ -1256,6 +1256,8 @@ struct MessageStats {
     sent: u32,
     received: u32,
     duplicates_suppressed: u32,
+    acks_sent: u32,
+    acks_received: u32,
     bytes_sent: u64,
     bytes_received: u64,
     rtts_ms: Vec<u64>,
@@ -1270,6 +1272,8 @@ impl MessageStats {
             "sent": self.sent,
             "received": self.received,
             "duplicates_suppressed": self.duplicates_suppressed,
+            "acks_sent": self.acks_sent,
+            "acks_received": self.acks_received,
             "bytes_sent": self.bytes_sent,
             "bytes_received": self.bytes_received,
             "rtt_samples": rtts.len(),
@@ -1341,12 +1345,24 @@ async fn exchange_messages(
                         .map_err(|e| e.to_string())?;
                 }
                 Frame::Pong(_) => {}
+                Frame::Message(message) if parse_ack_control(&message).is_some() => {
+                    stats.acks_received += 1;
+                }
                 other => break other,
             }
         };
         let rtt_ms = send_started.elapsed().as_millis() as u64;
         match frame {
             Frame::Message(message) => {
+                // Acknowledge every application message, including a duplicate:
+                // the sender clears an id only after this acknowledgement.
+                if session
+                    .send_frame(&Frame::Message(ack_control(message.id)))
+                    .await
+                    .is_ok()
+                {
+                    stats.acks_sent += 1;
+                }
                 if args.recovery && !seen_ids.insert(message.id) {
                     stats.duplicates_suppressed += 1;
                     *duplicates_suppressed += 1;

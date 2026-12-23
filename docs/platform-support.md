@@ -49,9 +49,12 @@ platform this workspace has been exercised on.
 | Session recovery (PeerManager) | **Tested** (loopback) | **Tested** (WSL2 netns, VMware Ubuntu) | **Not tested** | **Not tested** | Typed bounded recovery, cancellation, revocation and four-peer stress. |
 | Fresh-ticket recovery (PeerManager) | **Tested** (loopback) | **Tested** (WSL2 netns, VMware Ubuntu) | **Not tested** | **Not tested** | Generation-bound ticket book; address-change reconnect proven on loopback and in the two-peers lab. |
 | Recovery-aware reliable messaging | **Tested** (loopback) | **Tested** (WSL2 netns, VMware Ubuntu) | **Not tested** | **Not tested** | Bounded outbox/dedup across sessions; at-least-once with a bounded duplicate window, not exactly once. |
-| Network event interface | **Tested** (mapping) | **Tested** (mapping) | **Not tested** | **Not tested** | Platform-neutral `NetworkEvent`; caller-supplied source only. No OS watcher ships, so automatic monitoring is not claimed. |
+| Network event adapters | **Tested** (IP Helper) | **Tested** (netlink, WSL2 and VMware) | **Not implemented** | **Not implemented** | Windows interface/address notifications and Linux netlink with dedup, bounded queues and resync. macOS/Android return `Unsupported`. |
+| Ticket exchange channel | **Tested** (loopback) | **Tested** (WSL2 netns, VMware Ubuntu) | **Not tested** | **Not tested** | Application-owned bounded `mpsc` handoff into the generation-bound ticket book; example runs in-process. |
+| Durable outbox persistence | **Deferred** | **Deferred** | **Deferred** | **Deferred** | `DurableResumeStore` interface documented; no implementation. Pending delivery is in memory only. |
+| Multi-peer scale (2/4/8/16/32) | **Tested** (loopback) | **Tested** (16/32 run in namespace) | **Not tested** | **Not tested** | 8-peer test always runs; 16- and maximum-peer records are `#[ignore]`d and run explicitly. |
 | Punch V3 adaptive scheduling | **Not implemented** (V3 static) | **Not implemented** (V3 static) | **Not implemented** | **Not implemented** | V3 keeps its authenticated format and static order; Round 18 measured only a static V3 baseline. |
-| VMware Ubuntu native validation | n/a | **Tested** (Ubuntu 26.04 VM) | n/a | n/a | Workspace suite 851 passed / 0 failed / 1 ignored; kernel 7.0.0-48, rustc 1.93.1. See `docs/linux-lab.md`. |
+| VMware Ubuntu native validation | n/a | **Tested** (Ubuntu 26.04 VM) | n/a | n/a | Round 19: workspace suite 861 passed / 0 failed / 3 ignored; kernel 7.0.0-48, rustc 1.93.1. See `docs/linux-lab.md`. |
 | Shared QUIC endpoint (multi-connection) | **Tested** (transport layer) | **Tested** (WSL2 netns) | **Not tested** | **Not tested** | Four authenticated connections per endpoint in `shared_endpoint.rs`; punching is not included. |
 | Linux network simulation matrix | **Not supported** (Linux-only scripts) | **Tested** (WSL2 subset) | **Not supported** | **Not supported** | `scripts/net-sim/`; executed in WSL2 Ubuntu 26.04 network namespaces. See `docs/linux-lab.md`. |
 
@@ -114,9 +117,10 @@ untested/unsupported as listed. Encrypted production storage on Linux remains
   `192.168.187.131`): both peers authenticated and exchanged messages. WSL2 <->
   VM was not tested because this WSL instance falls back to `VirtioProxy`
   networking.
-- `NetworkEvent` is a platform-neutral interface. No OS interface watcher
-  ships for Windows, Linux, macOS or Android: applications supply events.
-  Automatic network monitoring is therefore **not claimed** on any platform.
+- `NetworkEvent` is a platform-neutral interface. Round 19 adds Windows and
+  Linux OS adapters; macOS and Android have no adapter and return
+  `Unsupported`. Applications can still supply events through
+  `ManualNetworkSource`.
 - Punch V3 keeps static target order. Only V2 uses the per-ACK attempt
   scheduler.
 

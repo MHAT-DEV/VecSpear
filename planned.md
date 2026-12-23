@@ -4,13 +4,13 @@
 core\
 **Primary implementation:** Rust\
 **Initial release target:** Direct-only MVP\
-**Status:** Round 18 complete: generation-bound fresh-ticket recovery, end-to-end
-two-peer recovery rounds, recovery-aware reliable messaging, platform-neutral
-network events and Punch V3 static evaluation. Validated on the Windows host,
-in WSL2, and natively in the VMware Ubuntu 26.04 VM. Real NAT/CGNAT, carrier,
-Wi-Fi/mobile and multi-device field evidence remain blocked. See section 12 for
-the authoritative Adaptive Direct Connectivity roadmap and section 16 for the
-progress log.
+**Status:** Round 19 complete: OS network event adapters on Windows and Linux,
+bounded fresh-ticket exchange, recovery-aware messaging with durable-storage
+boundary documented, and multi-peer scale records up to the 32-peer maximum.
+Validated on the Windows host, in WSL2, and natively in the VMware Ubuntu 26.04
+VM. Real NAT/CGNAT, carrier, Wi-Fi/mobile and multi-device field evidence remain
+blocked. See section 12 for the authoritative Adaptive Direct Connectivity
+roadmap and section 16 for the progress log.
 
 ## 1. Vision
 
@@ -553,6 +553,17 @@ The two-peers harness now executes recovery rounds with fresh ticket exchange,
 and the scenarios ran in WSL2 and in the VMware Ubuntu VM. Real Wi-Fi/mobile
 transition evidence remains blocked.
 
+Round 19 progress: `NetworkEventSource` now has real OS adapters. Windows uses IP
+Helper interface/address notifications; Linux uses netlink route notifications
+with deduplication, bounded queues and explicit resynchronization after
+overflow. Both are non-blocking and typed; unsupported platforms say so.
+Applications can deliver fresh tickets through a bounded channel attached to a
+peer, with the ticket book still validating identity, generation, expiry and
+nonce. Eight-peer recovery runs by default; 16- and 32-peer records run
+explicitly. Durable outbox persistence is deferred behind a documented
+sealed-store interface because VecSpear has no application-message key
+authority. Real Wi-Fi/mobile transition evidence remains blocked.
+
 ### 12.5 Phase D --- Router Assistance
 
 - **R6 PCP, NAT-PMP and UPnP IGD**: explicit per-mapping consent, bounded lease
@@ -630,6 +641,10 @@ These are done foundations, not part of the new phase numbering:
 | NAT behavior discovery | IMPLEMENTED, TESTED (mock/loopback) | No real NAT; filtering depends on server support; `MESSAGE-INTEGRITY` unverified |
 | Connectivity observability | IMPLEMENTED, TESTED | Local-only; percentiles are windowed; no external reporting |
 | Network simulation | PARTIAL | WSL2 and VMware recovery rows executed; carrier NAT still simulated only |
+| OS network event adapters | IMPLEMENTED (Windows, Linux) | IP Helper and netlink; macOS/Android unsupported; Windows live change not induced |
+| Fresh-ticket exchange channel | IMPLEMENTED | Application-owned bounded channel; no signaling service |
+| Durable outbox | DEFERRED | Interface documented; pending delivery is memory-only |
+| Multi-peer scale | TESTED (2/4/8/16/32) | Loopback only, explicit attempt permits |
 | Path migration / resume | PARTIAL | Initiator-only; manager recovery added; no OS watcher; no Wi-Fi/mobile evidence |
 | Multi-candidate engine | IMPLEMENTED (bounded racing) | One adopted session per node |
 | IPv6-first selection | IMPLEMENTED | Family planning and bounded fallback; no dual-stack field evidence |
@@ -823,6 +838,75 @@ outbox/dedup integration, focused loopback tests, two-peers recovery loop,
 network-event interface, V3 evaluation, stress/Linux runs, Ubuntu VM
 validation, documentation, full gates, commit.
 
+### 12.14 Round 19 plan --- Autonomous network awareness and recovery
+
+Round 19 continues from e6e75f5. Round 18 proved recovery with application-
+supplied tickets; Round 19 adds OS event sources and completes the two-process
+recovery lifecycle.
+
+Dependencies: Round 17 typed recovery, Round 18 fresh-ticket book and
+recovery-aware messaging, WSL2, and the VMware Ubuntu 26.04 VM.
+
+Workstreams and acceptance criteria:
+
+- **A (P0) --- OS network event integration.** Platform adapters behind
+  `NetworkEventSource`: Windows IP Helper notifications for interface and
+  unicast-address changes; Linux netlink route notifications for link and
+  address changes. Both deduplicate, bound their queues, expose typed errors,
+  are cancellation-safe (drop unregisters), and never busy-poll. Linux handles
+  netlink overflow by an explicit resynchronization dump. `ManualNetworkSource`
+  stays available. Unsupported platforms return `Unsupported`, never a silent
+  no-op. Public telemetry and snapshots carry counts, not private addresses.
+  Acceptance: unit tests for parsing/dedup/overflow plus live adapter tests in
+  the current Windows and Linux environments; mapping onto `PathEvent` stays
+  covered.
+- **B (P0) --- complete two-peer recovery lifecycle.** Extend the real
+  two-process lab to cover authenticated session, reliable messages, failure,
+  explicit application-owned fresh-ticket delivery, replacement
+  authentication, stable-id resume, duplicate suppression and
+  acknowledgement, for one-sided/both-sided renumbering, temporary filtering,
+  simultaneous and repeated recovery, cancellation, removal, re-registration,
+  revocation, identity-generation change and expired/replayed/foreign/stale
+  tickets. The test channel is a filesystem directory, is documented as test
+  signaling only, and never carries VecSpear application payloads. Acceptance:
+  executed scenarios with recorded outcomes, not manifest-only rows.
+- **C (P1) --- messaging durability.** Investigate opt-in persistence for
+  `Outbox` and `InboundDedup`. If implemented: atomic writes, corruption
+  detection, bounded entries/bytes/retention, preserved ids and ack state,
+  defined crash consistency, and restart tests that prove no accidental
+  duplicate delivery. If not safely portable: document the storage interface
+  and defer production implementation. Exactly-once is never claimed.
+- **D (P1) --- ticket exchange integration.** A transport-independent
+  `RecoveryTicketExchange` interface lets an application supply its own
+  authenticated signaling path, with asynchronous delivery, timeout,
+  cancellation and bounded buffering. Every ticket stays bound to peer
+  identity and recovery generation; stale, duplicate, foreign and expired
+  tickets are rejected. Signaling stays separate from payload transport. No
+  mandatory signaling service, relay, TURN or proxy is added. A runnable
+  in-process example is included.
+- **E (P1) --- multi-peer stress and reliability.** Exercise 2, 4, 8, 16 and
+  the configured maximum peers, simultaneous recoveries, event storms, lost
+  notifications, ticket-book exhaustion, outbox/dedup exhaustion,
+  cancellation during authentication, repeated address changes and restart
+  with pending delivery. Report sample sizes, success rate, time to
+  authenticated replacement, message loss/duplicates, ticket latency,
+  memory/CPU and rejected operations. No unsupported statistical claims.
+- **F --- security and documentation.** Review ticket lifecycle and replay,
+  event spoofing/malformed input, resource exhaustion, identity supersession,
+  revocation, persistence crash consistency and signaling trust boundaries.
+  Update ADRs and docs. Punch V3 stays static unless independent evidence
+  justifies a change.
+
+Non-negotiable: direct P2P application payloads only; QUIC-first; no relay,
+TURN or proxy forwarding; no silent downgrade; Punch V2/V3 compatibility;
+identity-generation checks, replay protection and revocation preserved; typed
+errors and bounded resources; cancellation-safe lifecycle; no homemade
+cryptography; no unsupported platform or network claims.
+
+Implementation order: this plan, OS adapters, two-peer lifecycle harness,
+ticket exchange API, durability investigation, stress matrix, security/docs,
+verification, commit.
+
 ## 12A. Legacy product phase plan (superseded; retained for history)
 
 ### Phase 0 --- Repository and Architecture Foundation
@@ -991,14 +1075,15 @@ acceptance criteria have been tested and evidenced.**
 
 ## 16. Implementation Progress
 
-**Current status (Round 18):** Phase A is implemented. Phase B has coordinated
+**Current status (Round 19):** Phase A is implemented. Phase B has coordinated
 racing, generation-safe adoption, bounded pair scheduling and per-ACK V2
-scheduling. Phase C now has fresh-ticket recovery, recovery-aware reliable
-messaging, a caller-fed network event interface and executed two-peer recovery
-rounds in WSL2 and in a native VMware Ubuntu VM. One shared `NodeIdentity`
-serves all peers. Punch V3 remains static. Real NAT/CGNAT, carrier,
-Wi-Fi/mobile and multi-device field evidence remain blocked. OpenMLS group
-encryption remains blocked. The detailed round-by-round log follows.
+scheduling. Phase C now has OS network event adapters for Windows and Linux,
+bounded fresh-ticket exchange, recovery-aware reliable messaging and scale
+records up to 32 loopback peers. One shared `NodeIdentity` serves all peers.
+Punch V3 remains static. Durable outbox persistence is deferred behind a
+documented sealed-store interface. Real NAT/CGNAT, carrier, Wi-Fi/mobile and
+multi-device field evidence remain blocked. OpenMLS group encryption remains
+blocked. The detailed round-by-round log follows.
 
 ### Session 2026-12-22 - Phase 0 complete, Phase 1 PoC implemented
 
@@ -2441,3 +2526,81 @@ Explicitly not done:
 Round 18 closes the accept-side reconnect gap with an application-supplied
 fresh ticket and proves recovery rounds on Windows, WSL2 and a native Ubuntu
 VM. It still does not prove carrier mobility or exactly-once messaging.
+
+### Session 2026-12-23 (twenty-fourth session) --- Autonomous network awareness and recovery (round 19)
+
+Git state before implementation: HEAD e6e75f5, main tracking origin/main with one
+unpushed commit. `origin` was unreachable at the start of Round 18 and reachable
+now, so e6e75f5 was pushed to main first (`0585367..e6e75f5`) without rewriting
+history. Round 19 then continued from that commit.
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: exit 0.
+- `cargo test --workspace --locked --offline` (Windows host): 871 passed,
+  0 failed, 3 ignored across 73 suites.
+- WSL2 Ubuntu 26.04 netns (`--test-threads=1`): 861 passed, 0 failed, 3 ignored.
+- VMware Ubuntu 26.04 VM (kernel 7.0.0-48-generic, rustc 1.93.1): 861 passed,
+  0 failed, 3 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`:
+  exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+- License check: passed (`MIT OR Apache-2.0` unchanged).
+- Explicit stress records: 16-peer and 32-peer recovery passed on the host, in
+  WSL2 (2.75 s / 5.55 s) and in VMware Ubuntu (1.99 s / 3.84 s).
+- Live Linux netlink check: 10 events (interface up/down, address add/remove)
+  observed in both WSL2 and VMware Ubuntu.
+- Two-peers recovery matrix (5 scenarios x 3 rounds): VMware Ubuntu 14/15
+  attempts, WSL2 13/15; every scenario reached a successful round.
+
+Workstream status:
+- A --- OS network event integration: **IMPLEMENTED**. `NetworkEventSource`
+  now returns typed address-free errors. Windows uses IP Helper interface and
+  unicast-address notifications with bounded callback state and cancellation on
+  drop; Linux uses netlink route notifications with deduplication, a bounded
+  queue and explicit resynchronization after overflow. `PathEventPump` maps
+  events onto `PathEvent`. macOS and Android report `Unsupported` (ADR 0038).
+- B --- complete two-peer recovery: **PARTIAL**. The two-process lab covers
+  repeated rounds with stable identity and ids, one-sided and both-sided
+  renumbering, temporary and repeated filtering, a lossy path, acknowledgement,
+  and duplicate accounting. Fresh-ticket channel recovery and removal/
+  re-registration have manager integration tests; expired, foreign, duplicate
+  and stale tickets are typed. Revocation and identity-generation changes are
+  covered by existing manager/session tests, not by the two-process lab.
+- C --- messaging durability: **DEFERRED**. No plaintext payload persistence
+  was added. `DurableResumeStore` documents the required sealed, atomic,
+  corruption-detecting application-owned storage and its crash semantics
+  (ADR 0037).
+- D --- ticket exchange integration: **IMPLEMENTED**. `PeerRegistration::
+  with_recovery_tickets` attaches a bounded application-owned channel; the
+  manager drains at most eight per attempt and the ticket book still validates
+  identity, generation, expiry and nonce. The runnable
+  `recovery_ticket_exchange` example demonstrates the exchange (ADR 0039).
+- E --- multi-peer stress and reliability: **IMPLEMENTED (bounded)**. The
+  8-peer recovery test runs by default; 16-peer and 32-peer records are
+  explicit and passed on all three environments. Ticket-book, outbox and dedup
+  bounds are tested. No process-restart durability and no carrier-scale claim.
+- F --- security and documentation: **IMPLEMENTED**. ADR 0037-0039, architecture,
+  connectivity, security model, platform support, testing, Linux lab and this
+  plan were updated. Punch V3 remains static.
+
+Completed:
+- [x] Windows and Linux OS network adapters with dedup, bounds, typed errors
+      and resync.
+- [x] Live Linux adapter check and Windows registration/resync tests.
+- [x] Bounded fresh-ticket channel plus a runnable in-process exchange example.
+- [x] Sealed durable-store interface and explicit deferral of persistence.
+- [x] 8-peer default stress plus passed 16-peer and 32-peer records.
+- [x] WSL2 and VMware Ubuntu full suites and recovery matrices.
+
+Explicitly not done:
+- No live Windows interface-change induction (would modify host networking).
+- No macOS or Android adapter.
+- No durable outbox implementation and no restart test for pending delivery.
+- No two-process manager lab covering revocation, identity supersession,
+  cancellation during authentication, or every ticket rejection end to end.
+- No Wi-Fi/mobile handover, carrier CGNAT or multi-device field evidence.
+- Punch V3 remains static.
+
+Round 19 adds real OS awareness and bounded scale evidence without weakening
+the direct-only data plane or claiming exactly-once delivery.

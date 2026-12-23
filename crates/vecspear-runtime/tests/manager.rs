@@ -1198,6 +1198,285 @@ async fn snapshot_is_bounded_private_and_aggregated() {
 }
 
 #[tokio::test]
+async fn eight_peer_recovery_stays_bounded() {
+    let mut config = manager_config();
+    config.max_peers = 8;
+    config.max_concurrent_attempts = 2;
+    config.recovery.policy.max_attempts = 2;
+    config.recovery.policy.initial_backoff = Duration::from_millis(10);
+    config.recovery.policy.max_backoff = Duration::from_millis(20);
+    config.punch.timeout = Duration::from_secs(1);
+    config.attempt_timeout = Duration::from_secs(2);
+    let manager = PeerManager::new(NodeIdentity::from_key(key(126)), config).expect("manager");
+    let mut peers = Vec::new();
+    let mut sessions = Vec::new();
+    let mut drains = Vec::new();
+    for seed in 60..68u8 {
+        let (peer, session_rx, drain) = register_draining_peer(&manager, seed, loopback()).await;
+        peers.push(peer);
+        sessions.push(session_rx);
+        drains.push(drain);
+    }
+    for peer in &peers {
+        manager.start(*peer).await.expect("start");
+    }
+    let mut live = Vec::new();
+    for session in sessions {
+        live.push(
+            timeout(Duration::from_secs(10), session)
+                .await
+                .expect("join")
+                .expect("session"),
+        );
+    }
+    for peer in &peers {
+        wait_connected(&manager, *peer).await;
+    }
+    for peer in &peers {
+        manager.recover(*peer).await.expect("recover");
+    }
+    for peer in &peers {
+        wait_recovering(&manager, *peer).await;
+    }
+    for peer in &peers[..4] {
+        manager.cancel(*peer).await.expect("cancel");
+        assert_eq!(manager.peer_state(*peer), Some(PeerState::Cancelled));
+    }
+    for peer in &peers[4..] {
+        wait_failed(&manager, *peer).await;
+    }
+    let snapshot = manager.snapshot();
+    assert_eq!(snapshot.peers, 8);
+    assert_eq!(snapshot.aggregate.recoveries, 8);
+    assert!(snapshot.aggregate.recovery_failures >= 4);
+    drop(live);
+    manager.shutdown().await;
+    for drain in drains {
+        drain.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "resource-heavy: run explicitly for the 16-peer stress record"]
+async fn sixteen_peer_recovery_stays_bounded() {
+    let mut config = manager_config();
+    config.max_peers = 16;
+    config.max_concurrent_attempts = 4;
+    config.recovery.policy.max_attempts = 2;
+    config.recovery.policy.initial_backoff = Duration::from_millis(10);
+    config.recovery.policy.max_backoff = Duration::from_millis(20);
+    config.punch.timeout = Duration::from_secs(1);
+    config.attempt_timeout = Duration::from_secs(2);
+    let manager = PeerManager::new(NodeIdentity::from_key(key(127)), config).expect("manager");
+    let mut peers = Vec::new();
+    let mut sessions = Vec::new();
+    let mut drains = Vec::new();
+    for seed in 70..86u8 {
+        let (peer, session_rx, drain) = register_draining_peer(&manager, seed, loopback()).await;
+        peers.push(peer);
+        sessions.push(session_rx);
+        drains.push(drain);
+    }
+    for peer in &peers {
+        manager.start(*peer).await.expect("start");
+    }
+    let mut live = Vec::new();
+    for session in sessions {
+        live.push(
+            timeout(Duration::from_secs(15), session)
+                .await
+                .expect("join")
+                .expect("session"),
+        );
+    }
+    for peer in &peers {
+        wait_connected(&manager, *peer).await;
+    }
+    for peer in &peers {
+        manager.recover(*peer).await.expect("recover");
+    }
+    for peer in &peers[..8] {
+        wait_recovering(&manager, *peer).await;
+        manager.cancel(*peer).await.expect("cancel");
+    }
+    for peer in &peers[8..] {
+        wait_recovering(&manager, *peer).await;
+    }
+    let snapshot = manager.snapshot();
+    assert_eq!(snapshot.peers, 16);
+    assert_eq!(snapshot.aggregate.recoveries, 16);
+    drop(live);
+    manager.shutdown().await;
+    for drain in drains {
+        drain.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "resource-heavy: run explicitly for the maximum-peer stress record"]
+async fn maximum_peer_recovery_stays_bounded() {
+    let mut config = manager_config();
+    config.max_peers = vecspear_runtime::manager::MAX_PEERS;
+    config.max_concurrent_attempts = 8;
+    config.recovery.policy.max_attempts = 2;
+    config.recovery.policy.initial_backoff = Duration::from_millis(10);
+    config.recovery.policy.max_backoff = Duration::from_millis(20);
+    config.punch.timeout = Duration::from_secs(1);
+    config.attempt_timeout = Duration::from_secs(2);
+    let manager = PeerManager::new(NodeIdentity::from_key(key(250)), config).expect("manager");
+    let mut peers = Vec::new();
+    let mut sessions = Vec::new();
+    let mut drains = Vec::new();
+    for seed in 100..132u8 {
+        let (peer, session_rx, drain) = register_draining_peer(&manager, seed, loopback()).await;
+        peers.push(peer);
+        sessions.push(session_rx);
+        drains.push(drain);
+    }
+    for peer in &peers {
+        manager.start(*peer).await.expect("start");
+    }
+    let mut live = Vec::new();
+    for session in sessions {
+        live.push(
+            timeout(Duration::from_secs(30), session)
+                .await
+                .expect("join")
+                .expect("session"),
+        );
+    }
+    for peer in &peers {
+        wait_connected(&manager, *peer).await;
+    }
+    for peer in &peers {
+        manager.recover(*peer).await.expect("recover");
+    }
+    for peer in &peers[..16] {
+        wait_recovering(&manager, *peer).await;
+        manager.cancel(*peer).await.expect("cancel");
+    }
+    for peer in &peers[16..] {
+        wait_recovering(&manager, *peer).await;
+    }
+    let snapshot = manager.snapshot();
+    assert_eq!(snapshot.peers, vecspear_runtime::manager::MAX_PEERS);
+    assert_eq!(snapshot.aggregate.recoveries, 32);
+    drop(live);
+    manager.shutdown().await;
+    for drain in drains {
+        drain.abort();
+    }
+}
+
+#[tokio::test]
+async fn expired_recovery_ticket_is_rejected() {
+    let mut config = manager_config();
+    config.recovery.max_stale_ticket_attempts = 1;
+    config.recovery.resolve_simultaneous = false;
+    config.recovery.policy.max_attempts = 2;
+    config.recovery.policy.initial_backoff = Duration::from_millis(10);
+    config.recovery.policy.max_backoff = Duration::from_millis(20);
+    config.punch.timeout = Duration::from_millis(100);
+    config.attempt_timeout = Duration::from_millis(300);
+    let manager = PeerManager::new(NodeIdentity::from_key(key(133)), config).expect("manager");
+    let (peer, session_rx, drain) = register_draining_peer(&manager, 54, loopback()).await;
+    manager.start(peer).await.expect("start");
+    let _remote = timeout(Duration::from_secs(10), session_rx)
+        .await
+        .expect("join")
+        .expect("session");
+    wait_connected(&manager, peer).await;
+    manager.recover(peer).await.expect("recover");
+    wait_recovering(&manager, peer).await;
+
+    let now = unix_now();
+    let expired = Ticket::issue(
+        &key(54),
+        vec![Candidate::host(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            4321,
+        )))],
+        [0xEEu8; 16],
+        now.saturating_sub(120),
+        Duration::from_secs(60),
+        &CandidatePolicy::loopback_for_tests(),
+    )
+    .expect("expired ticket");
+    assert!(matches!(
+        manager.submit_recovery_ticket(peer, expired),
+        Err(PeerManagerError::RecoveryTicket(
+            vecspear_connectivity::recovery::RecoveryTicketError::Ticket(
+                vecspear_connectivity::ticket::TicketError::Expired { .. }
+            )
+        ))
+    ));
+    manager.shutdown().await;
+    drain.abort();
+}
+
+#[tokio::test]
+async fn removal_during_recovery_is_terminal_and_reregistration_works() {
+    let mut config = manager_config();
+    config.recovery.max_stale_ticket_attempts = 1;
+    config.recovery.resolve_simultaneous = false;
+    config.recovery.policy.max_attempts = 2;
+    config.recovery.policy.initial_backoff = Duration::from_millis(10);
+    config.recovery.policy.max_backoff = Duration::from_millis(20);
+    config.punch.timeout = Duration::from_millis(100);
+    config.attempt_timeout = Duration::from_millis(300);
+    let manager = PeerManager::new(NodeIdentity::from_key(key(134)), config).expect("manager");
+    let (peer, session_rx, drain) = register_draining_peer(&manager, 55, loopback()).await;
+    manager.start(peer).await.expect("start");
+    let _remote = timeout(Duration::from_secs(10), session_rx)
+        .await
+        .expect("join")
+        .expect("session");
+    wait_connected(&manager, peer).await;
+    manager.recover(peer).await.expect("recover");
+    wait_recovering(&manager, peer).await;
+    manager.remove(peer).await.expect("remove");
+    assert_eq!(manager.peer_state(peer), None);
+    assert!(matches!(
+        manager.submit_recovery_ticket(
+            peer,
+            Ticket::issue(
+                &key(55),
+                vec![Candidate::host(SocketAddr::from((
+                    Ipv4Addr::LOCALHOST,
+                    4322
+                )))],
+                [0xEFu8; 16],
+                unix_now(),
+                Duration::from_secs(60),
+                &CandidatePolicy::loopback_for_tests(),
+            )
+            .expect("ticket")
+        ),
+        Err(PeerManagerError::UnknownPeer(_))
+    ));
+
+    // The same peer id can be registered again with a new ticket.
+    let remote = Node::bind(remote_config(55, loopback()))
+        .await
+        .expect("second remote");
+    let (sender, mut receiver) = mpsc::channel(8);
+    manager
+        .register(
+            PeerRegistration::accept(peer, remote.ticket().clone()).with_local_tickets(sender),
+        )
+        .expect("re-register");
+    manager.start(peer).await.expect("restart");
+    let local = receiver.recv().await.expect("local ticket");
+    let _session = timeout(Duration::from_secs(5), remote.connect(&local))
+        .await
+        .expect("connect timeout")
+        .expect("connect");
+    wait_connected(&manager, peer).await;
+    manager.shutdown().await;
+    drain.abort();
+}
+
+#[tokio::test]
 async fn reliable_messaging_acknowledges_and_deduplicates() {
     let manager =
         PeerManager::new(NodeIdentity::from_key(key(131)), manager_config()).expect("manager");

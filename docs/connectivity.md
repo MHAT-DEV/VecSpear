@@ -1085,10 +1085,18 @@ never replace a newer session. See ADR 0035.
 
 `NetworkEvent::to_path_event` maps them onto the existing `PathEvent` state
 machine; a degradation is recorded without forcing a reconnect. Sources
-implement `NetworkEventSource`. `ManualNetworkSource` is the bounded,
-caller-supplied implementation. No operating-system watcher ships in this
-offline build, so automatic interface monitoring is **not claimed** on any
-platform. A platform adapter can be added later without changing the core.
+implement `NetworkEventSource` and return typed, address-free errors.
+`ManualNetworkSource` is the bounded caller-supplied implementation.
+Round 19 adds OS adapters:
+
+- Windows: IP Helper interface and unicast-address notifications.
+- Linux: netlink route link/address notifications, with bounded queues,
+  deduplication and explicit resynchronization after `ENOBUFS` or overflow.
+
+`PathEventPump` composes a source with the current socket addresses and yields
+`PathEvent` values for `PeerManager::note_path_event`. macOS and Android have no
+adapter and report `Unsupported`; they are not claimed to monitor
+automatically.
 
 ### 11.3 Reliable messaging across recovery
 

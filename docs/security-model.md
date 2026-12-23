@@ -82,6 +82,10 @@ Last updated: 2026-12-23 (Round 16).
 | T39 | A message is reported delivered without a remote acknowledgement | outbox states queued/sent/ambiguous/acknowledged; only an acknowledgement control message removes an entry | implemented, tested |
 | T40 | A resend after recovery is delivered twice to the application | bounded inbound dedup across sessions; duplicates are re-acknowledged and suppressed | implemented, tested; bounded window, not exactly once |
 | T41 | Recovery state grows without bound | outbox entries/bytes, dedup ids, completed-id history, ticket capacity and nonce history are all capped; at the cap work is rejected | implemented, tested |
+| T42 | A spoofed or malformed OS network notification steers the path | adapters consume only kernel/OS-originated notifications (netlink socket or IP Helper callbacks), validate lengths before reads, and expose typed errors; events still only produce path hints, never authorization | implemented; Linux live-tested, Windows registration/resync tested |
+| T43 | An event storm exhausts memory or hides a real change | deduplication by interface/address, bounded queue, overflow clears stale events and requires explicit resync; counters carry no addresses | implemented, tested |
+| T44 | A stale or foreign ticket enters through the application channel | the exchange is only a bounded handoff; the ticket book re-verifies identity, expiry, generation and single-use nonce before use | implemented, tested |
+| T45 | Pending payloads leak through persistence | no persistence is implemented; the documented `DurableResumeStore` contract requires application-owned encryption, authentication and atomic writes | deferred by design; no plaintext write path exists |
 
 ## 4. Assumptions
 

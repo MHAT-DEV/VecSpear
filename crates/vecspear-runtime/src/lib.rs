@@ -87,10 +87,11 @@ pub const MAX_DEFERRED_FRAMES: usize = 16;
 
 /// Path and resume types re-exported for runtime users.
 pub use vecspear_transport::{
-    DedupOutcome, InboundDedup, ManualNetworkSource, MessageId, NetworkEvent, NetworkEventSource,
-    OutboundState, Outbox, OutboxStatus, PathDiagnostics, PathEvent, PathFailureKind, PathPolicy,
-    PathState, PathTransition, ResumeError, MAX_DEDUP_ENTRIES, MAX_OUTBOX_BYTES,
-    MAX_OUTBOX_ENTRIES, MAX_PATH_HISTORY,
+    DedupOutcome, DurableResumeStore, InboundDedup, ManualNetworkSource, MessageId, NetworkEvent,
+    NetworkEventError, NetworkEventSource, OutboundState, Outbox, OutboxStatus, PathDiagnostics,
+    PathEvent, PathFailureKind, PathPolicy, PathState, PathTransition, PlatformNetworkWatcher,
+    ResumeError, ResumeStoreError, MAX_DEDUP_ENTRIES, MAX_OUTBOX_BYTES, MAX_OUTBOX_ENTRIES,
+    MAX_PATH_HISTORY,
 };
 
 /// Connectivity observability types re-exported for runtime users.

@@ -273,3 +273,65 @@ messages and rejects stale state on two independent Linux kernels as well as
 Windows. It does not prove carrier CGNAT, real Wi-Fi/mobile handover,
 multi-device interoperability or production reliability. VMware NAT is not a
 carrier network.
+
+## Round 19: OS network adapters and scale
+
+The VMware Ubuntu 26.04.1 VM (kernel 7.0.0-48-generic, rustc 1.93.1, 4 vCPU,
+7.7 GiB) and WSL2 Ubuntu 26.04 (kernel 6.18.26.1, rustc 1.100.1) were reused; no
+VM was recreated and nothing was installed on the Windows host.
+
+### Final workspace suites
+
+| Environment | Suites | Passed | Failed | Ignored |
+| --- | --- | --- | --- | --- |
+| Windows host | 73 | 871 | 0 | 3 |
+| WSL2 (netns, `--test-threads=1`) | 73 | 861 | 0 | 3 |
+| VMware Ubuntu VM | 73 | 861 | 0 | 3 |
+
+The three ignored tests are the resource-heavy 16-peer and 32-peer recovery
+records plus one pre-existing ignored test. Both records were run explicitly and
+passed: WSL2 2.75 s (16) and 5.55 s (32); VMware Ubuntu 1.99 s (16) and 3.84 s
+(32).
+
+### Live netlink adapter check
+
+`scripts/net-sim/netwatch-live.sh` creates one temporary namespace, starts
+`netwatch_live`, then creates a veth pair, brings it up, adds an address, brings
+it down and deletes it. Both Linux environments observed interface up/down and
+address add/remove notifications (10 events in each recorded run). The Windows
+adapter was tested live for registration and table resynchronization; a real
+Windows interface change was not induced because that would modify host
+networking.
+
+### Two-peers recovery matrix
+
+Three rounds per scenario, `--attempt-delay-ms 700`, with stable identity,
+stable message ids and acknowledgement of every received message:
+
+| Scenario | VMware successes/attempts | WSL2 successes/attempts |
+| --- | --- | --- |
+| `recovery_renumber_client` | 3/3 | 3/3 |
+| `recovery_renumber_both` | 2/3 | 2/3 |
+| `recovery_temporary_filter` | 3/3 | 2/3 |
+| `recovery_filter_repeated` | 3/3 | 3/3 |
+| `recovery_lossy_path` | 3/3 | 3/3 |
+| **Total** | **14/15** | **13/15** |
+
+The failed attempts are the round interrupted by the mid-run renumber or
+filter; the next round reconnected. No scenario ended without a successful
+round.
+
+### What changed from Round 18
+
+- OS notification adapters exist and were exercised live on Linux.
+- Multi-peer recovery records now cover 8 (default), 16 and 32 peers.
+- Durable outbox persistence was deliberately deferred: no VecSpear-managed
+  plaintext payload file exists.
+
+### Remaining limitations
+
+- Namespace and VMware NAT are not carrier CGNAT.
+- No Wi-Fi/mobile handover or multi-device field test.
+- No live Windows interface-change induction.
+- macOS and Android have no network event adapter.
+- Durable outbox persistence is not implemented.

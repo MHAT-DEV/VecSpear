@@ -1285,6 +1285,7 @@ name = "vecspear-transport"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "libc",
  "quinn",
  "rand 0.9.5",
  "rcgen",
@@ -1295,6 +1296,7 @@ dependencies = [
  "vecspear-core",
  "vecspear-identity",
  "vecspear-protocol",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

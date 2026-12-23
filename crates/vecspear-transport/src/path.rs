@@ -534,6 +534,15 @@ pub enum NetworkEvent {
         /// Observed degradation class.
         reason: PathFailureKind,
     },
+    /// The source lost events and rebuilt its view from a full snapshot.
+    ///
+    /// Counts only: no address is carried, so telemetry cannot leak one.
+    Resynchronized {
+        /// Interfaces observed in the snapshot.
+        interfaces: u16,
+        /// Unicast addresses observed in the snapshot.
+        addresses: u16,
+    },
 }
 
 impl NetworkEvent {
@@ -558,6 +567,7 @@ impl NetworkEvent {
             Self::AvailabilityChanged { available: true } => Some(PathEvent::NetworkRestored),
             Self::AvailabilityChanged { available: false } => Some(PathEvent::NetworkLost),
             Self::PathDegraded { reason } => Some(PathEvent::PathDegraded { reason }),
+            Self::Resynchronized { .. } => None,
         }
     }
 
@@ -571,18 +581,72 @@ impl NetworkEvent {
             Self::AvailabilityChanged { available: true } => "availability-up",
             Self::AvailabilityChanged { available: false } => "availability-down",
             Self::PathDegraded { .. } => "path-degraded",
+            Self::Resynchronized { .. } => "resynchronized",
         }
     }
+}
+
+/// Typed failure of a platform network event source.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NetworkEventError {
+    /// This platform has no adapter in this build.
+    #[error("network event monitoring is unsupported on {platform}")]
+    Unsupported {
+        /// Platform label.
+        platform: &'static str,
+    },
+    /// The OS refused access to its notification API.
+    #[error("network event monitoring permission denied")]
+    PermissionDenied,
+    /// An OS call failed. Only a static context and the error kind are kept.
+    #[error("network event source failed in {context}: {kind:?}")]
+    Io {
+        /// What was being done.
+        context: &'static str,
+        /// OS error kind.
+        kind: std::io::ErrorKind,
+    },
+    /// Kernel or OS notification buffers overflowed.
+    ///
+    /// The caller must call `resync` on the source before trusting further
+    /// events.
+    #[error("network event source lost {dropped} event(s); resynchronization required")]
+    LostEvents {
+        /// At least this many events were dropped.
+        dropped: u64,
+    },
+    /// A notification could not be parsed and was discarded.
+    #[error("malformed network notification: {detail}")]
+    Malformed {
+        /// Bounded static detail.
+        detail: &'static str,
+    },
+    /// The source was already closed.
+    #[error("network event source is closed")]
+    Closed,
 }
 
 /// A source of platform-neutral network observations.
 ///
 /// Implementations may poll an OS API, wrap a caller's queue or forward events
-/// from a language binding. No OS watcher is shipped in this offline build;
-/// see the platform-support documentation.
-pub trait NetworkEventSource {
-    /// Take the next pending observation, if any.
-    fn poll_network_event(&mut self) -> Option<NetworkEvent>;
+/// from a language binding. Implementations are non-blocking and never busy
+/// poll. Dropping an OS-backed source unregisters it.
+pub trait NetworkEventSource: Send {
+    /// Take the next pending observation.
+    ///
+    /// `Ok(None)` means nothing is pending right now. Errors are typed and
+    /// bounded; no error carries an address or other private detail.
+    fn poll_network_event(&mut self) -> Result<Option<NetworkEvent>, NetworkEventError>;
+
+    /// Rebuild state after [`NetworkEventError::LostEvents`].
+    ///
+    /// Sources that cannot resynchronize return
+    /// [`NetworkEventError::Unsupported`].
+    fn resync(&mut self) -> Result<(), NetworkEventError> {
+        Err(NetworkEventError::Unsupported {
+            platform: std::env::consts::OS,
+        })
+    }
 }
 
 /// Bounded caller-supplied network event queue.
@@ -641,8 +705,8 @@ impl ManualNetworkSource {
 }
 
 impl NetworkEventSource for ManualNetworkSource {
-    fn poll_network_event(&mut self) -> Option<NetworkEvent> {
-        self.queue.pop_front()
+    fn poll_network_event(&mut self) -> Result<Option<NetworkEvent>, NetworkEventError> {
+        Ok(self.queue.pop_front())
     }
 }
 
@@ -858,12 +922,12 @@ mod tests {
         assert_eq!(source.len(), 2);
         assert_eq!(
             source.poll_network_event(),
-            Some(NetworkEvent::AvailabilityChanged { available: false })
+            Ok(Some(NetworkEvent::AvailabilityChanged { available: false }))
         );
         assert_eq!(
             source.poll_network_event(),
-            Some(NetworkEvent::AvailabilityChanged { available: true })
+            Ok(Some(NetworkEvent::AvailabilityChanged { available: true }))
         );
-        assert_eq!(source.poll_network_event(), None);
+        assert_eq!(source.poll_network_event(), Ok(None));
     }
 }

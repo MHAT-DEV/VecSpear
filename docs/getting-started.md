@@ -196,6 +196,15 @@ Each round rebinds, so both sides renumber by default. Pin one side with
 reconnects, duplicate ids suppressed and unique inbound ids. This is
 at-least-once with a bounded duplicate window, not exactly-once delivery.
 
+Two more runnable probes:
+
+```powershell
+# Observe OS interface/address notifications for a bounded time.
+cargo run -p vecspear-transport --example netwatch_live
+# Fresh-ticket channel, replacement session and stable-id resend.
+cargo run -p vecspear-runtime --example recovery_ticket_exchange
+```
+
 ## Group foundation (no encryption yet)
 
 `vecspear-group` provides the Rust-side group boundary: identity-bound member

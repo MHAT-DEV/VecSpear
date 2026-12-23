@@ -799,3 +799,28 @@ suppressed at the application dedup layer. Linux namespace runs are recorded in
 
 Guarantee under test: at-least-once with a bounded duplicate window. No test
 proves exactly-once delivery.
+
+## 10. Round 19 network awareness and scale tests
+
+- `vecspear-transport` `netwatch::tests`: bounded event pump and address
+  mapping.
+- `vecspear-transport` `netwatch::linux::tests`: netlink alignment, address
+  parsing, live socket open/resync, duplicate suppression on repeated address
+  notifications, queue overflow requiring resync, and resync recovery.
+- `vecspear-transport` `netwatch::windows::tests`: live IP Helper registration
+  plus table resynchronization, and typed failure propagation.
+- `scripts/net-sim/netwatch-live.sh`: real veth/address/up/down changes observed
+  by the Linux adapter in a disposable namespace (10 events in the recorded
+  run).
+- `vecspear-runtime` `manager.rs`: an 8-peer recovery test runs by default;
+  `sixteen_peer_recovery_stays_bounded` and
+  `maximum_peer_recovery_stays_bounded` (32 peers) are `#[ignore]`d records run
+  explicitly because they are resource-heavy.
+- `vecspear-runtime` `recovery_ticket_exchange` example exercises the bounded
+  fresh-ticket channel, replacement session, stable-id resend and
+  acknowledgement.
+
+Not covered by an automated test: a live Windows interface change. The adapter
+registers and resyncs against the real OS, but inducing an interface change
+would modify the host's networking, so the notification callback path is only
+structurally exercised there. Linux has the live veth test.

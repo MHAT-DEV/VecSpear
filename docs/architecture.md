@@ -316,6 +316,21 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
     same id. Only an acknowledgement control message clears it (ADR 0036).
 37. **Duplicates are bounded, not eliminated.** At-least-once delivery with a
     bounded dedup window is the guarantee. Exactly-once is not claimed.
-38. **Network events are platform-neutral and caller-fed.** The core maps
-    interface, address, availability and degradation observations onto path
-    events. No OS watcher ships in this build.
+38. **Network events are platform-neutral, with OS adapters behind the
+    interface.** Windows IP Helper and Linux netlink adapters are bounded,
+    deduplicating and non-blocking; overflow requires an explicit resync.
+    Unsupported platforms say so. Events are hints, never authorization
+    (ADR 0038).
+39. **Signaling stays application-owned.** A bounded ticket channel is only a
+    handoff; the ticket book remains the validator. No centralized signaling
+    service, relay or payload forwarding is added (ADR 0039).
+40. **Persistence of pending messages is deferred, not faked.** The documented
+    store contract requires application-owned encryption and atomic writes.
+    Without a store, a restart loses pending delivery state and never reports
+    it as delivered (ADR 0037).
+41. **OS notifications use narrowly contained unsafe FFI.** Unsafe code is
+    denied crate-wide and allowed only in adapter modules with documented
+    pointer/handle invariants.
+42. **Scale evidence is bounded.** Multi-peer tests cover 2, 4, 8, 16 and the
+    32-peer maximum on loopback with explicit attempt permits; they do not
+    prove carrier-scale or multi-device behavior.

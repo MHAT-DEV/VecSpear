@@ -446,6 +446,44 @@ impl InboundDedup {
     }
 }
 
+/// Failure of an application-supplied durable resume store.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ResumeStoreError {
+    /// No secure store is configured on this platform.
+    #[error("durable resume storage is unavailable")]
+    Unavailable,
+    /// Stored bytes failed authentication or decoding.
+    #[error("durable resume record is corrupt")]
+    Corrupt,
+    /// The backing store failed.
+    #[error("durable resume store failed: {0}")]
+    Io(String),
+}
+
+/// Application-supplied durable storage for resume state.
+///
+/// # Security contract
+///
+/// `store` receives already-sealed bytes and must keep them confidential and
+/// authenticated at rest: VecSpear does not write plaintext payloads to disk.
+/// An implementation is expected to encrypt and authenticate the record with a
+/// key it owns, write atomically (temporary file plus rename, or a transactional
+/// database), detect corruption on load, and enforce its own retention bound.
+///
+/// No implementation is shipped in this round. The interface exists so an
+/// application can plug in an OS vault or encrypted database without changing
+/// the outbox/dedup semantics. A missing store means pending delivery is lost
+/// on restart, which is reported as such and never converted into a false
+/// "delivered" claim.
+pub trait DurableResumeStore: Send + Sync {
+    /// Load the last sealed record, if any.
+    fn load(&self) -> Result<Option<Vec<u8>>, ResumeStoreError>;
+    /// Atomically replace the sealed record.
+    fn store(&self, sealed: &[u8]) -> Result<(), ResumeStoreError>;
+    /// Remove the record.
+    fn clear(&self) -> Result<(), ResumeStoreError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
