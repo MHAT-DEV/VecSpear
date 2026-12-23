@@ -114,8 +114,11 @@ pub use windows::WindowsNetworkWatcher;
 #[derive(Debug)]
 pub enum PlatformNetworkWatcher {
     /// Linux netlink route watcher.
+    ///
+    /// Boxed because the netlink watcher is much larger than the other
+    /// variants; the enum is created once per process.
     #[cfg(target_os = "linux")]
-    Linux(LinuxNetworkWatcher),
+    Linux(Box<LinuxNetworkWatcher>),
     /// Windows IP Helper watcher.
     #[cfg(windows)]
     Windows(WindowsNetworkWatcher),
@@ -132,10 +135,10 @@ impl PlatformNetworkWatcher {
         #[cfg(target_os = "linux")]
         {
             match LinuxNetworkWatcher::open() {
-                Ok(watcher) => return Self::Linux(watcher),
+                Ok(watcher) => return Self::Linux(Box::new(watcher)),
                 Err(error) => {
                     // A failed open is still a typed error through poll.
-                    return Self::Linux(LinuxNetworkWatcher::failed(error));
+                    return Self::Linux(Box::new(LinuxNetworkWatcher::failed(error)));
                 }
             }
         }

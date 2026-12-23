@@ -1133,11 +1133,16 @@ async fn nat_profile_changes_applied_punch_cadence() {
     .await;
     manager.start(restrictive).await.expect("start restrictive");
     manager.start(permissive).await.expect("start permissive");
+    // Keep both remote sessions alive: dropping one closes the manager's
+    // session, and wait_connected would then race with SessionClosed.
+    let mut remotes = Vec::new();
     for remote in [restrictive_remote, permissive_remote] {
-        timeout(Duration::from_secs(10), remote)
-            .await
-            .expect("join")
-            .expect("task");
+        remotes.push(
+            timeout(Duration::from_secs(10), remote)
+                .await
+                .expect("join")
+                .expect("task"),
+        );
     }
     wait_connected(&manager, restrictive).await;
     wait_connected(&manager, permissive).await;

@@ -654,7 +654,7 @@ mod tests {
                 attr,
                 libc::rtattr {
                     rta_len: attr_len as u16,
-                    rta_type: libc::IFA_ADDRESS as u16,
+                    rta_type: libc::IFA_ADDRESS,
                 },
             );
             std::ptr::copy_nonoverlapping(
@@ -677,7 +677,7 @@ mod tests {
             Err(NetworkEventError::PermissionDenied) => return,
             Err(error) => panic!("open: {error}"),
         };
-        let bytes = address_message(libc::RTM_NEWADDR as u16, 9, [10, 9, 9, 9]);
+        let bytes = address_message(libc::RTM_NEWADDR, 9, [10, 9, 9, 9]);
         watcher.parse(&bytes).expect("first");
         watcher.parse(&bytes).expect("second");
         assert!(matches!(

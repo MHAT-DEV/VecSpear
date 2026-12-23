@@ -6,7 +6,7 @@
 //! development/desktop baseline and is **not** production-appropriate.
 //! [`EncryptedFileKeyStore`] encrypts the seed with AES-256-GCM under a data
 //! key supplied by a [`StorageKeyProvider`] (on Windows,
-//! [`WindowsDpapiKeyProvider`] wraps that data key with DPAPI).
+//! `WindowsDpapiKeyProvider` wraps that data key with DPAPI).
 //!
 //! File I/O in the file-backed stores is blocking on purpose. It is startup
 //! and shutdown work, not an async hot path.
@@ -889,7 +889,7 @@ pub trait StorageKeyProvider: Send + Sync {
 /// # Keys
 ///
 /// The data key comes from a [`StorageKeyProvider`]. On Windows,
-/// [`WindowsDpapiKeyProvider`] keeps a DPAPI-wrapped data key next to the
+/// `WindowsDpapiKeyProvider` keeps a DPAPI-wrapped data key next to the
 /// identity file. On other platforms there is no production provider:
 /// [`EncryptedFileKeyStore::platform`] returns
 /// [`KeyStoreError::KeyProviderUnavailable`]. There is no plaintext fallback.

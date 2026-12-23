@@ -17,50 +17,94 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  CARGO_NET_RETRY: "5"
 
+# Windows and Linux are the supported and tested platforms. macOS is
+# intentionally absent: docs/platform-support.md records it as untested and
+# unsupported, and no macOS network adapter exists.
 jobs:
-  gates:
-    name: gates (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      # rust-toolchain.toml requests stable; keep this action in sync with it.
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-
-      - name: Toolchain
-        run: |
-          rustc -Vv
-          cargo -V
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-
+          components: rustfmt
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: License declarations
-        shell: pwsh
-        run: ./scripts/check-licenses.ps1
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Build all targets
+        run: cargo build --workspace --all-targets --locked
 
-      # --all-targets compiles tests, benches and the two-peers example too.
+  clippy:
+    name: clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # Includes the direct-only, auth, admission, replay and reliability
-      # integration targets; --no-fail-fast reports every failing binary.
-      - name: Test
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+      # Linux runs serially: the loopback network and multi-peer tests share
+      # ephemeral ports and are documented as serial in docs/linux-lab.md.
+      - name: Test (Linux, serial)
+        if: runner.os == 'Linux'
+        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=1
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
         run: cargo test --workspace --locked --no-fail-fast
 
   docs:
@@ -74,12 +118,38 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
-
       - name: Documentation
         run: cargo doc --workspace --no-deps --locked
+
+  audit:
+    name: audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit locked dependencies
+        run: cargo audit
+
+  licenses:
+    name: licenses
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: License declarations
+        shell: pwsh
+        run: ./scripts/check-licenses.ps1

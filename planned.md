@@ -2744,3 +2744,52 @@ Explicitly not done:
 
 Round 20 hardens and measures the existing direct-only system; it adds no
 relay, downgrade or exactly-once claim.
+
+### Session 2026-12-23 (CI reliability audit)
+
+Base: `351ad78` (`main`). Every GitHub Actions run on `main` had failed. The
+run `51363353395` jobs were: `gates (windows-latest)` success; `gates
+(ubuntu-latest)` Clippy failure; `gates (macos-latest)` Test failure; `docs`
+failure.
+
+Root causes:
+1. **Source lint on Linux (Ubuntu Clippy).**
+   `PlatformNetworkWatcher` tripped `clippy::large_enum_variant` because the
+   Linux netlink watcher is much larger than the other variants. Two Linux
+   netlink test helpers also cast `u16` constants to `u16`
+   (`clippy::unnecessary_cast`). Windows did not compile those paths, so only
+   the Ubuntu job failed.
+2. **Documentation on Linux (docs).** Linux rustdoc resolved
+   `[`WindowsDpapiKeyProvider`]` while building `vecspear-identity`, but that
+   item is `cfg(windows)`. `RUSTDOCFLAGS=-D warnings` turned the broken
+   intra-doc links into errors. Windows docs are not affected.
+3. **macOS test race (macos-latest).**
+   `nat_profile_changes_applied_punch_cadence` awaited a remote task that
+   returned a `PeerSession`, then dropped the session before
+   `wait_connected`. The snapshot showed `Closed` after a successful session,
+   so the test raced `SessionClosed`. The project records macOS as untested
+   and unsupported in `docs/platform-support.md`.
+4. **Workflow configuration.** One `gates` matrix mixed format, licenses,
+   Clippy and tests, so the first failure hid the rest. It ran macOS although
+   no macOS adapter exists or is claimed. The Linux test step used default
+   parallelism even though Linux verification is documented as serial. There
+   was no separate build, audit or license job, and the PowerShell license
+   script ran on every matrix OS.
+
+Fixes:
+- Boxed the Linux watcher variant; removed the redundant casts.
+- Replaced the Windows-only doc links with plain code spans.
+- Kept both remote sessions alive in the NAT-cadence test.
+- Rewrote `.github/workflows/ci.yml` into independent `fmt`, `build`,
+  `clippy`, `test`, `docs`, `audit` and `licenses` jobs. Windows and Ubuntu
+  remain, macOS is removed as unsupported, Linux tests run with
+  `--test-threads=1`, and every Cargo command uses `--locked`.
+
+Local verification (clean worktree at `351ad78` plus these fixes):
+- Windows host: 73 suites, 876 passed, 0 failed, 3 ignored; Clippy, fmt,
+  rustdoc, audit (`--no-fetch`) and license checks pass.
+- WSL2 Ubuntu 26.04: 74 suite records (including doc tests), 861 passed,
+  0 failed, 3 ignored; Clippy, fmt and rustdoc pass.
+- VMware Ubuntu and macOS: not re-run. macOS is not claimed; the VMware VM is
+  used for the separate Round 21 recovery work.
+- GitHub Actions results for the repaired commit: recorded after push.
