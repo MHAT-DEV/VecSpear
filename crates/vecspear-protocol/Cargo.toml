@@ -1,0 +1,22 @@
+[package]
+name = "vecspear-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+vecspear-core.workspace = true
+vecspear-identity.workspace = true
+bytes.workspace = true
+ciborium.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+
+[[bench]]
+name = "codec"
+harness = false

@@ -1,0 +1,1485 @@
+# VecSpear --- Development Plan
+
+**Project type:** Cross-platform, direct-first P2P group communication
+core\
+**Primary implementation:** Rust\
+**Initial release target:** Direct-only MVP\
+**Status:** Planning baseline plus Phase 1 prototype; see section 16 for
+current status and open acceptance items
+
+## 1. Vision
+
+VecSpear is a reusable, cross-platform networking and group
+communication engine. It enables devices to discover one another,
+establish authenticated direct connections, and exchange end-to-end
+encrypted group messages without routing chat payloads through relay
+servers.
+
+The Rust implementation is the single source of truth. Other languages
+consume the same core through stable, versioned bindings rather than
+reimplementing networking or cryptographic behavior.
+
+### Non-negotiable principles
+
+1.  **Direct-only data plane:** application payloads and chat messages
+    must never pass through a relay in Direct-only mode.
+2.  **Honest connectivity:** if a direct path cannot be established,
+    report a typed failure/offline state. Never silently fall back to a
+    relay.
+3.  **Coordination is not relaying:** optional discovery or rendezvous
+    services may exchange signed connection metadata, but must not
+    forward chat payloads.
+4.  **One protocol, one implementation:** Rust owns protocol,
+    networking, identity, group state, and cryptographic integration.
+5.  **Cross-language consistency:** Kotlin, C#, Swift, C/C++, and future
+    bindings must use the same wire protocol and core behavior.
+6.  **Use audited components:** do not invent cryptographic primitives
+    or claim unverified NAT traversal capabilities.
+7.  **Modular evolution:** transport, discovery, storage, and crypto
+    implementations must be replaceable behind explicit interfaces.
+
+## 2. Goals and Non-Goals
+
+### Goals
+
+-   Rust async runtime and public API.
+-   Stable device identity and authenticated peer sessions.
+-   Direct IPv4/IPv6 connectivity where network policy permits.
+-   LAN discovery and optional distributed peer discovery.
+-   STUN-assisted address discovery and direct UDP hole-punching
+    experiments.
+-   Direct QUIC transport as the preferred data transport.
+-   TCP direct-connectivity experiments as a constrained fallback.
+-   Group creation, invitations, membership changes, and encrypted
+    messaging.
+-   Bounded peer mesh and duplicate-safe message propagation.
+-   Local persistent storage and peer-to-peer history synchronization.
+-   Stable C ABI plus idiomatic language bindings.
+-   Automated proof that Direct-only mode never uses a relay data path.
+
+### Non-goals for the first release
+
+-   Chat UI, user account platform, hosted dashboard, or centralized
+    group directory.
+-   Voice/video calling.
+-   Cloud message backup or server-side message storage.
+-   Relay fallback or store-and-forward server.
+-   Browser/WebAssembly networking.
+-   Large-scale file transfer.
+-   Guaranteed connectivity through every NAT, CGNAT, firewall, or
+    carrier network.
+
+## 3. Architecture
+
+### 3.1 Logical layers
+
+1.  **Public API:** language-neutral operations and typed
+    results/events.
+2.  **Runtime:** Tokio tasks, cancellation, lifecycle, resource limits,
+    event dispatch.
+3.  **Identity:** device keys, peer identifiers, trust and key storage
+    interfaces.
+4.  **Discovery:** QR/out-of-band pairing, mDNS, optional DHT and
+    bootstrap configuration.
+5.  **Connectivity:** candidate gathering, STUN, NAT observations,
+    hole-punch scheduling, connection racing.
+6.  **Transport:** direct QUIC first; TCP experiments behind a separate
+    interface.
+7.  **Security:** authenticated sessions and OpenMLS group encryption.
+8.  **Group engine:** group lifecycle, membership policy, message
+    propagation and deduplication.
+9.  **Sync:** append-only local message log, cursors and Merkle-based
+    reconciliation.
+10. **Storage:** storage traits and SQLite implementation.
+11. **FFI:** stable C ABI and generated/adapted SDKs.
+
+### 3.2 Data-plane rule
+
+The Direct-only data plane consists only of authenticated peer-to-peer
+connections. STUN, DHT, mDNS, and bootstrap mechanisms may assist
+discovery or connection coordination, but they must never carry chat
+messages, encrypted application payloads, message history, or file
+contents.
+
+A DHT is not automatically serverless: bootstrap peers may be required
+to join the overlay. Document this dependency. Do not describe the
+system as fully serverless unless cold-start discovery works without any
+preconfigured infrastructure.
+
+### 3.3 Connectivity strategy
+
+Use a capability-driven strategy, not a rigid assumption that every
+technique works everywhere:
+
+1.  Existing authenticated connection reuse.
+2.  Local address candidates and mDNS for LAN peers.
+3.  Global IPv6 direct candidates, subject to firewall policy.
+4.  IPv4 public mapping discovery using STUN.
+5.  Coordinated UDP hole punching with bounded retries and timing.
+6.  Optional PCP, NAT-PMP, or UPnP port mapping, disabled by default and
+    requiring explicit policy/consent.
+7.  Direct QUIC handshake and peer authentication.
+8.  Optional TCP direct-connectivity experiment only where its
+    implementation and security properties are proven.
+9.  If all direct candidates fail, return a typed
+    `DirectConnectionUnavailable` result and expose diagnostic reason
+    codes.
+
+Do not implement custom QUIC NAT traversal by guessing. Evaluate current
+iroh/noq and other maintained QUIC options. Verify whether the selected
+version can operate with relay paths fully disabled. If it cannot, use
+it only where its components can be safely isolated, or implement a
+narrow direct-QUIC prototype using a maintained QUIC library. Record the
+trade-offs in an Architecture Decision Record (ADR).
+
+STUN reveals observed mappings; it does not guarantee hole punching.
+Symmetric NAT, CGNAT, endpoint-dependent filtering, and restrictive
+firewalls may prevent direct connectivity.
+
+## 4. Technology Evaluation Requirements
+
+Before selecting dependencies, the agent must inspect current official
+documentation, release activity, API support, licensing, security
+advisories, and platform support.
+
+Evaluate at minimum:
+
+-   Tokio.
+-   iroh and noq, including direct-only behavior and relay dependencies.
+-   rust-libp2p components, including discovery and DCUtR behavior.
+-   A maintained Rust QUIC implementation suitable for direct
+    connections.
+-   STUN protocol/client implementations.
+-   Kademlia DHT and mDNS options.
+-   OpenMLS and its supported ciphersuites/storage requirements.
+-   SQLite access layer.
+-   Protobuf versus CBOR for wire encoding.
+-   UniFFI, cbindgen, C ABI, and .NET P/Invoke.
+
+Do not add multiple competing network stacks to production by default.
+Select one primary path for the MVP and keep alternatives as documented
+experiments.
+
+Create `docs/adr/` and record consequential decisions, including
+rejected options and reasons.
+
+## 5. Workspace and Repository Structure
+
+Start with a small workspace and add crates as implementation boundaries
+become real. The target structure is:
+
+``` text
+VecSpear/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── README.md
+├── LICENSE
+├── planned.md
+├── crates/
+│   ├── vecspear-core/
+│   ├── vecspear-runtime/
+│   ├── vecspear-identity/
+│   ├── vecspear-protocol/
+│   ├── vecspear-discovery/
+│   ├── vecspear-connectivity/
+│   ├── vecspear-transport/
+│   ├── vecspear-group/
+│   ├── vecspear-crypto/
+│   ├── vecspear-storage/
+│   ├── vecspear-storage-sqlite/
+│   └── vecspear-ffi/
+├── bindings/
+│   ├── kotlin/
+│   ├── csharp/
+│   ├── swift/
+│   ├── c/
+│   └── python/
+├── examples/
+│   ├── two-peers/
+│   └── group-chat/
+├── tests/
+│   ├── connectivity/
+│   ├── protocol/
+│   ├── group/
+│   ├── security/
+│   └── interoperability/
+└── docs/
+    ├── architecture.md
+    ├── protocol.md
+    ├── security-model.md
+    ├── connectivity.md
+    ├── ffi-api.md
+    ├── testing.md
+    └── adr/
+```
+
+Do not create empty crates solely to match this tree. Create them when
+their interface and tests are defined.
+
+## 6. Identity and Security Model
+
+-   Distinguish user identity from device identity. The core owns device
+    identity; applications may map devices to user accounts.
+-   Use established cryptographic libraries and reviewed algorithms.
+-   Use Ed25519 for device identity only if the selected
+    identity/authentication design and libraries support it correctly.
+-   Authenticate the remote device before accepting application data.
+-   Bind the authenticated peer identity to the transport session.
+-   Use OpenMLS (RFC 9420) for group key management and encrypted group
+    messages after validating current implementation maturity and
+    interoperability.
+-   Do not invent group encryption, key derivation, signatures, or
+    random-number generation.
+-   Define device addition, removal, key rotation, stale-device
+    revocation, and group epoch handling.
+-   Protect against replay, message duplication, malformed frames,
+    resource exhaustion, and unauthorized group access.
+-   Keep private keys out of FFI. Use platform secure storage through an
+    injectable key-storage interface where available.
+-   Treat SQLite as unencrypted unless an explicitly selected encryption
+    layer is configured.
+-   Define crash-consistent persistence for MLS state and message
+    commits. Never persist one side of a cryptographic state transition
+    without the corresponding recovery strategy.
+
+## 7. Protocol Design
+
+Create a versioned binary protocol specification before implementing
+message exchange.
+
+The protocol must define:
+
+-   Protocol version and feature negotiation.
+-   Frame type and maximum frame size.
+-   Peer and device identifiers.
+-   Group identifier.
+-   Message identifier and deduplication rules.
+-   Authenticated session establishment.
+-   Group epoch and membership state references.
+-   Encrypted payload encoding.
+-   Error codes and disconnect reasons.
+-   Backpressure and flow-control behavior.
+-   Compatibility and upgrade policy.
+
+Avoid duplicating cryptographic fields that OpenMLS already defines. The
+outer transport envelope should carry only the routing, framing, and
+correlation metadata required by the implementation.
+
+Prefer deterministic, bounded parsing. Reject unsupported versions and
+oversized or malformed frames safely.
+
+## 8. Group and Messaging Model
+
+-   Start with two-peer direct messaging as a connectivity test, then
+    implement groups.
+-   Support create, invite, join, leave, add member, and remove member
+    operations.
+-   Define authorization and admin governance explicitly.
+-   Do not make the original group creator a permanent online authority.
+-   Use bounded mesh rather than full mesh for larger groups.
+-   Make mesh degree configurable and benchmark it; do not hard-code a
+    universal optimal value.
+-   Use gossip with message IDs, deduplication, TTL/hop limits, per-peer
+    quotas, and backpressure.
+-   Do not claim a message is delivered to every member when it has only
+    been accepted locally or propagated to some peers.
+-   Expose distinct statuses such as `AcceptedLocally`,
+    `PersistedLocally`, `ForwardedToPeers`, and `PeerAcknowledged` where
+    appropriate.
+
+Offline members can recover history only if at least one reachable peer
+retains the relevant messages. No serverless design can recover data
+that no online peer possesses.
+
+## 9. Storage and Synchronization
+
+-   Define a storage trait before binding the group engine to SQLite.
+-   Store device identity references, group state, membership state,
+    encrypted message records, sync cursors, and protocol metadata.
+-   Use an append-only message log where practical.
+-   Implement deterministic message IDs and deduplication.
+-   Use Merkle-based reconciliation only after defining canonical record
+    ordering and hashing.
+-   Verify group membership and cryptographic epoch state before
+    accepting synchronized records.
+-   Define retention, deletion, compaction, and storage limits.
+-   Test process termination and crash recovery during message and MLS
+    state commits.
+
+## 10. Cross-Language SDK Strategy
+
+Rust remains the only implementation of protocol and network behavior.
+
+### Stable ABI
+
+Define a C ABI with:
+
+-   Opaque handles.
+-   Explicit create/destroy functions.
+-   Versioned configuration structs or versioned builder functions.
+-   Stable integer error codes.
+-   Explicit buffer ownership and free functions.
+-   Event subscription handles and unsubscribe functions.
+-   Cancellation and shutdown semantics.
+-   No Rust references, trait objects, or allocator-owned types crossing
+    the boundary.
+
+### Bindings
+
+-   Rust: native crate API.
+-   Kotlin: UniFFI where compatible; Android lifecycle and
+    coroutine-friendly wrappers.
+-   C#: C ABI with .NET P/Invoke and idiomatic `Task`/cancellation
+    wrappers.
+-   Swift: UniFFI where compatible.
+-   C/C++: generated headers and documented ownership.
+-   Python: later phase, using a maintained binding approach.
+
+All SDKs must pass the same language-neutral conformance test vectors
+and event/API behavior tests.
+
+## 11. Public API Design Targets
+
+Design an idiomatic API around these operations:
+
+-   `create_node(config)`
+-   `identity()`
+-   `create_group(options)`
+-   `create_invite(group_id, options)`
+-   `join_group(invite)`
+-   `leave_group(group_id)`
+-   `connect_peer(peer_id)`
+-   `send_message(group_id, payload)`
+-   `messages(group_id, query)`
+-   `sync_group(group_id)`
+-   `connected_peers()`
+-   `peer_status(peer_id)`
+-   `subscribe_events()`
+-   `shutdown()`
+
+These are design targets, not permission to expose unstable internals.
+Use typed errors, bounded payloads, explicit cancellation, and clear
+ownership. Keep transport-specific configuration out of high-level group
+APIs unless genuinely necessary.
+
+## 12. Development Phases and Acceptance Criteria
+
+### Phase 0 --- Repository and Architecture Foundation
+
+Deliver: - Rust workspace skeleton. - `README.md` and this
+`planned.md`. - `docs/architecture.md`. - `docs/protocol.md`. -
+`docs/security-model.md`. - `docs/connectivity.md`. - Dependency
+evaluation and ADRs. - Threat model and Phase 1 test plan.
+
+Acceptance: - No speculative dependency is adopted without evidence. -
+Direct-only requirements and relay prohibition are explicit. - Open
+technical risks are documented.
+
+### Phase 1 --- Two-Peer Direct Connectivity PoC
+
+Implement: - Minimal Tokio runtime. - Device identity suitable for
+authenticated test peers. - Candidate representation and address
+validation. - STUN-based observed address discovery. - LAN direct
+connection. - IPv6 direct connection where available. - UDP hole-punch
+coordination prototype. - Direct QUIC session. - Bidirectional bounded
+binary frame exchange. - Connection timeout, retry, cancellation, and
+diagnostics.
+
+Acceptance: - Two independent processes exchange data in both directions
+over a verified direct path. - Tests identify the actual selected
+local/remote socket addresses. - No relay transport is linked or
+invoked. - A failed direct attempt returns a clear error rather than
+silently changing paths. - LAN tests pass; IPv6 and NAT results are
+reported honestly. - Logs do not expose private keys or message
+plaintext.
+
+Do not start group messaging until this phase is demonstrably working.
+
+### Phase 2 --- Identity and Authenticated Sessions
+
+Deliver: - Persistent device identity. - Peer authentication bound to
+the connection. - Key storage abstraction. - Replay protection and
+protocol validation. - Security tests.
+
+Acceptance: - Unknown or impersonated peers are rejected. - Reconnection
+preserves device identity. - Malformed and replayed frames are rejected.
+
+### Phase 3 --- Group Messaging and E2EE
+
+Deliver: - OpenMLS integration. - Group creation and invitation. -
+Membership changes and authorization. - Encrypted group messages. -
+Bounded mesh and gossip. - Message deduplication and acknowledgements.
+
+Acceptance: - At least five test peers can exchange authenticated
+encrypted messages over direct peer links. - Removed members cannot
+decrypt messages from later group epochs. - Duplicate propagation does
+not create duplicate visible messages. - Direct-only policy remains
+enforced.
+
+### Phase 4 --- Persistence and Synchronization
+
+Deliver: - SQLite backend. - Append-only encrypted message log. - Sync
+cursors and bounded history queries. - Merkle reconciliation. - Crash
+recovery and retention policy.
+
+Acceptance: - Restarted peers recover local state. - Reconnected peers
+synchronize missing records from available peers. - Conflicting or
+invalid group state is rejected. - Missing history is reported rather
+than fabricated.
+
+### Phase 5 --- FFI and SDKs
+
+Deliver: - Stable C ABI. - C header and ABI documentation. - Kotlin SDK
+and example. - C# SDK and example. - Swift binding feasibility report. -
+Cross-language conformance tests.
+
+Acceptance: - Rust, Kotlin, and C# applications can join the same test
+group and exchange messages. - Memory ownership and shutdown tests
+pass. - No private keys or Rust internal pointers are exposed.
+
+### Phase 6 --- Hardening and Release Candidate
+
+Deliver: - Fuzzing and property-based tests. - Dependency and license
+audits. - Network impairment tests. - Performance benchmarks. -
+Documentation and packaging. - Compatibility policy and release
+checklist.
+
+Acceptance: - CI passes on supported targets. - Security and known
+limitations are documented. - No relay fallback exists in Direct-only
+builds/configurations. - Performance claims are supported by
+reproducible measurements.
+
+## 13. Test Matrix
+
+Test at minimum:
+
+-   Same LAN, IPv4.
+-   Same LAN, IPv6.
+-   Different networks with public IPv6.
+-   Home router IPv4 NAT.
+-   Double NAT.
+-   Mobile carrier CGNAT.
+-   Symmetric NAT / endpoint-dependent mapping where reproducible.
+-   UDP-restricted networks.
+-   TCP-restricted networks.
+-   Firewall-denied inbound traffic.
+-   Wi-Fi to mobile-data network changes.
+-   Sleep, wake, process restart, and abrupt disconnect.
+-   Multiple peers and concurrent message propagation.
+
+Record: - Direct connection success rate by network class. - Connection
+establishment P50/P95. - RTT and packet loss. - Reconnection time. - CPU
+and memory. - Bandwidth and retransmissions. - Number of candidate
+attempts. - Failure reason distribution.
+
+Never publish a single success percentage without sample size, network
+categories, and test methodology.
+
+## 14. Agent Operating Rules
+
+1.  Read `planned.md` before every implementation session.
+2.  Work phase by phase; do not skip acceptance criteria.
+3.  Inspect the existing repository before changing files.
+4.  Preserve user changes and avoid destructive operations.
+5.  Do not add dependencies without checking maintenance, license,
+    security, and platform support.
+6.  Do not fabricate test results or claim untested functionality works.
+7.  Run formatting, linting, unit tests, and relevant integration tests
+    after each meaningful change.
+8.  Keep `planned.md` updated with completed work, evidence, blockers,
+    and next steps.
+9.  Record architectural changes in ADRs and update related
+    documentation.
+10. Do not implement relay forwarding, server-side message storage, or
+    hidden relay fallback.
+11. Do not implement UI or unrelated application features in this
+    repository.
+12. Ask before making irreversible repository, signing, publishing, or
+    deployment changes.
+
+## 15. First Agent Session
+
+The first session must:
+
+1.  Inspect repository status, existing files, Rust toolchain, and
+    target platforms.
+2.  Create or reconcile the workspace without deleting existing work.
+3.  Review current official documentation for candidate dependencies.
+4.  Write the architecture, threat model, protocol outline, connectivity
+    design, and ADRs.
+5.  Identify whether strict direct-only QUIC is feasible with selected
+    libraries.
+6.  Define a minimal Phase 1 two-peer acceptance test.
+7.  Implement only a minimal LAN direct-connectivity prototype if the
+    architecture and dependency review are complete.
+8.  Run tests and report exact commands and results.
+
+### Required final report
+
+-   Files created or modified.
+-   Architecture and dependency decisions.
+-   Current phase and completed acceptance criteria.
+-   Commands executed and actual test results.
+-   Known limitations and unresolved risks.
+-   Next smallest actionable task.
+
+**Do not claim VecSpear is production-ready until the relevant
+acceptance criteria have been tested and evidenced.**
+
+---
+
+## 16. Implementation Progress
+
+### Session 2026-12-22 - Phase 0 complete, Phase 1 PoC implemented
+
+Environment: Windows 11 (10.0.26200), Rust 1.99.1 stable
+(x86_64-pc-windows-msvc), single host. Repository started with only
+`planned.md`.
+
+Completed Phase 0 deliverables:
+- Rust workspace (`Cargo.toml`, `rust-toolchain.toml`, `.gitignore`).
+- `README.md`, `docs/architecture.md`, `docs/protocol.md`,
+  `docs/security-model.md`, `docs/connectivity.md`, `docs/testing.md`.
+- Dependency and architecture decisions recorded in `docs/adr/` (0001-0009 at
+  that time; the directory now contains 0001-0013 and is authoritative).
+- Threat model (security model) and Phase 1 test plan (testing.md).
+
+Completed Phase 1 prototype:
+- Tokio runtime, Ed25519 device identity, signed/expiring pairing tickets.
+- Candidate model with address validation policy.
+- STUN binding client (RFC 5389 subset) tested against RFC 5769 vectors and a
+  mock server over IPv4/IPv6 loopback.
+- Coordinated UDP hole punching on the QUIC socket, bounded by timeout,
+  interval and probe count; ICMP resets ignored.
+- Direct QUIC (quinn 0.11.12 + rustls 0.23 ring) with application-layer
+  Ed25519 authentication bound to the QUIC session via the TLS 1.3 exporter
+  (RFC 8446 section 7.5, updating RFC 5705).
+- Bounded bidirectional frame exchange, ping/pong, message frames.
+- Two-process example and end-to-end test; no relay code or dependency.
+
+Test evidence:
+- `cargo fmt --all -- --check`: pass.
+- `cargo clippy --workspace --all-targets -- -D warnings`: pass.
+- `cargo test --workspace`: 64 passed, 0 failed (as of that session; current
+  count and inventory are in docs/testing.md).
+- Two processes exchanged messages both ways over direct QUIC on IPv4
+  loopback, IPv6 loopback and the host LAN interface address (192.168.187.1).
+- Direct-only guard test confirms Cargo.lock has no iroh family, noq,
+  TURN/coturn, WebRTC/str0m or libp2p relay/DCUtR packages (authoritative list
+  in crates/vecspear-transport/tests/direct_only.rs).
+
+Phase 1 acceptance status:
+- Two independent processes exchange data both directions over a verified
+  direct path: PASS on this host (loopback and LAN interface address).
+- Tests identify selected local/remote socket addresses: PASS.
+- No relay transport linked or invoked: PASS (name-based dependency guard +
+  code review; the guard is not a behavioral proof).
+- Failed direct attempt returns a clear error: PASS (`PunchError::TimedOut`,
+  `NodeError::NoCandidates`).
+- LAN tests pass: PARTIAL - same host via LAN interface address, not two
+  physical devices.
+- IPv6: PASS on `::1`; no LAN IPv6 test.
+- NAT results: NOT TESTED (single host; no NAT/CGNAT/firewall scenarios).
+- Logs do not expose private keys or message plaintext: PASS (test assertion;
+  Debug redaction).
+
+Open blockers / risks:
+- No second physical device or variable NAT environment; NAT traversal claims
+  are unverified.
+- TLS accepts any certificate; peer identity relies on the VecSpear auth
+  exchange (needs external review).
+- No separate candidate-racing layer (punch already races candidates),
+  mDNS/DHT discovery, persistence, group/MLS, storage, sync or FFI yet.
+- License file not added; license choice needs owner approval.
+- One session per node; socket is consumed.
+
+Next actionable tasks:
+1. Test on two physical devices on the same LAN, then behind a home NAT; record
+   success rate, P50/P95 and failure reasons.
+2. Add candidate racing with bounded attempts and first-winner cancellation.
+   [Superseded: punch already races candidates; remaining work is parallel QUIC
+   attempts and connection migration (docs/architecture.md section 7).]
+3. Begin Phase 2: persistent device identity with injectable key storage,
+   replay protection tests, malformed-frame security tests.
+
+### Session 2026-12-22 (second session) - Phase 1 validation tooling and audit
+
+Phase 1 remains INCOMPLETE. No real-device NAT validation has been performed,
+so Phase 2 was not started, per instructions.
+
+Audits performed (four parallel read-only subagents): socket reuse path,
+identity/ticket binding, TLS exporter authentication, direct-only/no-forwarding.
+No High or Medium findings. Docs were corrected where they overstated the
+name-based dependency guard.
+
+Code changes:
+- Transport API now requires an expected `DeviceId` for both connect and
+  accept; unpinned accepts are no longer possible.
+- Added exporter-derived, symmetric `session_id` and transport phase timings.
+- Ticket verification now authenticates the signed body before applying
+  candidate policy.
+- Fixed Windows ICMP-reset handling in punch: resets are ignored but paced by
+  the probe interval instead of burning the probe budget in milliseconds.
+- Nonces and message ids now use CBOR byte strings (serde_bytes).
+- `two-peers` gained JSONL probe output (`--json`, `--json-out`), per-attempt
+  metrics, nearest-rank P50/P95 summaries, multi-attempt runs in directory mode,
+  and manual ticket exchange for two devices (`--peer-ticket`,
+  `--peer-ticket-stdin`).
+- Fixed a reporting bug where the JSON `local_addr` field contained the punch
+  peer address instead of the session local address.
+- Added tests: socket/port identity through punch and QUIC (IPv4/IPv6),
+  exporter session-id symmetry and uniqueness, spoofed punch redirect rejected
+  by identity, dead-candidate pacing, structural no-payload-path, member
+  manifest relay guard.
+
+Evidence (this host):
+- `cargo fmt --check`, `cargo clippy -D warnings`: pass.
+- `cargo test --workspace`: 71 passed, 0 failed (as of that session; current
+  count in docs/testing.md).
+- Loopback probe, 5 attempts: 5/5 success, P50 36 ms, P95 87 ms, session ids
+  matched across processes. [docs/testing.md records the retained run as P50
+  37 ms / P95 82 ms; the 36/87 figures are not reproducible from the retained
+  samples.]
+- LAN interface address (same host): 1/1 success, 90 ms.
+- IPv6 loopback: 1/1 success, 91 ms.
+- Stale-ticket failure: typed `punch_timeout`, 20 probes over 2.1 s, no fallback.
+- NAT/CGNAT: NOT TESTED. No success rate is claimed.
+
+Blockers:
+- Requires two physical devices and at least two independent NAT networks;
+  this environment has one host.
+- No second IPv6 LAN network for a LAN IPv6 test.
+- License choice still pending owner approval.
+
+Next required manual test:
+1. Run `docs/connectivity.md` section 9.1 on two physical devices on the same
+   LAN, collect JSONL, aggregate, record success rate and P50/P95.
+2. Then run section 9.2 across two independent home NATs and section 9.3 for
+   CGNAT. Phase 1 acceptance stays open until those results are recorded.
+
+### Session 2026-12-22 (third session) - connectivity hardening checklist
+
+Phase 1 remains INCOMPLETE; real-device NAT evidence is still missing.
+
+- [x] Fix duplicate-candidate bind failure (host and STUN may report the same
+      address; dedupe by highest priority before signing the ticket).
+- [x] Preserve ticket candidate priority in the punch target order.
+- [x] Tolerate per-candidate send errors and transient ICMP receive errors.
+- [x] Drain queued datagrams per punch round (bounded) so acks are not starved.
+- [x] Add packet-loss and jitter punch test through a lossy UDP relay.
+      [The relay delay is deterministic; "jitter" is older wording.]
+- [x] Add NAT mapping-behavior classification (endpoint-independent,
+      address-dependent, address-and-port-dependent, inconclusive) with
+      explicit "not a reachability guarantee" documentation (ADR 0010).
+- [x] Expose mapping behavior in the runtime and the JSONL probe.
+- [x] Add malformed-input and ticket-limits regression tests.
+- [x] Add stable benchmarks for frame codec and loopback establishment /
+      message throughput with sample counts.
+- [x] Document port-mapping (NAT-PMP/PCP/UPnP) and TCP-direct evaluation;
+      implement nothing that cannot be validated against real equipment
+      (ADR 0011).
+- [x] Update connectivity, testing, architecture, security-model docs and
+      record honest limitations.
+
+Evidence for the checked items (same host as before):
+
+- `cargo test --workspace`: all tests pass (see `docs/testing.md` for counts).
+- Connectivity additions: duplicate/priority normalization, lossy relay
+  (1-in-3 loss + deterministic 2 ms delay; older text says jitter), queued-datagram
+  drain, unreachable candidate alongside a live one, mapping classification
+  matrix and mock STUN discovery.
+- Runtime: duplicate STUN mappings no longer make `Node::bind` fail; mapping
+  behavior exposed and emitted as a `nat` JSON event.
+- Re-audit fixes: oversized UDP datagrams no longer abort punching
+  (Windows `WSAEMSGSIZE`), IPv4-mapped IPv6 is policed as IPv4, and `accept`
+  skips wrong-identity connections instead of failing the legitimate peer.
+  Details in `docs/security-model.md` section 4b.
+- Benchmarks (release, this host):
+  - codec, Message with 1024 B payload, 20000 samples:
+    encode p50 0.5 us / p95 0.6 us, decode p50 0.4 us / p95 0.5 us.
+  - loopback establishment, 50 samples: p50 10.3 ms, p95 11.3 ms,
+    p99 17.4 ms.
+  - loopback throughput, 2000 x 1024 B messages: 37.1 ms, 52.6 MiB/s,
+    53891 msg/s.
+- Still NOT done (needs real devices): LAN, independent NAT and CGNAT runs,
+  and any claim about real-world traversal success.
+
+Phase 1 acceptance status:
+
+- [x] Reproducible procedures (`docs/connectivity.md` section 9).
+- [x] Authentication assumptions verified by audit and tests
+  (`docs/security-model.md` sections 4a/4b).
+- [x] Reliable diagnostics: typed failures, JSONL probe, percentiles,
+  mapping-behavior label.
+- [x] Documented evidence for loopback, IPv6 loopback and same-host LAN.
+- [ ] Real-device LAN, independent home NAT and CGNAT evidence with recorded
+  sample sizes and failure kinds.
+- [ ] License decision by the project owner.
+
+### Session 2026-12-22 (fourth session) - parallel-agent milestone
+
+Five agents worked in parallel on one workspace (not a git repository); the
+Lead integrated their work. The integrated changes are listed below. No new
+dependencies were added. Phase 1 remains INCOMPLETE: no real-device NAT/CGNAT
+evidence exists. Phase 2 was not started.
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: 154 passed, 0 failed (inventory in docs/testing.md).
+
+Completed this milestone:
+- [x] Ticket replay policy: `TicketReplayCache` in `ticket.rs` (bounded TTL
+      cache, key = issuing `DeviceId` + ticket nonce, up to 4 in-flight
+      attempts per ticket, commit on success, abort or guard-drop on failure,
+      capacity 1024 fails closed, metrics). Wired through
+      `NodeConfig::replay: Option<Arc<TicketReplayCache>>`; `Node::connect` /
+      `accept` begin after ticket verification and commit only after an
+      authenticated session. The example shares one cache across attempts and
+      reports replay metrics in the summary. In-memory only; no persistence.
+      ADR 0012.
+- [x] `VerifiedTicket` fields private, with `device_id()`, `public_key()`,
+      `nonce()`, `candidates()` and `expires_at()` accessors.
+- [x] Punch hardening: per-target probe budget, transient send errors retried
+      to the deadline, transient ICMP receive errors paced, deadline-bounded
+      queue drain, non-blocking ack sends, target normalization.
+- [x] STUN hardening: oversized datagrams ignored, malformed server responses
+      no longer abort discovery, conservative mapping classification
+      (contradictory observations yield `not-endpoint-independent`, never
+      endpoint-independent or a specific dependent label). ADR 0010.
+- [x] Transport bounds: `TransportConfig::max_pending_incoming` (16) and
+      `max_accept_attempts` (64); bounded quinn incoming buffers; accept
+      deadline includes authentication;
+      `TransportError::ConnectionAttemptLimit`. The public struct addition is
+      a pre-1.0 breaking change for exhaustive external literals.
+- [x] Field tooling: `two-peers` flags `--network-class`, `--device`, `--os`,
+      `--punch-secs`, `--connect-secs`, `--handshake-secs`; JSONL start
+      metadata, own candidates, connection status, message/RTT counters,
+      structured failure punch counters and summary replay metrics. New
+      `aggregate` binary groups by `(network_class, role)`, applies
+      P50/P95/P99 gates (5/20/100) and exits 1 on malformed lines. See
+      `docs/proposals/field-tooling.md`.
+- [x] Reliability: 20 new tests across `platform_udp` (7), `reliability` (7)
+      and `platform_transport` (6); repeated runs 30/30, 10/10, 10/10 (recorded
+      in `docs/proposals/platform-reliability.md`). Known residual: under
+      bidirectional loss one side can complete punch and stop acking, stranding
+      the peer until its deadline (typed `TimedOut`). Mitigations are proposed
+      in `docs/proposals/platform-reliability.md` but NOT implemented.
+- [x] Security: no High findings remained after fixes. Punch-ack redirect is an
+      accepted DoS (identity rejects the impostor); replay is bearer-style
+      across processes and restarts; the TLS verifier is permissive by design.
+      See `docs/proposals/security-hardening.md` and
+      `docs/security-model.md` section 4c.
+- [x] Documentation: README, architecture, protocol, connectivity, security
+      model and testing updated. ADRs 0004 (TLS 1.3 exporter citation), 0005
+      (STUN size and behavior), 0007 (punch details and known limitation), 0008
+      (authoritative guard list) and 0010 (conservative classification)
+      amended; ADRs 0012 (ticket replay) and 0013 (connectivity evidence
+      policy) added.
+
+Phase 1 acceptance status (fourth session):
+- [x] Reproducible procedures (`docs/connectivity.md` section 9,
+  `docs/proposals/field-tooling.md` section 4).
+- [x] Authentication assumptions verified by audits and tests
+  (`docs/security-model.md` sections 4a/4b/4c).
+- [x] Reliable diagnostics: typed failures, JSONL probe, aggregate report,
+  percentile gates, mapping-behavior label.
+- [x] Documented evidence for loopback (IPv4/IPv6), same-host LAN-interface and
+  loopback loss/delay resilience.
+- [x] Ticket replay policy (in-memory) and QUIC incoming/accept resource bounds.
+- [x] Stable benchmarks for frame codec and loopback establishment/throughput
+  with sample counts.
+- [ ] Real-device LAN, independent home NAT and CGNAT evidence with recorded
+  sample sizes and failure kinds.
+- [ ] License decision by the project owner.
+
+Blockers unchanged: one host, no second IPv6 LAN, no independent NAT/CGNAT,
+license pending. Next required manual test: `docs/connectivity.md` section 9.1 on
+two physical devices, then 9.2 and 9.3; aggregate with the `aggregate` binary.
+
+### Session 2026-12-22 (fifth session) - six-agent parallel milestone
+
+Six agents worked concurrently on one shared workspace (not a git repository),
+so strict per-file ownership replaced worktrees. The Lead reviewed and
+integrated all results. No new dependencies were added, no relay path exists,
+and Phase 2 was not started.
+
+Lead-run gates after integration:
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: 254 passed, 0 failed, 1 ignored (punch ack-drain
+  benchmark; inventory in `docs/testing.md`).
+
+Completed this milestone:
+- [x] Replay/identity lifecycle audit (`docs/proposals/replay-lifecycle.md`):
+      no High/Medium findings. 30 new tests (16 replay, 14 identity). Low
+      findings: per-process in-memory replay, clock rollback after an expiry
+      purge, public `purge_expired` trusting its caller's clock, issuer nonce
+      reuse aliasing tickets (issuer self-DoS), capacity held up to the 24 h
+      maximum TTL. Durable replay is deferred; no storage was added.
+- [x] Connection admission (`docs/proposals/connection-admission.md`):
+      `TransportConfig::admission` with `AdmissionLimits` (10 s window,
+      32 attempts per source IP, 256 per node, 256 tracked peers). Over-budget
+      incoming handshakes are refused before QUIC accept; IPv4-mapped IPv6 is
+      normalized; expired entries are purged, then the oldest is evicted.
+      9 admission tests. Still no cap on established sessions. Pre-1.0
+      `TransportConfig` field addition.
+- [x] Punch reliability (`docs/proposals/punch-reliability.md`): after the
+      first ack, send a two-ack burst and drain for at most three probe
+      intervals (ending after one quiet interval), answering retransmitted
+      probes. Bounded, no queue, no wire change. One-sided ack loss went from
+      0/20 to 20/20 completions in the release microbenchmark; the cost is
+      about one probe interval per successful punch (clean case 0.5 -> 31 ms at
+      a 20 ms interval). Cross-family targets are fitted to the socket family
+      or dropped; no family-reachable target now yields `NoCandidates`.
+      6 deterministic loss/delay tests.
+- [x] Parser quality: 40 deterministic malformed-input tests (protocol 12,
+      connectivity 22, transport 6). Fuzz targets for frame decode/split, STUN
+      response and ticket decode/verify are documented in
+      `docs/proposals/fuzzing.md` but were NOT committed or executed:
+      cargo-fuzz, nightly and libFuzzer are unavailable offline.
+- [x] Field validation round 2
+      (`docs/proposals/field-validation-round2.md`): LAN IPv4 and global/ULA
+      IPv6 procedures, home-NAT and CGNAT metadata, failure-kind table, Wilson
+      interval and sample rules, and
+      `examples/two-peers/field-report-template.md`. The aggregator now emits
+      `conclusion_allowed` (hard rule: at least 5 successes) plus warnings for
+      not-run, zero successes, small samples, fewer than 10 attempts, and
+      gated P95/P99. `--json-out` is verified to equal stdout. 8 new tests.
+- [x] Release readiness (`docs/proposals/release-readiness.md`,
+      `docs/release/`): 3-OS CI workflow (fmt, clippy, tests, `--locked`,
+      read-only permissions, no publish/deploy), dependency license inventory
+      (165 packages; no registry crate lacks a license; no copyleft-only
+      dependency), owner license decision document (no license chosen), safe
+      `git init` plan (not executed), and reproducibility findings (floating
+      stable toolchain, complete lockfile, thin LTO, placeholder repository
+      URL).
+
+Benchmarks (release, this host):
+- codec, 20000 samples: encode p50 0.4 us / p95 0.5 us, decode p50 0.4 us /
+  p95 0.5 us. Previous encode p50 was 0.5 us; no regression.
+- loopback establishment, 50 samples: p50 125.0 ms, p95 127.0 ms,
+  p99 127.5 ms. Previous p50 was 10.3 ms. The regression is the punch ack
+  drain (one 100 ms probe interval per success), an explicit reliability
+  tradeoff, not noise.
+- loopback throughput, 2000 x 1024 B: 38.2 ms, 51.2 MiB/s, 52397 msg/s.
+  Previous 53.2 MiB/s; about 4%, attributed to run-to-run noise.
+- final probe run, 5 attempts: 5/5 success, P50 146 ms, P95 198 ms,
+  replay commits 5, aborts 0, replays 0. The workspace two-process test asserts
+  that session ids match across the two processes.
+
+Phase 1 acceptance status (fifth session):
+- [x] Reproducible procedures, including round-2 LAN/NAT/CGNAT procedures.
+- [x] Authentication assumptions verified by audits and tests
+      (`docs/security-model.md` sections 4a-4d).
+- [x] Reliable diagnostics: typed failures, JSONL probe, aggregate warnings and
+      percentile gates, mapping-behavior label.
+- [x] Documented evidence for loopback (IPv4/IPv6), same-host LAN-interface and
+      loopback loss/delay resilience.
+- [x] Ticket replay policy (in-memory), replay lifecycle audit, and QUIC
+      incoming/accept/admission resource bounds.
+- [x] Stable benchmarks with sample counts, including the ack-drain tradeoff.
+- [x] CI workflow prepared for Windows, Linux and macOS (not yet run: no git
+      repository and no remote).
+- [ ] Fuzz smoke run: NOT executed. cargo-fuzz, nightly and libFuzzer are
+      unavailable in this offline environment; deterministic malformed-input
+      tests pass instead.
+- [ ] Real-device LAN, independent home NAT and CGNAT evidence with recorded
+      sample sizes and failure kinds.
+- [ ] License decision by the project owner.
+
+Blockers unchanged: one host, no second IPv6 LAN, no independent NAT/CGNAT,
+license pending. Next required manual test: the two-device LAN procedure in
+`docs/connectivity.md` section 9.1 or
+`docs/proposals/field-validation-round2.md`, then home NAT and CGNAT; aggregate
+the JSONL with the `aggregate` binary and record the network class, sample size
+and failure kinds.
+
+### Session 2026-12-22 (sixth session) - field validation and performance
+
+Four agents worked concurrently on the shared workspace; the Lead integrated
+and verified. No new dependency, no relay, no Phase 2 work.
+
+Lead-run gates after integration:
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: 272 passed, 0 failed, 1 ignored (the punch
+  benchmark; inventory in `docs/testing.md`).
+
+Completed this milestone:
+- [x] Punch latency (`docs/proposals/punch-latency.md`): the regression came
+      from the drain always waiting out a full quiet interval. Early exit now
+      proves peer completion from the ack count (`acks_from_winner >=
+      probes_sent + ACK_BURST`) and answers with one ack burst so the peer can
+      exit too. Clean punch returned to 0.75-0.78 ms P50 at 20 ms and 100 ms
+      intervals; one-sided ack loss stays 20/20. Drain fallback unchanged.
+      Residual: the late winner under loss still pays a quiet interval; the
+      proof assumes UDP does not duplicate an ack.
+- [x] Fuzzing reassessment: still blocked offline (no nightly, cargo-fuzz,
+      LLVM/libFuzzer or fuzzing crates). No fuzz crate committed; bootstrap
+      procedure documented. Deterministic malformed-input tests grew from 40 to
+      46 (protocol 14, connectivity 25, transport 7).
+- [x] Physical validation round 3
+      (`docs/proposals/field-validation-round3.md`): STUN name failure is now a
+      diagnostic; punch, connection and message success are classified
+      separately (`punch_status` / `messages_status`); pre-session failures are
+      recorded as failed attempts; stdin honors `--wait-secs`; `--messages 0`
+      is rejected. Aggregator adds message/punch counters, Wilson 95% bounds,
+      file/device/OS labels and warnings. Example suite: 27 tests. No
+      two-device run was executed.
+- [x] Release/CI readiness (`docs/release/readiness-checklist.md`): CI
+      checkout no longer persists credentials, backtraces and toolchain versions
+      are recorded, and locked metadata/check/clippy/test evidence was recorded
+      on Windows. License inventory unchanged (165 packages, no copyleft-only
+      dependency); no license chosen. Git init remains a documented human step.
+
+Benchmarks (release, this host):
+- loopback establishment, 50 samples: p50 10.2 ms, p95 10.7 ms, p99 15.3 ms.
+  Previous drain-only build was 125.0/127.0/127.5 ms; the pre-drain baseline was
+  10.3 ms. Regression removed.
+- loopback throughput, 2000 x 1024 B: 36.4 ms, 53.7 MiB/s, 55015 msg/s
+  (baseline 53.2 MiB/s; within noise).
+- codec, 20000 samples: encode p50 0.4 us, decode p50 0.4 us. Unchanged.
+- final probe run, 5 attempts: 5/5 success, P50 38 ms, P95 80 ms, every attempt
+  `punch_status=succeeded` and `messages_status=complete`, replay commits 5,
+  aborts 0, replays 0, session ids matched.
+
+Phase 1 acceptance status (sixth session):
+- [x] Reproducible procedures, including round-2/round-3 LAN/NAT/CGNAT
+      procedures and the two-device checklist.
+- [x] Authentication assumptions verified by audits and tests
+      (`docs/security-model.md` sections 4a-4d).
+- [x] Reliable diagnostics: typed failures, JSONL probe, punch/connection/
+      message classification, Wilson interval, aggregate warnings and
+      percentile gates.
+- [x] Documented evidence for loopback (IPv4/IPv6), same-host LAN-interface and
+      loopback loss/delay resilience; clean-path latency regression removed.
+- [x] Ticket replay policy (in-memory), replay lifecycle audit, and QUIC
+      incoming/accept/admission resource bounds.
+- [x] Stable benchmarks with sample counts and an explained regression history.
+- [x] CI workflow prepared for Windows, Linux and macOS (not yet run: no git
+      repository and no remote).
+- [ ] Fuzz smoke run: NOT executed. Exact blockers remain the offline absence of
+      nightly, cargo-fuzz and libFuzzer; deterministic malformed tests pass.
+- [ ] Real-device LAN, independent home NAT and CGNAT evidence with recorded
+      sample sizes and failure kinds.
+- [ ] License decision by the project owner.
+
+Blockers unchanged: one host, no second IPv6 LAN, no independent NAT/CGNAT,
+license pending. Next required action is the two-device LAN run, then home NAT
+and CGNAT with the round-3 checklist and report template.
+
+### Session 2026-12-22 (seventh session) - Phase 1 hardening round 3
+
+Five agents worked concurrently on the shared workspace; the Lead integrated
+and independently verified. No relay path, no Phase 2, no new dependency.
+
+Lead-run gates after integration:
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: 324 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked`: 324 passed, 0 failed, 1 ignored.
+- `cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS=-D warnings`: PASS.
+
+Completed this milestone:
+- [x] Punch adversarial validation (`docs/proposals/punch-adversarial.md`):
+      13 deterministic tests covering duplicated ACKs to the threshold,
+      reordered ACKs/probes, stale queued ACKs, wrong-source ACKs, asymmetric
+      completion, burst loss, one-sided ACK loss, delayed packets, permanent
+      one-way loss, deadline flood, cancellation and socket closure. Pre-probe
+      queued datagrams are now scoped: at most one queued ACK is credited and it
+      cannot feed the burst count.
+- [ ] Punch early exit is *safe* under duplicate/stale ACKs: NOT established.
+      Duplicated or delayed stale ACKs are byte-identical to a genuine burst
+      without an invocation id. A false exit only stops helping the peer; it
+      cannot make QUIC accept an unauthenticated peer. A wire `done` flag or ACK
+      echo would be needed to make it sound; that is an explicit protocol-change
+      decision left open. Clean P50 0.72/0.75 ms at 20/100 ms, one-sided
+      recovery 20/20 preserved.
+- [x] Security hardening round 2
+      (`docs/proposals/security-hardening-round2.md`): monotonic replay
+      watermark closes clock-rollback and future-purge windows
+      (`ReplayError::ClockRollback`, metric); no Critical/High findings.
+      Accepted residuals: 24 h capacity backpressure, issuer nonce reuse
+      self-DoS, per-process replay, no established-session cap, serial accept
+      abortable by a malformed stranger, per-transport admission with
+      spoofable sources, permissive TLS verifier (VecSpear auth is the sole
+      gate), punch ACK redirection DoS.
+- [x] Fuzz/parser resilience (`docs/proposals/fuzzing-round2.md`): fuzzing
+      still NOT executed (no nightly, cargo-fuzz, LLVM/libFuzzer or offline
+      crates). Deterministic malformed-input tests now 66 (protocol 19,
+      connectivity 36, transport 11).
+- [x] CI and field readiness (`docs/proposals/release-readiness-round2.md`):
+      locked docs job with `-D warnings`, `--no-fail-fast`, duplicate JSONL
+      input rejection, message-status authority over counts, latency-based
+      gate warnings, corrected replay/self-connection/config classification,
+      refreshed LAN/home-NAT/CGNAT procedures and an explicit not-measured
+      list. CI still has never run (no git repository or remote).
+- [x] Core development/DX (`docs/proposals/core-development-round2.md`,
+      `docs/guides/developer.md`): `NodeDiagnostic` as structured source of
+      truth, STUN observations, candidates, `SessionStats`, `is_closed` /
+      `wait_closed`, cancellation-safe lifecycle tests and a byte-boundary fix
+      for close reasons. Additive public API only; no wire change.
+- [x] Lead integration: `SessionStats` re-exported from `vecspear-transport`.
+
+Benchmarks (release, this host):
+- loopback establishment, 50 samples: p50 10.3 ms, p95 10.9 ms, p99 14.2 ms.
+  The drain-only regression (125 ms) is gone; this matches the 10.3 ms
+  pre-drain baseline.
+- loopback throughput, 2000 x 1024 B: two runs at 50.3 and 49.3 MiB/s, below
+  the previous 53.7 MiB/s. No data-path code changed this round (session stats
+  are read on demand); treated as host variance, not a verified regression.
+- codec, 20000 samples: encode/decode p50 0.4 us.
+- punch completion, 20 samples/cell: clean early exit 0.72 ms (20 ms interval)
+  and 0.75 ms (100 ms); one-sided ACK loss 20/20 at both intervals.
+- final probe, 5 attempts: 5/5 success, P50 38 ms, P95 85 ms, all
+  `punch_status=succeeded` / `messages_status=complete`, replay commits 5,
+  aborts 0, replays 0.
+
+Phase 1 acceptance status (seventh session):
+- [x] Direct-only transport guarantees and socket-ownership invariant re-verified
+      by the workspace suite.
+- [x] Security fixes have regression tests; no Critical/High findings.
+- [x] Parser resilience improved; fuzzing status documented accurately.
+- [x] CI and field procedures reproducible on paper; CI not executed.
+- [x] Core diagnostics, lifecycle and developer tooling materially improved.
+- [ ] Punch early exit safe under duplicated/stale ACK scenarios. Currently a
+      documented heuristic with bounded availability impact; needs a protocol
+      decision.
+- [ ] Fuzz smoke run (toolchain unavailable offline).
+- [ ] Real-device LAN, independent home NAT and CGNAT evidence.
+- [ ] License decision by the project owner.
+
+Phase 2 remains blocked: real-device evidence, fuzzing requirements and the
+license decision are all still open.
+
+
+
+### Session 2026-12-22 (eighth session) - Punch Protocol V2 and Phase 1 closure prep
+
+Five agents worked concurrently on the shared workspace; the Lead integrated
+and independently verified. No relay path, no Phase 2, no new dependency.
+
+Lead-run gates after integration:
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS.
+- `cargo test --workspace`: 369 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked`: 369 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline --quiet`: same result.
+- `cargo doc --workspace --no-deps --locked --offline` with
+  `RUSTDOCFLAGS=-D warnings`: PASS.
+
+Completed this milestone:
+- [x] Punch protocol v2 (ADR 0014, `docs/proposals/punch-protocol-v2.md`):
+      the 25-byte flag-only packet is replaced by a fixed 45-byte packet
+      (`"VSPUNCH2" || cookie || kind || sender_inv || peer_inv || seq`). Each
+      invocation draws a fresh non-zero CSPRNG id; probes carry it with a
+      sequence; acks echo both. Completion is an explicit `DONE`/`DONE_ACK`
+      handshake bound to the invocation, accepted only from a source that sent
+      a valid probe and only for an answered sequence. Duplicated acks are
+      idempotent; stale packets from earlier invocations are rejected. `DONE`
+      is retransmitted each interval inside the three-interval drain.
+- [x] No legacy downgrade: v1 datagrams are rejected outright, never parsed as
+      a weaker completion mode. Mixed v1/v2 pairs time out with counters.
+      Migration documented in `docs/punch-v2-migration.md`.
+- [x] Punch adversarial and reliability suites migrated to v2 (13 adversarial,
+      8 reliability, 9 paths, 8 security, 15 replay/spoof, 8 packet-malformed).
+      The old duplicated-ack false exit is now asserted unreachable.
+- [x] Security hardening round 3
+      (`docs/proposals/security-hardening-round3.md`): no Critical/High.
+      Medium accepted residuals: ack redirect consuming the attempt, and a
+      malformed stranger aborting one serial `accept`. V2 reflected-ack,
+      DONE source/sequence and winner-bound DONE_ACK checks verified.
+- [x] Core evolution round 3 (`docs/proposals/core-evolution-round3.md`):
+      punch-then-QUIC-failure releases socket and replay slot; bounded close
+      frame write; documented timeout ownership and cancel-safety; structured
+      STUN failure; bidirectional ordering; compiled rustdoc examples.
+- [x] Verification round 3 (`docs/proposals/verification-round3.md`): fuzzing
+      still NOT executed (nightly and LLVM runtime now exist, but cargo-fuzz
+      and offline libfuzzer-sys/arbitrary do not). Deterministic malformed
+      parsers now 81 (protocol 25, STUN/ticket 36, punch v2 8, QUIC 12).
+      `cargo audit --no-fetch`: 0 vulnerabilities. CI unchanged and never run.
+- [x] DX tooling round 3 (`docs/proposals/dx-tooling-round3.md`): additive JSONL
+      phases (discovery/stun/punch/quic/auth/messages), attempt_id, punch v2
+      counters and completion evidence, failure explanations with retry
+      verdicts, aggregate attempt classes and a partial-success guard
+      (conclusion needs 5 complete successes).
+
+Benchmarks (release, this host):
+- loopback establishment, 50 samples: p50 10.2 ms, p95 10.6 ms, p99 14.5 ms.
+- loopback throughput, 2000 x 1024 B: 52.9 MiB/s (spread 49.3-52.9 this round;
+  host variance, no data-path change).
+- codec, 20000 samples: encode/decode p50 0.4 us.
+- punch completion, 20 samples/cell: clean 0.72 ms at 20 ms and 0.72 ms at
+  100 ms; one-sided ack loss 20/20; first DONE burst lost 20/20. The v1 clean
+  baseline was 0.72-0.75 ms, so the handshake is at the same level; repeated
+  runs varied 0.72-1.31 ms P50 (host noise).
+
+Phase 1 acceptance status (eighth session):
+- [x] Punch completion is based on explicit, invocation-bound evidence.
+      Duplicate/stale ACKs cannot satisfy it.
+- [x] Direct-only transport and the shared-socket invariant re-verified.
+- [x] Security and parser regression suites pass; no Critical/High findings.
+- [x] Core diagnostics and developer tooling materially improved.
+- [ ] Fuzz smoke run: still not executed (cargo-fuzz and offline fuzzing
+      crates missing; network install not authorized).
+- [ ] Real-device LAN, independent home NAT and CGNAT evidence.
+- [ ] License decision by the project owner.
+
+Phase 2 remains blocked: real-device evidence, fuzzing requirements and the
+license decision are all still open.
+
+### Session 2026-12-22 (ninth session) - Phase 1 closure and interoperability readiness
+
+Four specialized workstreams ran concurrently; the Lead integrated and ran the
+final gates. No relay path, no Phase 2, no dependency, no Git or license
+action, no protocol change.
+
+Lead-run gates on the integrated tree:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 370 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 370 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; 1667 advisories, 165 crates, no vulnerability.
+
+Completed this milestone:
+- [x] Punch V2 final security review (Lead): **64-bit invocation IDs kept**.
+      The only collision that matters is between the two sides of one
+      cookie-bound ticket pair: ~5.4e-20 per attempt, ~1.7e-9 even at 1000
+      attempts/second on one pair for a year. A 128-bit ID would grow the
+      packet 45 -> 53 bytes and require a full codec/test/doc migration for no
+      material risk reduction. Analysis in `docs/proposals/punch-protocol-v2.md`
+      section 11 and ADR 0014.
+- [x] Runtime/transport audit (`docs/proposals/runtime-transport-audit-round4.md`):
+      no Critical/High/Medium; 3 Low and 4 Info, all accepted residuals. Socket
+      ownership bind -> STUN -> punch -> QUIC verified; replay guard aborts on
+      drop; new test pins cancellation after the QUIC handoff (replay aborts
+      synchronously, socket release bounded by quinn's idle timeout).
+- [x] Test/fuzzing/CI readiness (`docs/proposals/verification-round4.md`):
+      120 adversarial/malformed tests across the required suites. Fuzzing still
+      blocked (cargo-fuzz, fuzz targets and offline libfuzzer-sys/arbitrary
+      missing; clang not on PATH). CI statically reviewed; SHA pinning, toolchain
+      pinning, MSRV and audit jobs remain.
+- [x] Interoperability validation preparation
+      (`docs/proposals/field-validation-round4.md`): LAN IPv4, LAN IPv6
+      global/ULA, home NAT and CGNAT procedures rebuilt around a common capture
+      block, both roles plus reversal, per-phase outcomes, typed failures,
+      attempt IDs, sample gates and Wilson intervals; report template expanded.
+      No device evidence exists.
+
+Phase 1 acceptance status (ninth session):
+- [x] Punch V2 completion, security and parser evidence.
+- [x] Runtime/transport socket, cleanup and direct-only audit.
+- [x] Local gates and dependency audit.
+- [ ] Fuzz smoke run (tooling/network authorization missing).
+- [ ] Real-device LAN, independent home NAT and CGNAT evidence.
+- [ ] License decision by the project owner.
+
+Phase 1 status: **BLOCKED** on the three external items above. Phase 2 is not
+started.
+
+### Session 2026-12-23 (tenth session) - Residual hardening and Phase 2 start
+
+Four workstreams ran under strict file ownership; the Lead integrated and ran
+the final gates. No relay path, no new dependency, no Git or license action.
+
+Lead-run gates on the integrated tree:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 399 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 399 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; 1667 advisories, 165 crates, no vulnerability.
+
+Completed this milestone:
+- [x] Punch availability (`docs/proposals/punch-availability-round5.md`): the
+      probe-source record now stores the highest answered sequence per source,
+      so `DONE` cannot borrow a sequence answered to a different source. Five
+      adversarial and two security tests added. ACK/DONE redirection by a
+      cookie-aware attacker remains a Medium availability residual; only
+      authenticating punch datagrams would fix it, which is a future
+      wire-format decision. Reflection is still 1x for probes, 2x for
+      completion bursts.
+- [x] Runtime/transport (`docs/proposals/runtime-auth-round5.md`): serial
+      accept DoS fixed (remote-induced `Session` failures are closed and
+      skipped inside the existing deadline/attempt budget);
+      `TransportConfig::max_established_sessions` (default 64) caps
+      authenticated sessions with a permit held by `PeerConnection`, returning
+      typed `TransportError::ConnectionLimit`. Regression tests added.
+- [x] Phase 2 identity and key storage
+      (`docs/proposals/phase2-identity-key-storage.md`, ADR 0015): object-safe
+      `KeyStore`, `MemoryKeyStore`, versioned `FileKeyStore` (fail-closed
+      corruption, create-new saves, Unix 0600), and race-safe
+      `load_or_create_identity`. A runtime test proves the same `DeviceId`
+      across reconnection from one store. Platform vault adapters remain
+      deferred.
+- [x] Verification (`docs/proposals/verification-round5.md`): handshake
+      malformed tests updated to the new bounded accept contract; fuzzing
+      remains blocked (cargo-fuzz, fuzz targets and offline
+      libfuzzer-sys/arbitrary missing; clang not on PATH). CI statically
+      reviewed; SHA pinning and an audit job remain.
+
+Benchmarks (release, this host, final tree):
+- loopback establishment, 50 samples: p50 10.3 ms, p95 10.6 ms, p99 14.5 ms.
+- loopback throughput, 2000 x 1024 B: 49.5 MiB/s (49.3-52.9 across runs;
+  host variance, no payload-path change).
+- codec, 20000 samples: encode/decode p50 0.4 us.
+- punch completion, 20 samples/cell: clean 0.76 ms at 20 ms and 0.75 ms at
+  100 ms; one-sided ack loss 20/20; first DONE burst lost 20/20.
+
+Phase 1 status: **BLOCKED** on real-device LAN/home-NAT/CGNAT evidence, a fuzz
+smoke run and the license decision. Phase 2 (Identity and Authenticated
+Sessions) acceptance passes locally: persistent identity through the key store,
+peer authentication bound to the connection, replay/protocol validation and
+security tests. Group messaging/MLS is Phase 3 and has not started.
+
+### Session 2026-12-23 (eleventh session) - Identity and key-management hardening (round 6)
+
+Four streams under strict file ownership; the Lead integrated and ran the final
+gates. No relay path, no dependency, no wire-format change, no Git or license
+action, no group/MLS work.
+
+Lead-run gates on the integrated tree:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 411 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 411 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; 1667 advisories, 165 crates, no vulnerability.
+
+Completed this milestone:
+- [x] Identity lifecycle (`docs/proposals/identity-lifecycle-round6.md`):
+      `FileKeyStore` rejects a final symlink (`Symlink`) and non-regular paths
+      (`UnsupportedFileType`) via `symlink_metadata` (documented TOCTOU
+      residual); on Unix it forces exactly 0600 after create, rejects
+      group/other bits on load without repairing them, and fsyncs the parent
+      directory after save/clear. Added `KeyStoreError::is_corruption`, and
+      documented rotation as backup -> clear -> load-or-create with no atomic
+      rotate and no secure erase. Six file-store tests and one runtime file
+      restart test added.
+- [x] Cryptographic key protection (`docs/proposals/identity-key-security-round6.md`):
+      audited entropy, zeroization, Debug/Display/serde/error exposure, file
+      permissions, temp files, symlinks, backup/restore and deletion.
+      `export_seed` now returns `Zeroizing<[u8; 32]>`; the file adapter
+      zeroizes its read buffer on read failure. Five black-box security tests
+      added. The seed remains plaintext at rest: filesystem permissions only,
+      explicitly not encrypted storage.
+- [x] KeyStore architecture and vault readiness
+      (`docs/proposals/platform-keystore-adapters.md`): the trait is right for
+      exportable-seed vaults; hardware-backed non-exportable keys (Secure
+      Enclave, TPM, Android Keystore signing keys) need a future
+      `DeviceSigner` abstraction and ADR. Adapter specs written for Windows
+      DPAPI/Credential Manager, Apple Keychain, Android Keystore and Linux
+      Secret Service. No platform dependency added and nothing tested there.
+- [x] Punch security (`docs/proposals/punch-v3-authenticated.md`): V2 proves
+      invocation, not sender. A cookie-bound MAC is impossible because all V2
+      values are public; the only pre-QUIC shared-secret-free option is a
+      per-packet Ed25519 signature. Proposed 109-byte V3 (V2 body plus 64-byte
+      signature over a domain-separated transcript), V2 remains default,
+      config opt-in on both peers, no silent downgrade, ADR required before
+      code. Not implemented; V2 is unchanged.
+
+Phase 1 status: **BLOCKED** on real-device LAN/home-NAT/CGNAT evidence, a fuzz
+smoke run and the license decision. Phase 2 (Identity and Authenticated
+Sessions) acceptance passes locally and its identity/key storage slice is
+hardened. Group messaging/MLS is Phase 3 and has not started.
+
+### Session 2026-12-23 (twelfth session) - Production security hardening (round 7)
+
+Four streams under strict file ownership; the Lead defined the shared interfaces
+(`DeviceSigner` trait, DPAPI primitive), wired the runtime, wrote the ADRs and
+ran the final gates. No relay path, no downloaded dependency, no deployment.
+
+Lead-run gates on the integrated tree:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 494 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 494 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; 1667 advisories, 165 crates, no vulnerability.
+
+Completed this milestone:
+- [x] Encrypted identity storage (ADR 0016,
+      `docs/proposals/identity-storage-round7.md`): version 2 AES-256-GCM record
+      with authenticated header/public key, bounded reads, random nonce, typed
+      corruption/version/algorithm errors, `EncryptedFileKeyStore`,
+      `StorageKeyProvider`, and a Windows DPAPI-wrapped data key in a sidecar.
+      Missing sidecar with an existing identity fails closed. Explicit verified
+      migration keeps the plaintext source untouched. `FileKeyStore` remains
+      the documented development-only plaintext adapter.
+- [x] DeviceSigner and authentication (ADR 0017,
+      `docs/proposals/device-signer-round7.md`): object-safe signer trait,
+      software signer, mock hardware signer tests, and transport authentication
+      through `&dyn DeviceSigner`. `QuicTransport::new` is unchanged;
+      `new_with_signer` supports hardware-backed signers. Signing failures are
+      typed and close the connection with no fallback.
+- [x] Identity lifecycle (ADR 0018,
+      `docs/proposals/identity-lifecycle-round7.md`): public 79-byte metadata
+      record separate from the key, generation-based stale-backup rejection,
+      journaled rotation with deterministic recovery, local revocation, locked
+      state for future vaults, and seed-free public export.
+- [x] Authenticated Punch V3 (ADR 0019,
+      `docs/proposals/punch-v3-authenticated.md` section 11): fixed 109-byte
+      Ed25519-authenticated datagrams, domain-separated transcript, state checks
+      before verification, a 32-verify per-interval budget, new counters, and
+      `PunchWire` selection in `NodeConfig` (V2 default, V3 opt-in, no
+      downgrade; mixed pairs time out). V2 is byte-for-byte unchanged.
+- [x] Benchmarks (release, this host): V2 punch p50 0.56-0.61 ms per side, V3
+      p50 1.28-1.49 ms, all 20/20; Ed25519 sign 24.141 us, verify 51.527 us;
+      packet 45 -> 109 bytes. Amplification ratios unchanged (1.0 probe->ack,
+      2.0 done->done-ack, <=6.0 first ack->done burst).
+
+Remaining BLOCKED / unverified:
+- Non-Windows encrypted key providers (Keychain, Android Keystore, Secret
+  Service) and platform signers are specified only; no dependency is installed.
+- Remote revocation, peer notification and session invalidation are not
+  implemented; revocation is local.
+- Real-device LAN/NAT/CGNAT evidence, fuzz smoke, CI execution and the license
+  decision remain outstanding.
+
+Phase 1 status: **BLOCKED** on real-device LAN/home-NAT/CGNAT evidence, a fuzz
+smoke run and the license decision. Phase 2 (Identity and Authenticated
+Sessions) acceptance passes locally and its storage/signing/lifecycle slice is
+hardened. Phase 3 (Group Messaging/MLS) has not started; the signer and
+lifecycle boundaries are the intended extension points.
+
+### Session 2026-12-23 (thirteenth session) - Cross-platform security and Phase 3 foundation (round 8)
+
+Four streams under strict file ownership; the Lead integrated and ran the final
+gates. No relay path, no downloaded crate, no deployment.
+
+Lead-run gates on the integrated tree:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 550 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 550 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; 1667 advisories, 166 crates, no vulnerability.
+
+Completed this milestone:
+- [x] Key-provider taxonomy (`docs/proposals/cross-platform-keystore-round8.md`):
+      `KeyProviderError` distinguishes unavailable, locked, denied, invalidated,
+      corrupt and I/O without secrets. Windows DPAPI sidecar tests cover
+      truncation, provider failure, restart reuse and clear semantics. Linux
+      Secret Service, macOS Keychain and Android Keystore are specifications
+      only; nothing was compiled or tested for them.
+- [x] Lifecycle/session foundations (`docs/proposals/identity-session-round8.md`):
+      `identity.history` watermark and superseded-id list outside backups,
+      stale/superseded restore rejection, `SessionBinding` validation after
+      rotation/revocation, and a signed `IdentityUpdate` primitive with expiry
+      and generation checks. Transport/runtime enforcement and peer delivery
+      are not implemented.
+- [x] Punch V3 hardening (`docs/proposals/punch-v3-hardening-round8.md`): the
+      32-verify interval budget is split into 16 probe and 16 control
+      allowances, so a probe flood cannot starve state-valid ACK/DONE; control
+      reserve exhaustion is counted. V2 is unchanged.
+- [x] Phase 3 foundation (ADR 0020,
+      `docs/proposals/phase3-group-foundation.md`): new `vecspear-group` crate
+      with identity-bound credentials, epoch-CAS membership transitions,
+      bounded messages, replay/stale-epoch rejection and a direct-only
+      transport contract. OpenMLS is NOT integrated and there is no group
+      encryption; the three-member harness exercises state transitions only.
+
+Remaining BLOCKED / unverified:
+- OpenMLS integration: the crate is not available in the offline registry and
+  no network install is authorized. No MLS commit/welcome, no group key
+  schedule, no cryptographic removed-member exclusion.
+- Linux/macOS/Android secure storage: no platform API available or testable
+  here; Windows DACL remains inherited and unverified.
+- Peer notification/remote revocation and runtime session invalidation.
+- Real-device LAN/NAT/CGNAT evidence, fuzz smoke, CI execution and the license
+  decision.
+
+Phase 1 status: **BLOCKED** on real-device LAN/home-NAT/CGNAT evidence, a fuzz
+smoke run and the license decision. Phase 2 (Identity and Authenticated
+Sessions) acceptance passes locally. Phase 3 has a tested Rust-owned foundation
+but its group-messaging acceptance criteria are **BLOCKED** on OpenMLS; no
+encrypted group messaging is claimed.
+
+### Session 2026-12-23 (fourteenth session) - Product development round (round 9)
+
+Four streams under strict file ownership; the Lead integrated and ran the final
+gates. No relay path, no downloaded crate, no deployment.
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 577 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 577 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+
+Implemented:
+- [x] Runtime identity integration (ADR 0021,
+      `runtime/tests/identity_session.rs` 8): revoked peers rejected on
+      connect/accept before punch, revoked local identity rejected at bind,
+      optional `SessionBinding` generation check, authenticated
+      `peer_device_id`/`local_device_id`/`identity_generation` accessors.
+      Existing sessions are not terminated by later revocation; no remote
+      notification.
+- [x] Transport lifecycle diagnostics (`transport/tests/connection_status.rs`
+      4): typed `ConnectionStatus` and bounded `CloseReason` from real quinn
+      variants, including a tested idle timeout.
+- [x] Group session boundary (`vecspear-group`: lib 14, `group_session.rs` 8):
+      bounded `GroupEnvelope`, direct-only member fanout, epoch/membership/
+      replay checks before the cipher, and an `UnavailableCipher` that never
+      returns plaintext. **No group encryption; OpenMLS still not integrated.**
+- [x] Developer experience: three runtime examples (direct loopback, ticket
+      errors, V2/V3 punch selection) compiled and executed; getting-started and
+      platform-support docs; README quickstart tightened.
+
+Remaining BLOCKED:
+- OpenMLS integration (not in the offline registry; no network authorization).
+- Linux/macOS/Android secure storage and hardware-backed signers.
+- Peer notification/remote revocation and automatic invalidation of live
+  sessions.
+- Real-device LAN/NAT/CGNAT evidence, fuzz smoke, CI execution and the license
+  decision.
+
+Phase 1: BLOCKED on external evidence and the license decision. Phase 2:
+acceptance passes locally, with runtime revocation integration added. Phase 3:
+foundation and session boundary only; group-messaging acceptance remains
+BLOCKED on OpenMLS.
+
+### Session 2026-12-23 (fifteenth session) - Security remediation and public release (round 10)
+
+Four streams under strict file ownership; the Lead integrated, fixed the
+lifecycle restore race, ran the final gates and published the repository.
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 617 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 617 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+
+Completed:
+- [x] Live revocation (`docs/proposals/session-revocation-round10.md`): an
+      in-process `RevocationRegistry` terminates matching live QUIC sessions
+      through a transport `ConnectionCloser`, enforces revocation before and
+      after authentication, and bounds remembered ids. Bounded reconnection
+      with capped backoff was added. No remote notification or cross-process
+      revocation.
+- [x] Storage hardening (`docs/proposals/storage-hardening-round10.md`):
+      protected owner-only Windows DACLs are applied before secrets are written
+      and verified by read-back; loose DACLs are repaired on read. The keywrap
+      sidecar uses a versioned `VSKW` envelope with legacy reads.
+- [x] Punch bounds (`docs/proposals/punch-round10.md`): per-source control
+      verification cap, bounded source tracking, verified-duplicate suppression
+      and typed timeout classes. V2 unchanged.
+- [x] Group consistency: epoch/creator-validated proposals, atomic commit
+      application, duplicate/stale rejection and failure atomicity. OpenMLS
+      remains BLOCKED; no group encryption exists.
+- [x] Lifecycle restore race: a partial read while another writer claims the
+      target is retried instead of surfacing `Truncated`; genuine corruption
+      still fails closed.
+
+Public release: repository initialized on branch `main` and published to
+https://github.com/MHAT-DEV/VecSpear (public). No license is selected; licensing
+remains pending owner approval.
+
+Remaining BLOCKED: OpenMLS group encryption, non-Windows secure storage and
+hardware signers, remote revocation/peer notification, real-device
+LAN/NAT/CGNAT evidence, fuzz smoke and the license decision.

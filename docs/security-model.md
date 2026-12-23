@@ -1,0 +1,268 @@
+# VecSpear Security Model
+
+Status: Phase 1 prototype. Not audited. Not production-ready.
+Last updated: 2026-12-22.
+
+## 1. Assets
+
+| Asset | Where it lives | Protection |
+| --- | --- | --- |
+| Device private key | `DeviceKey` (Ed25519) in process memory | never logged; zeroized on drop; no FFI exposure planned |
+| Message plaintext | application memory / QUIC stream | QUIC TLS 1.3 on the wire; never logged |
+| Group keys / MLS state | not implemented | Phase 3 |
+| Message history | not implemented | Phase 4 |
+| Peer identity | `DeviceId` = hash of public key | public |
+| Pairing ticket | out-of-band text | signed, expiring, no secrets |
+| Ticket replay cache (optional) | process memory | bounded, TTL-scoped, in-memory only (ADR 0012) |
+| Local addresses | tickets and logs | not confidential by design |
+
+## 2. Adversaries
+
+- **A1 Passive network observer**: reads and correlates UDP packets.
+- **A2 Active on-path attacker (MITM)**: can drop, delay, replay, inject, or
+  terminate QUIC at each side.
+- **A3 Off-path attacker**: knows or guesses addresses/tickets, sends spoofed
+  packets.
+- **A4 Malicious peer**: completes the protocol but sends malformed, oversized,
+  replayed, or abusive frames.
+- **A5 Malicious ticket**: forged, expired, replayed, or poisoned with bad
+  candidates.
+- **A6 Local attacker**: reads logs, files, process memory.
+- **A7 Infrastructure operator** (STUN/discovery): observes metadata or tries to
+  become a data path.
+
+## 3. Threats and mitigations
+
+| # | Threat | Mitigation | Status |
+| --- | --- | --- | --- |
+| T1 | Impersonation of a peer | Ed25519 auth with expected `DeviceId` check | implemented, tested |
+| T2 | MITM terminating QUIC on both sides | transcript includes the per-connection TLS 1.3 exporter (RFC 8446 section 7.5, updating RFC 5705); signatures cannot be replayed across legs | implemented; argument documented, not formally verified |
+| T3 | Replay of a handshake | fresh nonces + unique exporter per QUIC connection | implemented |
+| T4 | Tampered ticket / candidate injection | Ed25519 ticket signature, expiry, candidate policy | implemented, tested |
+| T5 | Expired or stale ticket | bounded TTL (<= 24 h), clock-skew limit | implemented, tested |
+| T6 | Oversized/malformed frames | u32 length checked before allocation, 1 MiB absolute cap, strict CBOR, trailing-byte rejection | implemented, tested |
+| T7 | Resource exhaustion by a peer | frame limits, handshake timeout, QUIC flow control, accept skips wrong identities, bounded pending incoming (16) and accept attempts (64) | partial; no global connection-rate limit |
+| T8 | Self-connection / routing loop | peer id == local id rejected | implemented, tested |
+| T9 | Silent relay fallback | no relay implementation or dependency (review); name-based dependency guard; structural no-payload test; typed failure paths | implemented; guard is not a behavioral proof |
+| T10 | Plaintext or key leakage in logs | Debug redaction, example logs lengths/ids only, test asserts payload absent | implemented, tested for example |
+| T11 | STUN server lies about mapping | candidate is only a hint; actual path is verified by punch + QUIC auth | partial (punch proves reachability) |
+| T12 | Off-path probe injection | QUIC authentication protects the session; probes only open NAT mappings; V3 authenticates every punch datagram | V3 (opt-in): signature-gated. V2 residual: an ack can redirect the dial (DoS), identity rejects the impostor |
+| T13 | Downgrade to an older protocol | ALPN + exact protocol string; no negotiation of weaker versions | implemented |
+| T14 | Group member removal | foundation rejects removed members in its local state; no MLS cryptographic exclusion yet | Phase 3 BLOCKED on OpenMLS |
+| T15 | Replay/duplication of application messages | message ids exist; dedup rules; group foundation rejects replayed/stale-epoch group envelopes | partial; true group layer pending |
+| T16 | Compromised device key | local lifecycle rotation/revocation; in-process registry terminates matching live sessions; runtime rejects revoked peers; encrypted storage | local only: no peer notification, remote revocation or cross-process registry |
+| T17 | Replay of a bearer pairing ticket | optional bounded in-memory replay cache: begin after verification, commit only after an authenticated session, abort/drop on failure, TTL-scoped, capacity fails closed (ADR 0012) | implemented; per-process only, no persistence |
+
+## 4. Assumptions
+
+1. The OS CSPRNG is sound.
+2. Ed25519 (ed25519-dalek 3.0) and rustls/ring TLS libraries are correct.
+3. The out-of-band ticket channel is not necessarily confidential; signatures
+   are checked anyway.
+4. Clocks are roughly synchronized (300 s skew allowance for `issued_at`;
+   expiry itself is strict, so a fast verifier clock expires tickets early).
+5. The local machine is not compromised. No local-attacker protection exists.
+6. The user can compare device ids out of band if they want to rule out a
+   malicious ticket issuer.
+7. NAT mapping-behavior labels are diagnostic heuristics (ADR 0010) and are
+   never used for admission or candidate selection.
+8. The optional ticket replay cache is per-process and in-memory. It does not
+   span processes, devices or restarts (ADR 0012).
+
+## 4a. Session audit findings (2026-12-22)
+
+Four independent read-only audits covered socket reuse, identity/ticket
+binding, exporter authentication and direct-only/no-forwarding. Results:
+
+- **Socket identity**: one UDP socket value flows from bind through STUN and
+  punching into `quinn::Endpoint::new`; no rebind or clone. Runtime and
+  transport tests now assert QUIC's local address equals the pre-punch address
+  and the punch-observed address equals the QUIC remote address.
+- **Exporter**: called only after the QUIC handshake resolves; label, context,
+  output length and role ordering are identical on both sides. Same connection
+  yields the same exporter-derived session id on both peers; different
+  connections differ. This is a private channel binding, not RFC 9266
+  `tls-exporter` (custom label and non-empty context).
+- **Identity**: the ticket signature covers every body field; Auth key must
+  equal Hello key; the expected device id comes from the verified ticket on
+  both dial and accept. The transport API now *requires* an expected id, so
+  unpinned accepts are no longer possible.
+- **No High/Medium findings in this audit.** (The later re-audit in 4b found
+  one Medium availability issue, now fixed.) Residual risks: punch-ack redirect
+  is a DoS only (identity rejects the impostor), ticket replay is bearer-style
+  until expiry, and the TLS verifier remains permissive by design.
+
+## 4b. Re-audit (third session, 2026-12-22)
+
+A read-only re-audit of tickets, expected identity, auth transcript, exporter
+binding, replay, malformed input, DoS limits and direct-only behavior found no
+High issues, one Medium availability issue, two Low issues and one Info item.
+All three actionable issues were fixed:
+
+- **Medium (Windows availability): oversized UDP datagram aborted punching.**
+  A datagram larger than the 64-byte receive buffer makes Windows return
+  `WSAEMSGSIZE`, which was treated as a fatal socket error. The buffer is now
+  2048 bytes and `WSAEMSGSIZE` (10040) is discarded on both receive paths. Test:
+  a 4096-byte datagram followed by a valid ack still punches through.
+- **Low (policy bypass): IPv4-mapped IPv6 evaded candidate policy.**
+  `::ffff:127.0.0.1`, `::ffff:0.0.0.0` and `::ffff:224.0.0.1` passed the
+  loopback/unspecified/multicast checks. Validation now normalizes
+  IPv4-mapped addresses to IPv4 first. Test includes all three plus an accepted
+  mapped private address.
+- **Low (DoS): accept took the first QUIC connection.** A wrong-identity peer
+  could race the real one and make the single accept fail. `accept` now closes
+  mismatched connections and keeps accepting until the overall deadline. Test:
+  a bad client connects first, then the expected client succeeds.
+- **Info: `VerifiedTicket` is freely constructible.** Fields stay public for
+  now; it can only produce a mismatched punch cookie, not bypass peer
+  authentication. Revisit before the FFI surface is frozen. [Resolved in 4c:
+  fields are private with accessors.]
+
+The audit also confirmed: ticket signature covers the whole body; expiry and
+TTL bounds are enforced before policy work; expected id always comes from a
+verified ticket and no unpinned accept path exists; Auth key must equal Hello
+key; exporter is fetched after the QUIC handshake with symmetric role order;
+frame parsing is bounded; and no relay/forwarding dependency or code exists.
+
+## 4c. Parallel-agent hardening (2026-12-22)
+
+The parallel-agent milestone integrated:
+- **Ticket replay policy** (ADR 0012): bounded, TTL-scoped, in-memory
+  `TicketReplayCache`; begin after verification, commit only after an
+  authenticated session, abort or guard-drop on failure; 4 in-flight attempts
+  per ticket; capacity 1024 fails closed; metrics. Wired through
+  `NodeConfig::replay` (optional). No persistence.
+- **`VerifiedTicket` private fields** with `device_id()`, `public_key()`,
+  `nonce()`, `candidates()` and `expires_at()` accessors. It can no longer be
+  constructed outside `ticket.rs`.
+- **Punch hardening**: per-target probe budget, transient send errors retried
+  to the deadline, transient ICMP receive errors paced, deadline-bounded queue
+  drain, non-blocking ack sends, target normalization.
+- **STUN hardening**: oversized datagrams ignored, malformed server responses
+  skipped instead of aborting discovery, conservative mapping classification
+  (ADR 0010).
+- **Transport bounds**: `max_pending_incoming` (16), `max_accept_attempts`
+  (64), bounded quinn incoming buffers, one overall accept deadline including
+  authentication, and `ConnectionAttemptLimit`.
+
+No High findings remained after fixes. Details are in
+`docs/proposals/security-hardening.md`, ADR 0012 and section 4b. Accepted or
+open risks: punch-ack redirect (DoS; identity rejects the impostor),
+bearer-ticket replay across processes and restarts, permissive TLS verifier by
+design, no global connection-rate limit, and unilateral punch completion under
+bidirectional loss.
+
+## 4d. Six-agent milestone (2026-12-22)
+
+The six parallel agents added:
+- **Admission limits** (`AdmissionLimits` on `TransportConfig`): fixed 10 s
+  window, 32 attempts per source IP, 256 per node, 256 tracked peers. Over-budget
+  `Incoming` handshakes are refused before QUIC accept. Peer means source IP
+  before authentication; the device id is used for identity checking, not this
+  budget. At capacity, expired entries are purged and then the oldest entry is
+  evicted, so churn is bounded by the node budget. IPv4-mapped IPv6 is
+  normalized. There is still no cap on established sessions.
+- **Replay lifecycle audit**: no High/Medium findings. Round 2 fixed the clock
+  rollback and future-purge windows with a monotonic watermark
+  (`ClockRollback`). Remaining lows: the cache is per-process and in-memory;
+  issuer nonce reuse aliases distinct tickets (issuer self-DoS); committed
+  entries can occupy capacity up to the 24 h maximum TTL. Durable replay is
+  deferred; the current ticket remains bearer-style across processes and
+  restarts.
+- **Punch v2 completion** (ADR 0014): the ack-count heuristic is gone. Every
+  invocation has a fresh CSPRNG id; acks echo the probe invocation and
+  sequence; `DONE` targets the peer invocation with an acked sequence and is
+  accepted only from a source that sent a valid probe. Duplicated acks are
+  idempotent, stale datagrams fail the invocation check, and completion is an
+  explicit state transition. Retransmission and the drain are bounded by the
+  probe interval and deadline. Permanent one-way loss remains a typed timeout.
+- **Parser hardening**: 81 deterministic malformed-input tests (protocol 25,
+  STUN/ticket 36, punch v2 8, QUIC handshake 12). A nightly toolchain and LLVM
+  runtime now exist, but `cargo-fuzz` and the offline `libfuzzer-sys`/`arbitrary`
+  crates do not, so no coverage-guided fuzz target has run.
+
+## 5. Known gaps and open risks
+
+1. **TLS accepts any certificate.** If the VecSpear auth exchange is bypassed by
+   a bug, there is no PKI backstop. This is intentional (self-signed ephemeral
+   certs) and must be revisited before release.
+2. **No post-quantum protection.** ring provider; PQ TLS is deferred.
+3. **Key storage is encrypted on Windows, unavailable elsewhere.** Identity
+   persistence goes through the injectable `KeyStore` (ADR 0015). The version 2
+   file is AES-256-GCM with the header as AAD (ADR 0016). On Windows the data key
+   is DPAPI-wrapped (current user and machine) in a sidecar, and both files get a
+   protected owner-only DACL that is verified by read-back. A copied identity
+   file alone is not usable, and a missing sidecar fails closed. Non-Windows has
+   no production key provider in this round: the encrypted store returns a typed
+   error and never falls back to plaintext. `FileKeyStore` remains an explicit
+   plaintext development adapter. DPAPI blobs do not survive a different user or
+   machine; losing the sidecar loses the identity. `clear` does not securely
+   erase, and rollback to an older identity+sidecar pair is not detected.
+4. **Rate limiting is per node, not global.** Incoming handshakes and accept
+   attempts are bounded (`max_pending_incoming`, `max_accept_attempts`,
+   `AdmissionLimits`), a wrong-identity race is skipped instead of failing the
+   accept, and authenticated sessions are capped per `QuicTransport` by
+   `max_established_sessions` (default 64). The cap is per transport, not
+   process-global, and QUIC-level limits are not yet tuned.
+5. **Hole-punch cookie is derived from public ticket data.** It prevents
+   accidental cross-talk, not a determined off-path attacker. QUIC auth is the
+   real gate.
+6. **Metadata leakage.** STUN servers and peers see IP addresses. Tickets reveal
+   candidate addresses to whoever receives them.
+7. **No MLS/group encryption yet.** Messages are protected only by the QUIC
+   session; there is no end-to-end group layer. `vecspear-group` provides the
+   identity-bound credential, epoch and replay state foundation only: OpenMLS
+   is not integrated (unavailable offline), and no custom group cryptography is
+   substituted. Removed members are not cryptographically excluded until MLS
+   exists.
+8. **No message persistence or forward secrecy story across sessions.**
+9. **No coverage-guided fuzzing or formal analysis.** Unit/integration tests
+   and deterministic malformed-input corpora exist; fuzz targets are documented
+   but not executed (no `cargo-fuzz` or offline fuzzing crates).
+10. **Logs can contain device ids and addresses.** They are public, but
+    correlate-able.
+11. **DoS via malformed input is only bounded, not fuzzed.** Codec limits are
+    tested by hand-written cases plus a deterministic malformed corpus; no
+    coverage-guided fuzzer runs yet.
+12. **Punch ACK/DONE redirect is mitigated in V3, not in V2.** V3 authenticates
+    every punch datagram with the device identity key (ADR 0019), so a
+    cookie-aware attacker without the peer key cannot answer a probe, win an
+    ACK or complete with `DONE`. V2 remains the default and keeps the residual:
+    an attacker who learns the cookie and invocation can redirect the dial or
+    consume the attempt; QUIC authentication still rejects the impostor. V3
+    adds a verification-cost surface: a cookie-aware flood can burn the bounded
+    per-round verify budget and starve the legitimate peer. On-path drop/delay
+    remains a timeout in both versions.
+13. **No port-mapping implementation.** NAT-PMP/PCP/UPnP are evaluated but not
+    implemented (ADR 0011), so they add no attack surface and no capability.
+14. **Replay protection is per-process.** The optional cache does not survive
+    restart and is not shared across processes or devices; a ticket remains
+    bearer-style across those boundaries (ADR 0012).
+15. **Punch can still complete unilaterally.** The invocation-bound
+    `DONE`/`DONE_ACK` handshake fixes the duplicated/stale-ack false exit, but
+    permanent one-way loss can still strand one side until a typed timeout, and
+    a lost `DONE_ACK` costs up to the three-interval drain. QUIC authentication
+    remains the gate.
+
+## 6. Key handling rules
+
+- `DeviceKey` never implements `Clone`, `Serialize`, or `Display`.
+- `Debug` prints `<redacted>`.
+- `export_seed` is the only way to obtain key material; it returns
+  `Zeroizing<[u8; 32]>`, which zeroizes on drop.
+- Authentication signs through `DeviceSigner`; a hardware-backed signer never
+  exports its private key (ADR 0017).
+- Encrypted storage keeps only a DPAPI-wrapped data key on disk; the data key is
+  never stored in plaintext (ADR 0016).
+- Identity rotation and revocation are explicit lifecycle operations; a
+  corrupted identity is never silently regenerated (ADR 0018).
+- Signatures and public keys are the only identity material allowed on the wire.
+- FFI (Phase 5) must use opaque handles and must never return private keys or
+  Rust pointers.
+
+## 7. Release gate
+
+VecSpear is not production-ready until at least: Phase 2 identity persistence
+and replay tests, Phase 3 MLS group encryption tests, Phase 4 crash-consistency
+tests, Phase 5 FFI ownership tests, Phase 6 fuzzing/audits, and an external
+security review.

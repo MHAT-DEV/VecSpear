@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vecspear-core",
+    "crates/vecspear-identity",
+    "crates/vecspear-protocol",
+    "crates/vecspear-connectivity",
+    "crates/vecspear-group",
+    "crates/vecspear-transport",
+    "crates/vecspear-runtime",
+    "examples/two-peers",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+repository = "https://example.invalid/vecspear"
+publish = false
+
+[workspace.dependencies]
+vecspear-core = { path = "crates/vecspear-core" }
+vecspear-identity = { path = "crates/vecspear-identity" }
+vecspear-protocol = { path = "crates/vecspear-protocol" }
+vecspear-connectivity = { path = "crates/vecspear-connectivity" }
+vecspear-transport = { path = "crates/vecspear-transport" }
+vecspear-runtime = { path = "crates/vecspear-runtime" }
+
+bytes = "1.12"
+ciborium = "0.2"
+clap = { version = "4.6", features = ["derive"] }
+ed25519-dalek = { version = "3.0", features = ["zeroize"] }
+hex = "0.4"
+rand = "0.9"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util", "fs", "io-std"] }
+zeroize = { version = "1.9", features = ["derive"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+base64 = "0.22"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

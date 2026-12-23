@@ -1,0 +1,23 @@
+[package]
+name = "vecspear-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+vecspear-connectivity.workspace = true
+vecspear-identity.workspace = true
+vecspear-protocol.workspace = true
+vecspear-transport.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+vecspear-core.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util"] }
+
+[[bench]]
+name = "loopback"
+harness = false

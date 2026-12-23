@@ -1,0 +1,191 @@
+# Getting started
+
+VecSpear is a direct-only peer-to-peer communication core in Rust. Two peers
+exchange signed pairing tickets out of band, hole-punch a UDP path, and speak
+authenticated QUIC on it. There is no relay: when the direct path fails, the
+call returns a typed error.
+
+This guide gets an external Rust developer from a clean checkout to a running
+direct session.
+
+## Prerequisites
+
+- Rust stable. The workspace declares `rust-version = "1.88"`; the recorded
+  host runs Rust 1.99.1.
+- `rustfmt` and `clippy` components for the full gate set (see
+  `rust-toolchain.toml`).
+- Windows 11, Linux or macOS as a build host in principle. Only Windows 11 has
+  actually been exercised; see [Platform support](platform-support.md).
+- No external service is needed for the examples. STUN is optional and only
+  used when you configure a STUN server for a real-network run.
+
+The workspace is dependency-locked (`Cargo.lock`). In an offline environment
+add `--locked --offline` to every Cargo command.
+
+## Workspace commands
+
+```powershell
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo check -p vecspear-runtime --examples
+```
+
+Run a single package's tests when iterating:
+
+```powershell
+cargo test -p vecspear-runtime
+cargo test -p vecspear-connectivity
+```
+
+## Your first direct session
+
+The runnable examples live in `crates/vecspear-runtime/examples/`. They use
+only public APIs and the crate's ordinary dependencies.
+
+```powershell
+cargo run -p vecspear-runtime --example loopback_direct
+cargo run -p vecspear-runtime --example ticket_errors
+cargo run -p vecspear-runtime --example punch_wire
+```
+
+`loopback_direct` establishes one authenticated session between two nodes in
+one process and sends one message each way. The shape is:
+
+```rust
+let alice = Node::bind(config).await?;
+let bob = Node::bind(config).await?;
+let alice_ticket = alice.ticket().clone();
+let bob_ticket = bob.ticket().clone();
+
+// accept() waits while connect() dials, so run both concurrently.
+let (accepted, connected) =
+    tokio::join!(alice.accept(&bob_ticket), bob.connect(&alice_ticket));
+let mut alice = accepted?;
+let mut bob = connected?;
+
+alice.send_message(b"hello").await?;
+```
+
+Notes:
+
+- `Node::bind` validates the candidate policy, gathers host and optional STUN
+  candidates, and signs this node's ticket.
+- Loopback candidates are rejected by default. The examples opt in with
+  `CandidatePolicy { allow_loopback: true, ..CandidatePolicy::default() }`;
+  keep that
+  for same-host demos only.
+- `accept` and `connect` consume the `Node`, punch, and hand the same UDP
+  socket to QUIC. Wrap the pair in a timeout if you need a hard end-to-end
+  bound.
+- In a real application the ticket text travels out of band: call
+  `Ticket::encode`, transfer the `vecspear1:...` string (paste, QR, file), and
+  call `Ticket::decode` on the peer.
+
+## Ticket exchange and typed errors
+
+`ticket_errors` shows the exchange and the failures you are expected to match
+on instead of parsing strings:
+
+- `NodeError::SelfConnection` - the peer ticket names this device.
+- `TicketError::MissingPrefix` / `Malformed` - the ticket text did not decode.
+- `NodeError::Ticket(TicketError::Expired { .. })` - the ticket is past its
+  expiry; the peer must issue a fresh one.
+- `TicketError::Candidate(CandidateError::Loopback(..))` - the candidate
+  policy rejected an address (loopback is the common case).
+
+A ticket is signed and bound to the issuing device. Verification checks the
+signature, lifetime, clock skew and candidate policy; `Node::connect` and
+`Node::accept` do that before any network work.
+
+## Punch wire V2 vs V3
+
+`PunchWire::V2` is the default. `PunchWire::V3` authenticates every punch
+datagram with the device key and must be enabled on **both** peers. A mixed
+pair times out with `PunchError::TimedOut` on the V2 side and
+`PunchError::V3TimedOut` on the V3 side; there is no downgrade or fallback.
+`punch_wire` demonstrates both modes and the mixed failure.
+
+## Two-process demo
+
+For a real two-process run on one host:
+
+```powershell
+$dir = Join-Path $env:TEMP "vs-demo"; New-Item -ItemType Directory -Force $dir | Out-Null
+# terminal 1
+cargo run -p vecspear-example-two-peers -- --role listen --dir $dir
+# terminal 2
+cargo run -p vecspear-example-two-peers -- --role dial --dir $dir
+```
+
+Add `--bind 0.0.0.0:0 --advertise <LAN-IP>` for a LAN address, or
+`--stun <ip:port>` for observed-address discovery. The demo emits JSONL
+records; `aggregate` groups them by network class and role.
+
+## Group foundation (no encryption yet)
+
+`vecspear-group` provides the Rust-side group boundary: identity-bound member
+credentials, an epoch-CAS membership state machine, replay rejection, a bounded
+message envelope and a direct-only transport contract. One authoritative replica
+serializes proposals and commits. A proposal carries the epoch and creator it was
+built for, and a commit either applies completely or changes nothing; a retried
+or stale commit is rejected.
+
+No group encryption exists yet. OpenMLS is the intended cryptographic engine and
+is not integrated, so group messages have no confidentiality or integrity
+protection and a removed member is not cryptographically excluded. The only
+production cipher is `UnavailableCipher`, which fails every operation and never
+falls back to plaintext. Do not use this crate for confidential group messaging
+until OpenMLS integration lands.
+
+```powershell
+cargo run -p vecspear-group --example three_member_flow
+cargo run -p vecspear-group --example unavailable_cipher
+```
+
+`three_member_flow` walks a three-member invite/join/commit flow and direct
+delivery over in-memory links. `unavailable_cipher` shows the fail-closed cipher
+boundary.
+
+## Where to read next
+
+- `docs/architecture.md` - crate boundaries and data flow.
+- `docs/protocol.md` - frame format, handshake transcript, wire versions.
+- `docs/security-model.md` - assets, adversaries, mitigations and known gaps.
+- `docs/connectivity.md` - candidates, tickets, STUN and hole punching.
+- `docs/guides/developer.md` - invariants, debugging and workspace rules.
+- `docs/guides/troubleshooting.md` - failure kinds and punch counters.
+- `docs/adr/` - the decisions behind the design.
+- `docs/platform-support.md` - what is implemented, tested or blocked where.
+
+## Common typed errors
+
+`NodeError` is the runtime error surface:
+
+| Variant | Meaning | What to do |
+| --- | --- | --- |
+| `BadConfig` | Invalid node, punch or transport configuration. | Fix the configuration; the message names the field family. |
+| `Io` | UDP bind or socket I/O failed. | Check the bind address and port permissions. |
+| `NoCandidates` | No candidate survived policy. | Use a routable bind address, `advertise_ip`, or STUN; loopback needs opt-in. |
+| `Ticket` | Ticket parsing, signature, expiry or policy failed. | Match the wrapped `TicketError`; get a fresh ticket when expired. |
+| `Replay` | The replay cache rejected the ticket. | A used ticket is single-use; ask the peer for a new one. |
+| `Punch` | No path completed. | Inspect the wrapped `PunchError` counters; retry may help transient loss. |
+| `Transport` | QUIC or authentication failed. | Inspect the wrapped `TransportError`; timeouts and `PeerMismatch` are distinct. |
+| `Session` | Framing failed after the session was established. | Usually close and retry; treat as a protocol mismatch if it repeats. |
+| `SelfConnection` | The peer ticket is for this device. | Use a ticket from a different device or process. |
+| `SocketConsumed` | The node's socket was already handed to a session. | One `Node` establishes one session; bind a new node. |
+| `PeerClosed` / `PeerProtocolError` | The peer sent a close or error frame. | Respect the code and reason; do not retry blindly. |
+| `UnexpectedFrame` | A valid frame arrived where it was not expected. | Treat as a protocol error between mismatched versions. |
+
+Useful nested variants:
+
+- `TicketError::Expired`, `IssuedInFuture`, `MissingPrefix`, `Malformed`,
+  `Candidate`.
+- `ReplayError` for replay-cache capacity and policy rejections.
+- `PunchError::TimedOut` (V2) and `PunchError::V3TimedOut` (V3), both with
+  probe, acknowledgement and completion counters.
+- `TransportError::ConnectTimeout`, `HandshakeTimeout`, and
+  `PeerMismatch { expected, actual }`.
+
+Errors and diagnostics never contain payload bytes or private key material.
