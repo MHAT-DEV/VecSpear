@@ -1,7 +1,8 @@
 //! Minimal STUN (RFC 5389) binding client used to learn the observed UDP
 //! mapping. Only the binding request/response subset needed by VecSpear is
-//! implemented; authentication, integrity and TURN extensions are out of
-//! scope. Parsing is strict and bounded.
+//! implemented; authentication, integrity verification and TURN extensions
+//! are out of scope. `MESSAGE-INTEGRITY` presence is reported, but a response
+//! carrying it is never treated as verified. Parsing is strict and bounded.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -22,6 +23,20 @@ const TXID_LEN: usize = 12;
 const ATTR_HEADER_LEN: usize = 4;
 const ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+/// `CHANGE-REQUEST` attribute (RFC 5780).
+pub const ATTR_CHANGE_REQUEST: u16 = 0x0003;
+/// `MESSAGE-INTEGRITY` attribute (RFC 5389).
+pub const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
+/// `LIFETIME` attribute (RFC 5780).
+pub const ATTR_LIFETIME: u16 = 0x000D;
+/// `RESPONSE-ORIGIN` attribute (RFC 5780).
+pub const ATTR_RESPONSE_ORIGIN: u16 = 0x802B;
+/// `OTHER-ADDRESS` attribute (RFC 5780).
+pub const ATTR_OTHER_ADDRESS: u16 = 0x802C;
+/// `CHANGE-REQUEST` flag: ask the server to answer from another IP.
+pub const CHANGE_IP_FLAG: u32 = 0x04;
+/// `CHANGE-REQUEST` flag: ask the server to answer from another port.
+pub const CHANGE_PORT_FLAG: u32 = 0x02;
 
 /// Build a binding request with a fresh transaction id.
 pub fn build_binding_request() -> ([u8; HEADER_LEN], [u8; TXID_LEN]) {
@@ -35,11 +50,118 @@ pub fn build_binding_request() -> ([u8; HEADER_LEN], [u8; TXID_LEN]) {
     (packet, txid)
 }
 
+/// Address and port the server should answer from for a `CHANGE-REQUEST`.
+///
+/// This is a request, not a guarantee: a server may ignore it, reject it, or
+/// answer from the original address. Callers must judge the actual response
+/// source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChangeRequest {
+    /// Ask the server to answer from a different IP address.
+    pub change_ip: bool,
+    /// Ask the server to answer from a different port.
+    pub change_port: bool,
+}
+
+impl ChangeRequest {
+    /// No change requested.
+    pub const NONE: Self = Self {
+        change_ip: false,
+        change_port: false,
+    };
+    /// Ask for a different IP only.
+    pub const IP: Self = Self {
+        change_ip: true,
+        change_port: false,
+    };
+    /// Ask for a different port only.
+    pub const PORT: Self = Self {
+        change_ip: false,
+        change_port: true,
+    };
+    /// Ask for a different IP and port.
+    pub const BOTH: Self = Self {
+        change_ip: true,
+        change_port: true,
+    };
+
+    /// Whether neither flag is set.
+    pub fn is_none(self) -> bool {
+        !self.change_ip && !self.change_port
+    }
+
+    fn value(self) -> u32 {
+        let mut value = 0;
+        if self.change_ip {
+            value |= CHANGE_IP_FLAG;
+        }
+        if self.change_port {
+            value |= CHANGE_PORT_FLAG;
+        }
+        value
+    }
+}
+
+/// Build a binding request carrying an optional `CHANGE-REQUEST` attribute.
+///
+/// The packet is at most 28 bytes. No credentials, `MESSAGE-INTEGRITY` or
+/// `FINGERPRINT` attribute is added: VecSpear does not implement STUN
+/// authentication.
+pub fn build_binding_request_with_change(change: ChangeRequest) -> (Vec<u8>, [u8; TXID_LEN]) {
+    if change.is_none() {
+        let (packet, txid) = build_binding_request();
+        return (packet.to_vec(), txid);
+    }
+    let mut txid = [0u8; TXID_LEN];
+    rand::rng().fill_bytes(&mut txid);
+    let mut packet = Vec::with_capacity(HEADER_LEN + 8);
+    packet.extend_from_slice(&BINDING_REQUEST.to_be_bytes());
+    packet.extend_from_slice(&8u16.to_be_bytes());
+    packet.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+    packet.extend_from_slice(&txid);
+    packet.extend_from_slice(&ATTR_CHANGE_REQUEST.to_be_bytes());
+    packet.extend_from_slice(&4u16.to_be_bytes());
+    packet.extend_from_slice(&change.value().to_be_bytes());
+    (packet, txid)
+}
+
+/// Parsed binding success response.
+///
+/// `other_address`, `response_origin` and `lifetime` are optional RFC 5780
+/// additions. `has_message_integrity` only says the attribute was present; it
+/// is not a verification result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BindingResponse {
+    /// Address the server observed for the sender.
+    pub mapped: SocketAddr,
+    /// Alternate address of the same server, when advertised.
+    pub other_address: Option<SocketAddr>,
+    /// Address the response was sent from, when advertised.
+    pub response_origin: Option<SocketAddr>,
+    /// Advertised mapping lifetime, when present.
+    pub lifetime: Option<Duration>,
+    /// Whether a `MESSAGE-INTEGRITY` attribute was present (not verified).
+    pub has_message_integrity: bool,
+}
+
 /// Parse a binding success response and return the mapped address.
 pub fn parse_binding_response(
     packet: &[u8],
     expected_txid: &[u8; TXID_LEN],
 ) -> Result<SocketAddr, StunError> {
+    parse_binding_response_full(packet, expected_txid).map(|response| response.mapped)
+}
+
+/// Parse a binding success response, including optional RFC 5780 attributes.
+///
+/// Validation is unchanged from [`parse_binding_response`]: message type,
+/// magic cookie, transaction id, declared message length and every attribute
+/// length are checked before use. Address attributes must be well-formed
+/// IPv4/IPv6 values. Unknown attributes are ignored.
+pub fn parse_binding_response_full(
+    packet: &[u8],
+    expected_txid: &[u8; TXID_LEN],
+) -> Result<BindingResponse, StunError> {
     if packet.len() < HEADER_LEN {
         return Err(StunError::Truncated {
             got: packet.len(),
@@ -72,6 +194,10 @@ pub fn parse_binding_response(
     let mut offset = HEADER_LEN;
     let mut mapped = None;
     let mut xor_mapped = None;
+    let mut other_address = None;
+    let mut response_origin = None;
+    let mut lifetime = None;
+    let mut has_message_integrity = false;
     while offset + ATTR_HEADER_LEN <= end {
         let attr_type = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
         let attr_len = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]) as usize;
@@ -90,16 +216,42 @@ pub fn parse_binding_response(
             ATTR_MAPPED_ADDRESS => {
                 mapped = Some(parse_mapped(value)?);
             }
+            ATTR_OTHER_ADDRESS => {
+                other_address = Some(parse_mapped(value)?);
+            }
+            ATTR_RESPONSE_ORIGIN => {
+                response_origin = Some(parse_mapped(value)?);
+            }
+            ATTR_LIFETIME => {
+                if value.len() != 4 {
+                    return Err(StunError::BadAttributeLength(value.len()));
+                }
+                lifetime = Some(Duration::from_secs(u32::from_be_bytes([
+                    value[0], value[1], value[2], value[3],
+                ]) as u64));
+            }
+            ATTR_MESSAGE_INTEGRITY => has_message_integrity = true,
             _ => {}
         }
         // Attributes are padded to a four-byte boundary.
         let padded = (attr_len + 3) & !3;
-        offset = value_start
+        let padded_end = value_start
             .checked_add(padded)
             .ok_or(StunError::BadAttributeLength(attr_len))?;
+        if padded_end > end {
+            return Err(StunError::BadAttributeLength(attr_len));
+        }
+        offset = padded_end;
     }
 
-    xor_mapped.or(mapped).ok_or(StunError::NoMappedAddress)
+    let mapped = xor_mapped.or(mapped).ok_or(StunError::NoMappedAddress)?;
+    Ok(BindingResponse {
+        mapped,
+        other_address,
+        response_origin,
+        lifetime,
+        has_message_integrity,
+    })
 }
 
 fn parse_xor_mapped(
@@ -763,5 +915,117 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(50), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
         handle.await.unwrap();
+    }
+
+    fn plain_address_attr(attr_type: u16, addr: SocketAddr) -> Vec<u8> {
+        let mut value = Vec::new();
+        value.push(0);
+        match addr.ip() {
+            IpAddr::V4(v4) => {
+                value.push(0x01);
+                value.extend_from_slice(&addr.port().to_be_bytes());
+                value.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                value.push(0x02);
+                value.extend_from_slice(&addr.port().to_be_bytes());
+                value.extend_from_slice(&v6.octets());
+            }
+        }
+        let mut attr = Vec::new();
+        attr.extend_from_slice(&attr_type.to_be_bytes());
+        attr.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        attr.extend_from_slice(&value);
+        attr
+    }
+
+    #[test]
+    fn change_request_builder_sets_flags_and_bounded_length() {
+        let (packet, txid) = build_binding_request_with_change(ChangeRequest::BOTH);
+        assert_eq!(packet.len(), HEADER_LEN + 8);
+        assert_eq!(&packet[0..2], &BINDING_REQUEST.to_be_bytes());
+        assert_eq!(&packet[8..20], &txid);
+        assert_eq!(
+            u16::from_be_bytes([packet[2], packet[3]]) as usize,
+            packet.len() - HEADER_LEN
+        );
+        assert_eq!(
+            u16::from_be_bytes([packet[20], packet[21]]),
+            ATTR_CHANGE_REQUEST
+        );
+        assert_eq!(
+            u32::from_be_bytes([packet[24], packet[25], packet[26], packet[27]]),
+            CHANGE_IP_FLAG | CHANGE_PORT_FLAG
+        );
+        let (packet, _) = build_binding_request_with_change(ChangeRequest::PORT);
+        assert_eq!(
+            u32::from_be_bytes([packet[24], packet[25], packet[26], packet[27]]),
+            CHANGE_PORT_FLAG
+        );
+        let (packet, _) = build_binding_request_with_change(ChangeRequest::NONE);
+        assert_eq!(packet.len(), HEADER_LEN);
+    }
+
+    #[test]
+    fn full_parser_reads_rfc5780_attributes() {
+        let txid = [3u8; 12];
+        let mapped = sa("203.0.113.7:41000");
+        let other = sa("198.51.100.9:3479");
+        let origin = sa("192.0.2.5:3478");
+        let mut attrs = xor_mapped_attr(mapped, &txid);
+        attrs.extend_from_slice(&plain_address_attr(ATTR_OTHER_ADDRESS, other));
+        attrs.extend_from_slice(&plain_address_attr(ATTR_RESPONSE_ORIGIN, origin));
+        attrs.extend_from_slice(&[0x00, 0x0d, 0x00, 0x04, 0x00, 0x00, 0x00, 0x3c]);
+        attrs.extend_from_slice(&[0x00, 0x08, 0x00, 0x04, 1, 2, 3, 4]);
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&BINDING_SUCCESS.to_be_bytes());
+        packet.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        packet.extend_from_slice(&txid);
+        packet.extend_from_slice(&attrs);
+
+        let response = parse_binding_response_full(&packet, &txid).unwrap();
+        assert_eq!(response.mapped, mapped);
+        assert_eq!(response.other_address, Some(other));
+        assert_eq!(response.response_origin, Some(origin));
+        assert_eq!(response.lifetime, Some(Duration::from_secs(60)));
+        assert!(response.has_message_integrity);
+        // The compatibility helper returns the same mapped address.
+        assert_eq!(parse_binding_response(&packet, &txid).unwrap(), mapped);
+    }
+
+    #[test]
+    fn full_parser_rejects_malformed_lifetime_and_other_address() {
+        let txid = [4u8; 12];
+        let mapped_attr = xor_mapped_attr(sa("203.0.113.7:41000"), &txid);
+        let build = |extra: &[u8]| {
+            let mut attrs = mapped_attr.clone();
+            attrs.extend_from_slice(extra);
+            let mut packet = Vec::new();
+            packet.extend_from_slice(&BINDING_SUCCESS.to_be_bytes());
+            packet.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+            packet.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+            packet.extend_from_slice(&txid);
+            packet.extend_from_slice(&attrs);
+            packet
+        };
+        // LIFETIME must be exactly four bytes.
+        let bad_lifetime = build(&[0x00, 0x0d, 0x00, 0x02, 0x00, 0x01]);
+        assert!(matches!(
+            parse_binding_response_full(&bad_lifetime, &txid),
+            Err(StunError::BadAttributeLength(2))
+        ));
+        // OTHER-ADDRESS with an unsupported family.
+        let bad_family = build(&[0x80, 0x2c, 0x00, 0x08, 0x00, 0x09, 0x00, 0x01, 192, 0, 2, 1]);
+        assert!(matches!(
+            parse_binding_response_full(&bad_family, &txid),
+            Err(StunError::UnsupportedFamily(9))
+        ));
+        // Declared attribute length runs past the message.
+        let truncated = build(&[0x80, 0x2b, 0x00, 0x08, 0x00, 0x01]);
+        assert!(matches!(
+            parse_binding_response_full(&truncated, &txid),
+            Err(StunError::BadAttributeLength(8))
+        ));
     }
 }

@@ -1,7 +1,9 @@
 # VecSpear Connectivity Design
 
 Status: Phase 1 prototype (loopback, same-host LAN address, IPv6 loopback).
-NAT traversal claims are **not** verified. Last updated: 2026-12-22.
+NAT traversal claims are **not** verified. Round 13 adds NAT behavior discovery
+and connectivity observability; the Linux simulation plan is unexecuted on this
+host. Last updated: 2026-12-23.
 
 ## 1. Principles
 
@@ -58,6 +60,9 @@ subset needed to learn the observed address:
 - 20-byte header, magic cookie `0x2112A442`, 12-byte transaction id.
 - Strict attribute bounds and padding checks.
 - `XOR-MAPPED-ADDRESS` (IPv4/IPv6), fallback to `MAPPED-ADDRESS`.
+- `OTHER-ADDRESS`, `RESPONSE-ORIGIN` and `LIFETIME` are parsed when present;
+  `MESSAGE-INTEGRITY` presence is reported but never treated as verified.
+- A request builder can add `CHANGE-REQUEST` flags (RFC 5780).
 - Wrong transaction id is ignored; unrelated senders are ignored; timeout is
   bounded.
 
@@ -93,8 +98,59 @@ endpoint-independent mapping, so it stays `inconclusive`.
 This describes mapping allocation only. It is **not** a reachability
 prediction: filtering behavior, firewall policy and the peer's NAT still decide
 whether a punch works. No candidate ordering or timeout depends on the label.
-Filtering-behavior tests need a STUN server that answers from another address
-and are not implemented.
+The runtime-facing classifier is retained for compatibility; the Round 13
+profile below is the richer API.
+
+### NAT behavior discovery (Round 13, ADR 0026)
+
+`vecspear_connectivity::nat` adds `NatDiscoverer`, `NatDiscoveryConfig` and a
+typed `NatProfile`:
+
+- Mapping is classified from several binding observations. A behavior is
+  claimed only when the observations distinguish it; contradictory evidence
+  (for example a NAT pool) stays inconclusive.
+- Filtering needs a server that advertises `OTHER-ADDRESS` and honors
+  `CHANGE-REQUEST`. A server that ignores the request is
+  `Unsupported(change-request)`. If every change test times out, the result is
+  `Inconclusive(change-request-unverified)`: a silent server and
+  address-and-port-dependent filtering look identical, so no filtering label is
+  invented. This is deliberately more conservative than RFC 5780.
+- Results are `Known`, `Unknown`, `Inconclusive`, `Unsupported` or
+  `Failed(NatProbeFailure)`; failures distinguish timeout, I/O, malformed
+  response, wrong source and address-family mismatch.
+- Bounds: at most 8 configured servers, 16 logical tests, 3 attempts per test,
+  a minimum request interval, a 10 s maximum timeout and a TTL cache of at most
+  8 profiles. Dropping the future is cancellation-safe.
+- `MESSAGE-INTEGRITY` is reported as present-unverified. VecSpear has no STUN
+  credentials and does not implement HMAC-SHA1.
+- No port prediction, no aggressive probing and no change to punch behavior.
+
+A profile is point-in-time evidence. Filtering can change, the peer's NAT is
+unknown, and a firewall can still drop traffic. Nothing in the profile
+guarantees that a future connection succeeds.
+
+What it can report:
+
+- whether observed mappings were reused across the servers that answered;
+- whether the mapping depended on destination IP or IP+port, when the
+  observations distinguish those;
+- filtering behavior, only when the server supports `CHANGE-REQUEST` and
+  `OTHER-ADDRESS`;
+- server capability gaps and typed probe failures;
+- whether a mapping stayed stable during an explicitly enabled, bounded
+  lifetime window.
+
+What it cannot do:
+
+- predict the next external port or mapping;
+- know the peer's NAT, its filtering, or a firewall's policy;
+- verify `MESSAGE-INTEGRITY` without credentials;
+- prove that hole punching will succeed;
+- represent a carrier CGNAT from one local host.
+
+`Node::discover_nat_profile` runs discovery on a fresh ephemeral socket without
+touching the node's punch socket and records the result in the node's
+connectivity snapshot.
 
 ## 4. Hole punching
 
@@ -212,12 +268,24 @@ emitted as the `nat` JSON event). `PeerSession` exposes the actual selected
 are bounded by `TransportConfig::max_pending_incoming` and
 `max_accept_attempts`.
 
+Round 13 adds bounded observability through `ConnectivityMetrics`:
+`Node::bind_with_metrics`, `Node::connectivity_snapshot` and
+`PeerSession::connectivity_snapshot`. It records STUN durations, NAT discovery
+results, candidate counts, punch attempts/durations, connection results,
+failure classes, selected transport/family, recovery outcomes and probe
+packet/byte counters. Events hold no address or payload; snapshots are
+local-only and can be encoded as CBOR. Percentiles describe the retained sample
+window, and probe bytes are a lower bound that excludes QUIC.
+
 ## 7. Test matrix status
 
 | Network class | Status | Evidence |
 | --- | --- | --- |
 | Same host loopback IPv4 | PASS | runtime, two-process, platform_udp and punch_paths tests |
 | Same host loopback IPv6 (`::1`) | PASS | runtime test, platform_udp when available, manual two-process run |
+| NAT behavior discovery (mock STUN, loopback) | PASS (mechanism only) | `tests/nat.rs`: mapping, filtering, unsupported, inconclusive, timeout, malformed, wrong source, retries, rate limit, cache, cancellation, IPv6 |
+| Connectivity observability | PASS | connectivity unit tests: bounded ring, percentiles, conditional stats, failure classes, CBOR round-trip, no address fields |
+| Linux network simulation matrix | NOT RUN | `scripts/net-sim/`; host is Windows. Only the portable manifest test runs. |
 | Socket rebind and path validation | PASS (mechanism only) | runtime `paths` tests: initiator rebind on loopback, ping/pong validation, typed failure; no interface change |
 | Same LAN, IPv4 (same host, LAN interface address) | PASS (limited) | probe run 2026-12-22: direct `192.168.187.1:<port>` session, 90 ms; one device |
 | Same LAN, IPv6 | NOT RUN | no confirmed IPv6 LAN address tested |
@@ -271,16 +339,19 @@ or gate reason, and the raw JSONL. Never pool roles or network classes.
 
 ## 8. Next steps
 
-1. Test on two physical devices on the same LAN, then behind home NATs and
-   CGNAT.
-2. Add mDNS discovery for LAN peers (evaluate `mdns` 3.0.0 / `simple-mdns`
-   0.7.0).
-3. Record P50/P95/P99 establishment time (with the sample gates) and the
-   failure-reason distribution on real networks. Use the probe and the
-   `aggregate` binary; see section 9.
-4. Optional port mapping behind explicit consent; see ADR 0011 for the
-   NAT-PMP/PCP/UPnP evaluation and consent rules.
-5. Extend the punch to IPv6 link-local candidates if scope ids are added to
+1. Round 14 (Phase B): a bounded multi-peer connection manager on one device
+   identity, so one node can own several sessions (R2).
+2. IPv6-first candidate selection with a recorded IPv4 fallback inside the
+   same bounded attempt (R3).
+3. Let the NAT profile influence pair ordering and punch cadence without
+   changing the Punch V2/V3 wire format or completion handshake (R4).
+4. Execute the Linux simulation matrix on a Linux host and record every
+   scenario; the scripts exist but have not run here.
+5. Real-device LAN/NAT/CGNAT and Wi-Fi/mobile field testing remains blocked
+   without a second device and carrier network.
+6. Optional port mapping behind explicit consent; see ADR 0011 for the
+   NAT-PMP/PCP/UPnP evaluation and consent rules (Phase D).
+7. Extend the punch to IPv6 link-local candidates if scope ids are added to
    the ticket format.
 
 Candidate probing already races all peer candidates per round with

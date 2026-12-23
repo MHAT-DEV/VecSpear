@@ -86,6 +86,10 @@ From `docs/architecture.md`:
 4. **Rust owns behavior.** Wire protocol, identity, connectivity and crypto stay
    in Rust; bindings only marshal.
 5. **Bounded parsing.** Check every length against a limit before allocating.
+6. **Telemetry is local-only.** Connectivity events carry labels and counters,
+   never raw IP addresses, payload bytes or key material. The recorder has no
+   sender; any future external reporting needs explicit opt-in and a separate
+   privacy design.
 
 The dependency-level tripwire is
 `crates/vecspear-transport/tests/direct_only.rs`. It is a name-based guard, not
@@ -99,6 +103,11 @@ Node::connect/accept  verify ticket, optional replay begin, punch, hand the
                       same socket to QUIC, authenticate, PeerSession
 PeerSession           framed bidirectional messaging over one QUIC stream
 ```
+
+Every stage also feeds the optional bounded `ConnectivityMetrics` recorder;
+`Node::connectivity_snapshot` and `PeerSession::connectivity_snapshot` return
+it. NAT behavior discovery is a separate opt-in probe (`Node::discover_nat_profile`
+or `NatDiscoverer`) that never touches the punch socket.
 
 The detailed data flow is in `docs/architecture.md` section 3. The wire
 formats are in `docs/protocol.md`.

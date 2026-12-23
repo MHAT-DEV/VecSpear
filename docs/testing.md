@@ -1,6 +1,6 @@
 # VecSpear Testing
 
-Last executed: 2026-12-23 (Round 12; earlier recorded runs are retained below).
+Last executed: 2026-12-23 (Round 13; earlier recorded runs are retained below).
 Environment: Windows 11 (10.0.26200), Rust 1.99.1 stable, x86_64-pc-windows-msvc,
 single host. `192.168.187.1` is the LAN interface used for the recorded
 same-host LAN-address run; other virtual adapters exist. Commands run from the
@@ -15,7 +15,7 @@ cargo test --workspace
 ```
 
 All three pass at integration (Lead-run). `cargo test --workspace`:
-**760 passed, 0 failed, 1 ignored** (the ignored test is the punch completion
+**795 passed, 0 failed, 1 ignored** (the ignored test is the punch completion
 benchmark). `cargo test --workspace --locked` and `--locked --offline` give the
 same result. `cargo doc --workspace --no-deps --locked --offline` with
 `RUSTDOCFLAGS=-D warnings` and `cargo audit --no-fetch` also pass.
@@ -24,8 +24,9 @@ same result. `cargo doc --workspace --no-deps --locked --offline` with
 
 | Package | Binary | Tests | Result |
 | --- | --- | --- | --- |
-| vecspear-connectivity | lib | 77 (1 ignored bench) | pass |
+| vecspear-connectivity | lib | 95 (1 ignored bench) | pass |
 | vecspear-connectivity | tests/discovery.rs | 19 | pass |
+| vecspear-connectivity | tests/nat.rs | 12 | pass |
 | vecspear-connectivity | tests/no_payload_path.rs | 2 | pass |
 | vecspear-connectivity | tests/pair.rs | 15 | pass |
 | vecspear-connectivity | tests/parser_malformed.rs | 36 | pass |
@@ -38,6 +39,7 @@ same result. `cargo doc --workspace --no-deps --locked --offline` with
 | vecspear-connectivity | tests/punch_security_v3.rs | 27 | pass |
 | vecspear-connectivity | tests/replay_and_spoof.rs | 15 | pass |
 | vecspear-connectivity | tests/replay_lifecycle.rs | 18 | pass |
+| vecspear-connectivity | tests/simulation_plan.rs | 3 | pass |
 | vecspear-core | lib | 4 | pass |
 | vecspear-ffi | lib | 2 | pass |
 | vecspear-ffi | tests/abi.rs | 11 | pass |
@@ -51,7 +53,7 @@ same result. `cargo doc --workspace --no-deps --locked --offline` with
 | vecspear-mailbox | tests/mailbox.rs | 16 | pass |
 | vecspear-protocol | lib | 14 | pass |
 | vecspear-protocol | tests/malformed.rs | 25 | pass |
-| vecspear-runtime | lib | 14 | pass |
+| vecspear-runtime | lib | 16 | pass |
 | vecspear-runtime | tests/identity_persistence.rs | 2 | pass |
 | vecspear-runtime | tests/identity_session.rs | 18 | pass |
 | vecspear-runtime | tests/lifecycle.rs | 14 | pass |
@@ -84,7 +86,7 @@ same result. `cargo doc --workspace --no-deps --locked --offline` with
 | vecspear-example-two-peers | tests/two_process.rs | 1 | pass |
 | doc-tests (all crates) | - | 3 | pass |
 
-Total: **760 automated tests, 0 failed, 1 ignored**.
+Total: **795 automated tests, 0 failed, 1 ignored**.
 
 ## 3. Coverage added or strengthened
 
@@ -130,6 +132,25 @@ Round 12 (path, resume, pairs, topology, mailbox, ABI):
   signature or key failing closed.
 - **C ABI**: valid, null, invalid-length and invalid-key inputs, handle
   lifecycle, status names, version packing and panic containment.
+
+Round 13 (NAT discovery, observability, simulation plan):
+
+- **STUN attributes**: `OTHER-ADDRESS`, `RESPONSE-ORIGIN`, `LIFETIME` and
+  `MESSAGE-INTEGRITY` presence parse within strict bounds; malformed lengths
+  and families are rejected; `CHANGE-REQUEST` flags are encoded correctly.
+- **NAT discovery**: conservative mapping classification (including
+  contradictory observations), endpoint-independent filtering when a test
+  double honors `CHANGE-REQUEST`, address-dependent filtering when only the
+  port changes, unsupported when the request is ignored, inconclusive when
+  every change test is silent, timeout/malformed/wrong-source classification,
+  bounded retries, rate limiting, TTL cache, cancellation safety, IPv6, and
+  mixed address families.
+- **Observability**: bounded event ring with drop counting, nearest-rank
+  percentiles, windowed samples, unconditional vs conditional success,
+  failure-class counts, probe and recovery aggregation, CBOR round-trip, reset,
+  and no address field in any event or snapshot.
+- **Simulation plan**: unique and bounded scenarios, required network matrix,
+  and a documentation check that nested NAT is never called carrier CGNAT.
 
 Connectivity and identity hardening (later sessions):
 
@@ -439,7 +460,7 @@ lines are counted and cause exit code 1.
 
 ### Workspace
 
-`cargo test --workspace`: 760 passed, 0 failed, 1 ignored (Lead-run integration;
+`cargo test --workspace`: 795 passed, 0 failed, 1 ignored (Lead-run integration;
 `--locked` and `--locked --offline` give the same result and the inventory above
 sums to the total).
 

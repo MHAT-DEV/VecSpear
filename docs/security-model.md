@@ -1,7 +1,7 @@
 # VecSpear Security Model
 
 Status: Phase 1 prototype. Not audited. Not production-ready.
-Last updated: 2026-12-23 (Round 12).
+Last updated: 2026-12-23 (Round 13).
 
 ## 1. Assets
 
@@ -62,6 +62,9 @@ Last updated: 2026-12-23 (Round 12).
 | T19 | Identity rollback or forged update chain | durable chains with strictly increasing generations; each stored step re-verified against the running chain head on load and merge | implemented; revocation knowledge stays local, no remote notification |
 | T20 | Unauthenticated group forwarding | forwarding disabled by default and harness-only; no claim of end-to-end authentication until MLS; `GroupSession` still rejects forwarded frames | partial; experimental, not a secure delivery path |
 | T21 | Path migration to an unvalidated or attacker-chosen path | initiator-only explicit rebind; success requires an authenticated peer frame; failure closes with a typed error and requires a fresh direct connection | implemented on loopback; no Wi-Fi/mobile/NAT-rebinding evidence |
+| T22 | Spoofed or malformed STUN responses during NAT discovery | fresh 96-bit transaction id, source-address check, strict length/attribute parsing, bounded attempts/timeouts, no profile-based authorization | implemented; unauthenticated STUN cannot prove a mapping, and `MESSAGE-INTEGRITY` is never verified |
+| T23 | Telemetry leaks addresses, payload or keys | events carry labels and counters only; no address, payload or key field exists; bounded ring and samples; no sender or automatic export | implemented by construction, tested |
+| T24 | Amplification or abuse through discovery | client-only, one small request per attempt, bounded server list, tests, retries and rate; no discovery server is operated | implemented |
 
 ## 4. Assumptions
 
@@ -74,8 +77,9 @@ Last updated: 2026-12-23 (Round 12).
 5. The local machine is not compromised. No local-attacker protection exists.
 6. The user can compare device ids out of band if they want to rule out a
    malicious ticket issuer.
-7. NAT mapping-behavior labels are diagnostic heuristics (ADR 0010) and are
-   never used for admission or candidate selection.
+7. NAT mapping and filtering labels are diagnostic heuristics (ADR 0010,
+   ADR 0026) and are never used for admission or candidate selection. A
+   profile does not guarantee future connectivity.
 8. The optional ticket replay cache is per-process and in-memory. It does not
    span processes, devices or restarts (ADR 0012).
 
@@ -257,6 +261,14 @@ The six parallel agents added:
     permanent one-way loss can still strand one side until a typed timeout, and
     a lost `DONE_ACK` costs up to the three-interval drain. QUIC authentication
     remains the gate.
+16. **NAT discovery is observational.** STUN responses are unauthenticated
+    (no credentials, no verified `MESSAGE-INTEGRITY`), filtering often cannot be
+    tested because servers ignore `CHANGE-REQUEST`, and all-silent change tests
+    are reported as inconclusive. No real NAT has been measured.
+17. **Telemetry is local and windowed.** Snapshots contain no addresses or
+    payload, but they are only as complete as the events recorded, and
+    percentiles describe the retained sample window. External reporting does
+    not exist and would need a separate consent and privacy design.
 
 ## 6. Key handling rules
 

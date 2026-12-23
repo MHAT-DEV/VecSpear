@@ -4,8 +4,11 @@
 core\
 **Primary implementation:** Rust\
 **Initial release target:** Direct-only MVP\
-**Status:** Planning baseline plus Phase 1 prototype; see section 16 for
-current status and open acceptance items
+**Status:** Round 13 complete: Adaptive NAT behavior discovery, bounded
+connectivity observability and a reproducible simulation plan. See section 12
+for the authoritative Adaptive Direct Connectivity roadmap and section 16 for
+the progress log. Real NAT/CGNAT, field and Linux matrix evidence remain
+blocked.
 
 ## 1. Vision
 
@@ -21,8 +24,12 @@ reimplementing networking or cryptographic behavior.
 
 ### Non-negotiable principles
 
-1.  **Direct-only data plane:** application payloads and chat messages
-    must never pass through a relay in Direct-only mode.
+1.  **Direct-first data plane:** application payloads and chat messages
+    travel over authenticated peer-to-peer connections and must never pass
+    through a relay in Direct-only mode. The one optional store-and-forward
+    facility is an explicitly configured mailbox: it stores opaque ciphertext
+    produced elsewhere, never plaintext, never forwards it into a session and
+    is not a delivery acknowledgement.
 2.  **Honest connectivity:** if a direct path cannot be established,
     report a typed failure/offline state. Never silently fall back to a
     relay.
@@ -184,6 +191,7 @@ VecSpear/
 │   ├── vecspear-connectivity/
 │   ├── vecspear-transport/
 │   ├── vecspear-group/
+│   ├── vecspear-mailbox/
 │   ├── vecspear-crypto/
 │   ├── vecspear-storage/
 │   ├── vecspear-storage-sqlite/
@@ -197,6 +205,8 @@ VecSpear/
 ├── examples/
 │   ├── two-peers/
 │   └── group-chat/
+├── scripts/
+│   └── net-sim/
 ├── tests/
 │   ├── connectivity/
 │   ├── protocol/
@@ -362,7 +372,238 @@ Use typed errors, bounded payloads, explicit cancellation, and clear
 ownership. Keep transport-specific configuration out of high-level group
 APIs unless genuinely necessary.
 
-## 12. Development Phases and Acceptance Criteria
+## 12. Adaptive Direct Connectivity Roadmap (authoritative)
+
+This section is the current roadmap. It is organized around the VecSpear
+Adaptive Direct Connectivity research: evidence first, then intelligence,
+mobility, router assistance, multi-interface and independent validation.
+Direct-first, relay-free application data remains non-negotiable in every
+phase.
+
+### 12.0 Status vocabulary
+
+| Status | Meaning |
+| --- | --- |
+| **IMPLEMENTED** | Merged with tests and documentation; the stated limits are known. |
+| **PARTIAL** | A real piece exists, but the phase acceptance criteria are not met. |
+| **EXPERIMENTAL** | Implemented behind an explicit opt-in and not proven in the field. |
+| **PLANNED** | Designed here, not implemented. |
+| **BLOCKED** | Cannot proceed in the current environment (offline registry, no second device, no Linux host, no external infrastructure). |
+
+No planned item is implemented. A local loopback result never becomes a
+real-world NAT or platform claim.
+
+### 12.1 Round-to-phase mapping and dependencies
+
+| ID | Capability | Phase | Round | Status |
+| --- | --- | --- | --- | --- |
+| R1 | Adaptive NAT behavior discovery | A | 13 | **IMPLEMENTED** (library; no real NAT evidence) |
+| R8 | Connectivity observability and measurement | A + all | 13 | **IMPLEMENTED** (bounded, local-only) |
+| - | Reproducible network simulation foundation | A / F | 13 | **PARTIAL** (Linux scripts written, not executed here) |
+| - | Baseline connectivity metrics | A / F | 13 | **PARTIAL** (loopback baseline only) |
+| R2 | Multi-candidate direct connectivity engine | B | 14 | **PARTIAL** (check list; one session per node) |
+| R3 | IPv4/IPv6 dual-stack and IPv6-first selection | B | 14 | **PARTIAL** (family fitting; no selection policy) |
+| R4 | Adaptive UDP hole punching | B | 15 | **PARTIAL** (Punch V2/V3 exist; not adaptive) |
+| R5 | QUIC path migration and recovery | C | 16 | **PARTIAL** (manual initiator migration + resume) |
+| R6 | PCP, NAT-PMP and UPnP IGD | D | 17 | **PLANNED** (evaluated in ADR 0011) |
+| R7 | Multi-interface connectivity | E | 18 | **PLANNED** (multipath also not implemented) |
+| - | Independent validation | F | ongoing | **PARTIAL / BLOCKED** (no Linux host, no field devices) |
+
+Dependencies:
+
+- B depends on A: candidate ordering and punch policy consume the profile and
+  metrics types, not raw addresses.
+- C depends on B and on the Round 12 path manager: a selected path is the thing
+  that migrates.
+- D is independent of B/C but stays disabled by default and needs explicit
+  consent; it never becomes a relay.
+- E depends on C for interface-change events and on B for per-interface
+  candidate selection.
+- F depends on every phase and cannot be satisfied on one Windows host.
+
+### 12.2 Phase A --- Foundation (Round 13)
+
+Goal: make connectivity observable and measurable before changing behavior.
+
+- **R1 Adaptive NAT behavior discovery**: typed `NatProfile` with mapping,
+  filtering, optional binding lifetime, confidence, timestamp and capability
+  flags. Mapping comes from multiple STUN observations. Filtering requires
+  `OTHER-ADDRESS` and `CHANGE-REQUEST`; unsupported servers and silent change
+  tests are reported honestly. Bounded retries, timeouts, rate limits, cache
+  TTL and cancellation safety.
+- **R8 Connectivity observability**: bounded event ring, aggregate counters,
+  windowed P50/P95/P99, unconditional and conditional success statistics,
+  failure classes, address-family labels and CBOR snapshots. Local-only by
+  default; no sender and no raw public IP.
+- **Simulation foundation**: scenario manifest, Linux namespace runner and a
+  portable manifest test. No carrier-equivalence claim.
+- **Baseline metrics**: the existing loopback and same-host LAN recordings are
+  the baseline; real NAT baselines are blocked.
+
+Measurable acceptance criteria:
+
+1. Configuration rejects empty or more than 8 servers, a zero or over-10 s
+   timeout, zero or more than 3 attempts, an interval over 1 s and a zero or
+   over-1-hour cache TTL.
+2. One run issues at most 16 logical tests times 3 attempts, one small request
+   per attempt, spaced by the configured interval.
+3. A server that ignores `CHANGE-REQUEST` yields `Unsupported(change-request)`;
+   all-silent change tests yield `Inconclusive(change-request-unverified)`.
+   Neither yields a filtering claim.
+4. A profile contains no IP address fields, and a second run within the TTL
+   sends no requests.
+5. A recorder retains at most its configured event capacity, computes
+   percentiles over its retained latency window, round-trips through CBOR and
+   performs no I/O. No event carries an address or payload.
+6. Punch V2/V3 wire behavior and their tests are unchanged.
+7. Both new connectivity examples run on the host.
+
+### 12.3 Phase B --- Direct Connectivity Intelligence
+
+- **R2 Multi-candidate engine**: bounded racing and selection across candidate
+  pairs, multiple sessions per identity, explicit per-attempt budgets and
+  typed aggregate results. The Round 12 check list is the ordering input.
+- **R3 IPv4/IPv6 dual-stack and IPv6-first selection**: gather both families
+  where the host has them, prefer IPv6 when usable, fall back to IPv4 within the
+  same bounded attempt, never to a relay. Record the selected family.
+- **R4 Adaptive UDP hole punching**: keep the V2/V3 wire formats and completion
+  handshake; adapt probe cadence and target ordering from NAT profile, pair
+  state and observed acks. A profile may reorder or retime, never bypass
+  completion evidence.
+
+Acceptance: at least four concurrent sessions on one device identity in a
+bounded test; IPv6-first selection with a recorded IPv4 fallback; no change to
+V2/V3 interoperability tests; metrics show attempts, selected family and
+conditional success; no relay dependency appears.
+
+### 12.4 Phase C --- Network Mobility
+
+- **R5 QUIC path migration and recovery**: validated rebind, peer confirmation,
+  bounded frame deferral, stable-id resume and a typed reconnect path. Extend
+  the Round 12 initiator-only mechanism where the transport permits.
+- **Network-change detection**: an optional OS adapter supplies interface
+  events; the runtime does not silently poll or claim detection.
+- **Session continuity and message resumption**: ambiguous delivery stays
+  ambiguous until a real acknowledgement; no exactly-once claim.
+
+Acceptance: a simulated address change produces a validated path or a typed
+`ReconnectRequired`; no frame is lost between validation and delivery beyond
+the documented bounded deferral; a resumed session deduplicates stable ids; a
+two-device Wi-Fi/mobile transition is measured (BLOCKED here).
+
+### 12.5 Phase D --- Router Assistance
+
+- **R6 PCP, NAT-PMP and UPnP IGD**: explicit per-mapping consent, bounded lease
+  requests (at most one hour), renewal, cleanup on drop and typed refusal.
+  Disabled by default; no automatic mapping; no relay.
+
+Acceptance: a local mock gateway tests request encoding, refusals, lease
+renewal and cleanup; no mapping is attempted unless the caller opts in; an
+operator-visible record names the requested lifetime and protocol; failure
+changes nothing else in the connection path.
+
+### 12.6 Phase E --- Multi-Interface Connectivity
+
+- **R7 Multi-interface candidate selection**: enumerate at most 8 interfaces,
+  gather per-interface IPv4/IPv6 host candidates, keep the ticket bounded, and
+  make the selection policy observable. Wi-Fi, cellular and Ethernet are
+  labels, not claims.
+- **Multipath transport**: remains **EXPERIMENTAL at most**. Quinn is
+  single-path today; no multipath delivery claim is made.
+
+Acceptance: interface enumeration is explicit and bounded; candidates stay
+within `MAX_CANDIDATES`; no interface address appears in telemetry; a forced
+interface loss selects another path or fails typed; a two-interface field test
+is recorded (BLOCKED here).
+
+### 12.7 Phase F --- Independent Validation
+
+- Linux simulation matrix executed and recorded.
+- Opt-in real-world field testing with explicit consent and no hidden
+  reporting.
+- Cross-platform build and test evidence.
+- Reproducible benchmarks and security testing (fuzzing, audit, external
+  review).
+
+Acceptance: every scenario in `scripts/net-sim/scenarios.tsv` has a recorded
+Linux result; a field report separates network classes and roles; supported
+platforms have real evidence; benchmarks are reproducible; no claim outruns the
+evidence.
+
+### 12.8 Completed capabilities from Rounds 1-12
+
+These are done foundations, not part of the new phase numbering:
+
+- Rust workspace, direct QUIC transport on a pre-bound UDP socket, framed
+  bidirectional messaging and bounded admission.
+- Ed25519 device identity, signed expiring pairing tickets, session transcript
+  binding, replay policy, revocation registry and identity lifecycle.
+- UDP hole punching V2 (default) and authenticated V3 (opt-in), with the
+  invocation-bound completion handshake. No relay fallback.
+- STUN binding client, candidate model and policy, signed ticket exchange and
+  bounded discovery records/directory.
+- Group membership foundation (identity-bound credentials, epochs, replay
+  rejection); no group encryption.
+- Path manager and validated migration, stable-id resume and bounded dedup.
+- Candidate-pair check list, group topology planning, opaque-ciphertext mailbox,
+  durable identity-update log and C ABI foundation.
+
+### 12.9 Current implementation status (Round 13)
+
+| Area | Status | Honest limit |
+| --- | --- | --- |
+| Direct QUIC session | IMPLEMENTED, TESTED | Loopback and same-host LAN address only |
+| Punch V2 / V3 | IMPLEMENTED, TESTED | Same-host only; no NAT traversal evidence |
+| NAT behavior discovery | IMPLEMENTED, TESTED (mock/loopback) | No real NAT; filtering depends on server support; `MESSAGE-INTEGRITY` unverified |
+| Connectivity observability | IMPLEMENTED, TESTED | Local-only; percentiles are windowed; no external reporting |
+| Network simulation | PARTIAL | Linux scripts unexecuted; portable manifest test only |
+| Path migration / resume | PARTIAL | Initiator-only; no OS watcher; no Wi-Fi/mobile evidence |
+| Multi-candidate engine | PARTIAL | Check list exists; one session per node |
+| IPv6-first selection | PARTIAL | Family fitting only |
+| Router assistance | PLANNED | Disabled by default when implemented |
+| Multi-interface / multipath | PLANNED | No interface enumeration, no multipath |
+| Group encryption (MLS) | BLOCKED | OpenMLS unavailable offline |
+| Language SDKs | PLANNED | C ABI foundation only |
+
+### 12.10 Known limitations and blocked dependencies
+
+- No second physical device, mobile carrier network or Linux host exists in
+  this environment, so real NAT/CGNAT, Wi-Fi/mobile and Linux matrix evidence
+  are blocked.
+- OpenMLS is absent from the offline registry; group encryption stays blocked.
+- STUN behavior discovery cannot verify `MESSAGE-INTEGRITY` without credentials
+  and an HMAC-SHA1 primitive; no such primitive is added.
+- A NAT profile cannot predict a future path: filtering may change, the peer's
+  NAT is unknown, and firewalls can still drop traffic.
+- Punch byte counters are a lower bound and exclude QUIC.
+- One node still establishes one session.
+- No OS interface watcher, non-Windows vault, hardware signer or language SDK.
+- Remote revocation notification is not live.
+
+### 12.11 Security and privacy requirements for every phase
+
+1. Direct-first: application payloads travel only over authenticated
+   peer-to-peer sessions. No relay, proxy or third-party overlay. The mailbox is
+   optional storage for opaque ciphertext and never a data path.
+2. Coordination services (STUN, discovery, tickets) exchange metadata only and
+   never receive or forward payloads.
+3. No homemade cryptography. Use the existing Ed25519 and TLS primitives; do not
+   invent STUN integrity, group encryption or revocation formats.
+4. Validate all untrusted network input: lengths, transaction ids, sources,
+   families, versions and flags, with bounded buffers before allocation.
+5. Enforce anti-amplification: requests are small and bounded, replies are never
+   sent to unvalidated sources, and no discovery service is operated by this
+   workspace.
+6. Bound retries, queues, tests, events, samples, mappings and leases.
+7. No silent downgrade: a mixed punch version, a missing MLS layer or a failed
+   path returns a typed result.
+8. Telemetry is local-only and opt-in for export. It carries no raw public IP,
+   no payload, no key material and no hidden sender. Any future external
+   reporting needs a separately designed privacy boundary and explicit consent.
+9. NAT profiles are evidence, never authorization. They do not admit peers,
+   bypass QUIC authentication or promise traversal.
+
+## 12A. Legacy product phase plan (superseded; retained for history)
 
 ### Phase 0 --- Repository and Architecture Foundation
 
@@ -529,6 +770,14 @@ acceptance criteria have been tested and evidenced.**
 ---
 
 ## 16. Implementation Progress
+
+**Current status (Round 13):** Phase A of the Adaptive Direct Connectivity
+roadmap is implemented: typed NAT behavior discovery, bounded local-only
+connectivity observability and a simulation plan. Punch V2/V3 are unchanged.
+Direct connectivity is still proven only on loopback and the same-host LAN
+address; real NAT/CGNAT, Wi-Fi/mobile, Linux matrix and cross-platform evidence
+remain blocked. OpenMLS group encryption remains blocked. The detailed
+round-by-round log follows.
 
 ### Session 2026-12-22 - Phase 0 complete, Phase 1 PoC implemented
 
@@ -1577,4 +1826,51 @@ Explicitly not done:
 - Automatic mailbox delivery into a session.
 
 Phase 1 field validation, fuzzing and the license decision remain outstanding.
+
+### Session 2026-12-23 (eighteenth session) - Phase A: NAT discovery, observability and simulation plan (round 13)
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 795 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 795 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+
+Completed:
+- [x] Authoritative roadmap (section 12): Phases A-F, R1-R8 mapping, round
+      mapping, dependencies, measurable acceptance criteria, status vocabulary,
+      completed Round 1-12 capabilities, limitations and security requirements.
+      The old Phase 0-6 plan is retained as section 12A history.
+- [x] R1 Adaptive NAT behavior discovery (ADR 0026): typed `NatProfile` with
+      mapping, filtering, optional bounded lifetime, confidence, timestamp and
+      capability flags; `Known`/`Unknown`/`Inconclusive`/`Unsupported`/`Failed`
+      observations; conservative classification; multiple servers; bounded
+      tests, attempts, timeouts and rate; TTL cache; cancellation safety. STUN
+      parsing now reads `OTHER-ADDRESS`, `RESPONSE-ORIGIN`, `LIFETIME` and
+      `MESSAGE-INTEGRITY` presence, and can send `CHANGE-REQUEST`. Integrity is
+      never verified.
+- [x] R8 Connectivity observability: bounded event ring, aggregate counters,
+      windowed P50/P95/P99, unconditional and conditional success, failure
+      classes, address-family and transport labels, probe/recovery counters and
+      CBOR snapshots. Local-only, no sender, no address or payload fields.
+- [x] Simulation foundation: `scripts/net-sim/scenarios.tsv`, a Linux
+      namespace runner and a portable manifest test. Not executed on Windows.
+- [x] Runtime integration: `Node::bind_with_metrics`, connectivity snapshots,
+      `Node::discover_nat_profile`, `NodeError::failure_class`, punch/connection
+      recording and path-recovery recording. Punch V2/V3 wire behavior is
+      unchanged.
+- [x] Connectivity examples `nat_profile` and `connectivity_snapshot`, both run.
+
+Explicitly not done:
+- The Linux simulation matrix was not executed; no Linux host is available.
+- Real NAT/CGNAT/firewall behavior, Wi-Fi/mobile continuity and two-device
+  evidence remain blocked.
+- No multi-candidate connection manager, IPv6-first selection or adaptive
+  punch scheduling yet; the profile does not influence punch decisions.
+- No router assistance, interface enumeration or multipath.
+- No OpenMLS group encryption, language SDK or non-Windows vault.
+
+Phase A of the Adaptive Direct Connectivity roadmap is complete with the
+simulation and field parts blocked. Phase B is next.
 

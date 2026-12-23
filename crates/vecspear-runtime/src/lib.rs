@@ -15,10 +15,12 @@ use std::time::{Duration, Instant};
 use rand::RngCore;
 use tokio::net::UdpSocket;
 use vecspear_connectivity::candidate::{
-    dedupe_candidates, Candidate, CandidateError, CandidatePolicy,
+    dedupe_candidates, Candidate, CandidateError, CandidateKind, CandidatePolicy,
 };
 use vecspear_connectivity::pair::{CheckList, PairPolicy};
-use vecspear_connectivity::punch::{punch, punch_cookie, punch_v3, PunchResult};
+use vecspear_connectivity::punch::{
+    punch, punch_cookie, punch_v3, PunchResult, PACKET_LEN, PACKET_V3_LEN,
+};
 pub use vecspear_connectivity::punch::{PunchConfig, PunchError, PunchWire};
 use vecspear_connectivity::stun::{classify_mapping, discover_mapped_address, MappingBehavior};
 use vecspear_connectivity::ticket::{
@@ -71,6 +73,18 @@ pub use vecspear_transport::{
     DedupOutcome, InboundDedup, MessageId, OutboundState, Outbox, PathDiagnostics, PathEvent,
     PathFailureKind, PathPolicy, PathState, PathTransition, ResumeError, MAX_DEDUP_ENTRIES,
     MAX_OUTBOX_BYTES, MAX_OUTBOX_ENTRIES, MAX_PATH_HISTORY,
+};
+
+/// Connectivity observability types re-exported for runtime users.
+pub use vecspear_connectivity::observability::{
+    AddressFamily, ConnectivityEvent, ConnectivityMetrics, ConnectivitySnapshot, FailureClass,
+    NatDiscoveryClass, ObservabilityConfig, RecoveryOutcome, TransportKind,
+};
+
+/// NAT behavior discovery types re-exported for runtime users.
+pub use vecspear_connectivity::nat::{
+    LifetimeProbe, NatDiscoverer, NatDiscoveryConfig, NatDiscoveryError, NatFiltering, NatMapping,
+    NatProfile, Observation,
 };
 
 /// Lifecycle state and close detail of a [`PeerSession`].
@@ -340,6 +354,7 @@ pub struct Node {
     diagnostic_events: Vec<NodeDiagnostic>,
     stun_observations: Vec<StunObservation>,
     registry: Arc<RevocationRegistry>,
+    metrics: Arc<ConnectivityMetrics>,
 }
 
 impl std::fmt::Debug for Node {
@@ -369,7 +384,19 @@ impl Node {
     /// [`NodeConfig::session_binding`] does not match the local device id and
     /// [`NodeConfig::identity_generation`]. Both are checked before the socket
     /// is bound.
-    pub async fn bind(mut config: NodeConfig) -> Result<Self, NodeError> {
+    pub async fn bind(config: NodeConfig) -> Result<Self, NodeError> {
+        Self::bind_with_metrics(config, Arc::new(ConnectivityMetrics::with_defaults())).await
+    }
+
+    /// Bind with a caller-owned connectivity recorder.
+    ///
+    /// Use this when the default bounded retention is not what you want, or
+    /// when several nodes should report into one recorder. The recorder never
+    /// leaves the process by itself.
+    pub async fn bind_with_metrics(
+        mut config: NodeConfig,
+        metrics: Arc<ConnectivityMetrics>,
+    ) -> Result<Self, NodeError> {
         config.validate()?;
         let registry = match &config.revocation {
             Some(registry) => Arc::clone(registry),
@@ -404,18 +431,48 @@ impl Node {
 
         let mut stun_observations = Vec::new();
         for server in &config.stun_servers {
+            let started = Instant::now();
             match discover_mapped_address(&socket, *server, config.stun_timeout).await {
                 Ok(mapped) => {
+                    metrics.record(ConnectivityEvent::StunQuery {
+                        duration_ms: elapsed_ms(started),
+                        success: true,
+                        family: AddressFamily::of(*server),
+                    });
                     stun_observations.push((*server, mapped));
                     candidates.push(Candidate::server_reflexive(mapped));
                 }
-                Err(err) => events.push(NodeDiagnostic::StunFailed {
-                    server: *server,
-                    error: err.to_string(),
-                }),
+                Err(err) => {
+                    metrics.record(ConnectivityEvent::StunQuery {
+                        duration_ms: elapsed_ms(started),
+                        success: false,
+                        family: AddressFamily::of(*server),
+                    });
+                    events.push(NodeDiagnostic::StunFailed {
+                        server: *server,
+                        error: err.to_string(),
+                    });
+                }
             }
         }
         let mapping_behavior = classify_mapping(&stun_observations);
+        if !stun_observations.is_empty() {
+            metrics.record(ConnectivityEvent::NatDiscovery {
+                class: match mapping_behavior {
+                    MappingBehavior::Inconclusive => NatDiscoveryClass::Inconclusive,
+                    _ => NatDiscoveryClass::Known,
+                },
+                mapping: match mapping_behavior {
+                    MappingBehavior::EndpointIndependent => Some(NatMapping::EndpointIndependent),
+                    MappingBehavior::AddressDependent => Some(NatMapping::AddressDependent),
+                    MappingBehavior::AddressAndPortDependent => {
+                        Some(NatMapping::AddressAndPortDependent)
+                    }
+                    MappingBehavior::NotEndpointIndependent | MappingBehavior::Inconclusive => None,
+                },
+                filtering: None,
+            });
+        }
         if stun_observations.len() >= 2 {
             events.push(NodeDiagnostic::NatMapping {
                 behavior: mapping_behavior,
@@ -427,13 +484,17 @@ impl Node {
             .collect();
 
         let mut valid = Vec::new();
+        let mut rejected = 0usize;
         for candidate in candidates {
             match candidate.validate(&config.candidate_policy) {
                 Ok(()) => valid.push(candidate),
-                Err(err) => events.push(NodeDiagnostic::CandidateRejected {
-                    addr: candidate.addr,
-                    error: err,
-                }),
+                Err(err) => {
+                    rejected += 1;
+                    events.push(NodeDiagnostic::CandidateRejected {
+                        addr: candidate.addr,
+                        error: err,
+                    });
+                }
             }
         }
         // STUN can observe the same address as a host candidate, and several
@@ -444,8 +505,23 @@ impl Node {
                 limit: config.candidate_policy.max_candidates,
                 dropped: valid.len() - config.candidate_policy.max_candidates,
             });
+            rejected += valid.len() - config.candidate_policy.max_candidates;
             valid.truncate(config.candidate_policy.max_candidates);
         }
+        metrics.record(ConnectivityEvent::CandidatesGathered {
+            host: valid
+                .iter()
+                .filter(|candidate| candidate.kind == CandidateKind::Host)
+                .count()
+                .min(u16::MAX as usize) as u16,
+            server_reflexive: valid
+                .iter()
+                .filter(|candidate| candidate.kind == CandidateKind::ServerReflexive)
+                .count()
+                .min(u16::MAX as usize) as u16,
+            accepted: valid.len().min(u16::MAX as usize) as u16,
+            rejected: rejected.min(u16::MAX as usize) as u16,
+        });
         let diagnostics: Vec<String> = events.iter().map(ToString::to_string).collect();
         if valid.is_empty() {
             return Err(NodeError::NoCandidates { diagnostics });
@@ -478,6 +554,7 @@ impl Node {
             diagnostic_events: events,
             stun_observations,
             registry,
+            metrics,
         })
     }
 
@@ -551,6 +628,63 @@ impl Node {
     /// not predict whether a peer is reachable.
     pub fn mapping_behavior(&self) -> MappingBehavior {
         self.mapping_behavior
+    }
+
+    /// The bounded connectivity recorder owned by this node.
+    ///
+    /// It is local-only: nothing is transmitted or written by the recorder.
+    pub fn connectivity_metrics(&self) -> Arc<ConnectivityMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// A bounded diagnostic snapshot of connectivity events and counters.
+    pub fn connectivity_snapshot(&self) -> ConnectivitySnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Run NAT behavior discovery on a fresh ephemeral UDP socket.
+    ///
+    /// This never uses or interferes with the node's punch socket, and it
+    /// neither changes candidate selection nor claims that the profile makes a
+    /// future connection possible. The profile is recorded in the node's
+    /// connectivity snapshot and returned to the caller.
+    ///
+    /// # Errors
+    ///
+    /// [`NatDiscoveryError::BadConfig`] for unusable or unbounded settings,
+    /// [`NatDiscoveryError::Socket`] when the ephemeral socket cannot be
+    /// bound, and [`NatDiscoveryError::NoServerAnswered`] when no STUN server
+    /// answers.
+    pub async fn discover_nat_profile(
+        &self,
+        config: NatDiscoveryConfig,
+    ) -> Result<NatProfile, NatDiscoveryError> {
+        let discoverer = NatDiscoverer::new(config)?;
+        let bind_addr: SocketAddr = if discoverer
+            .config()
+            .servers
+            .first()
+            .is_some_and(SocketAddr::is_ipv6)
+        {
+            "[::]:0".parse().expect("valid literal")
+        } else {
+            "0.0.0.0:0".parse().expect("valid literal")
+        };
+        let socket = UdpSocket::bind(bind_addr).await?;
+        let result = discoverer.discover(&socket).await;
+        match &result {
+            Ok(profile) => self.metrics.record(ConnectivityEvent::NatDiscovery {
+                class: nat_discovery_class(profile),
+                mapping: profile.mapping.known().copied(),
+                filtering: profile.filtering.known().copied(),
+            }),
+            Err(_) => self.metrics.record(ConnectivityEvent::NatDiscovery {
+                class: NatDiscoveryClass::Failed,
+                mapping: None,
+                filtering: None,
+            }),
+        }
+        result
     }
 
     /// Verify a peer ticket against this node's policy.
@@ -634,6 +768,72 @@ impl Node {
         Ok(targets)
     }
 
+    /// Punch and record bounded diagnostics around the existing implementation.
+    async fn punch_peer(
+        &self,
+        socket: &UdpSocket,
+        targets: &[SocketAddr],
+        cookie: [u8; 16],
+        peer: &VerifiedTicket,
+    ) -> Result<PunchResult, NodeError> {
+        let had_server_reflexive = self
+            .candidates()
+            .iter()
+            .any(|candidate| candidate.kind == CandidateKind::ServerReflexive);
+        let started = Instant::now();
+        let result = match self.config.punch_wire {
+            PunchWire::V2 => punch(socket, targets, cookie, &self.config.punch).await,
+            PunchWire::V3 => {
+                punch_v3(
+                    socket,
+                    targets,
+                    cookie,
+                    &self.config.identity,
+                    peer.public_key(),
+                    &self.config.punch,
+                )
+                .await
+            }
+        };
+        let duration_ms = elapsed_ms(started);
+        match &result {
+            Ok(punch) => {
+                self.metrics.record(ConnectivityEvent::PunchFinished {
+                    duration_ms,
+                    success: true,
+                    family: Some(AddressFamily::of(punch.peer_addr)),
+                    had_server_reflexive,
+                    had_nat_profile: false,
+                });
+                record_probe_traffic(
+                    &self.metrics,
+                    self.config.punch_wire,
+                    u64::from(punch.probes_sent) + u64::from(punch.done_sent),
+                    u64::from(punch.probes_received)
+                        + u64::from(punch.acks_received)
+                        + u64::from(punch.done_received)
+                        + u64::from(punch.done_acks_received),
+                );
+            }
+            Err(error) => {
+                self.metrics.record(ConnectivityEvent::PunchFinished {
+                    duration_ms,
+                    success: false,
+                    family: None,
+                    had_server_reflexive,
+                    had_nat_profile: false,
+                });
+                self.metrics.record(ConnectivityEvent::FailureClassified(
+                    failure_class_of_punch(error),
+                ));
+                if let Some((sent, received)) = punch_error_packets(error) {
+                    record_probe_traffic(&self.metrics, self.config.punch_wire, sent, received);
+                }
+            }
+        }
+        result.map_err(NodeError::Punch)
+    }
+
     /// Hole punch towards the peer and dial a direct authenticated QUIC session.
     ///
     /// # Lifecycle
@@ -665,6 +865,7 @@ impl Node {
         let identity_generation_source = self.config.identity_generation_source.clone();
         let session_binding = self.config.session_binding;
         let registry = Arc::clone(&self.registry);
+        let metrics = Arc::clone(&self.metrics);
         let verify_started = Instant::now();
         let peer = self.verify_ticket(peer_ticket)?;
         self.check_admission(&peer)?;
@@ -677,20 +878,7 @@ impl Node {
         let socket = self.socket.take().ok_or(NodeError::SocketConsumed)?;
         let cookie = punch_cookie(&self.verified, &peer);
         let targets = self.punch_targets(&peer)?;
-        let punch = match self.config.punch_wire {
-            PunchWire::V2 => punch(&socket, &targets, cookie, &self.config.punch).await?,
-            PunchWire::V3 => {
-                punch_v3(
-                    &socket,
-                    &targets,
-                    cookie,
-                    &self.config.identity,
-                    peer.public_key(),
-                    &self.config.punch,
-                )
-                .await?
-            }
-        };
+        let punch = self.punch_peer(&socket, &targets, cookie, &peer).await?;
 
         let std_socket = socket.into_std()?;
         let transport = QuicTransport::new(
@@ -699,12 +887,29 @@ impl Node {
             self.config.transport.clone(),
         )?
         .with_revocation(Arc::clone(&registry));
-        let connection = transport.connect(punch.peer_addr, peer.device_id()).await?;
+        let connection_started = Instant::now();
+        let connection = match transport.connect(punch.peer_addr, peer.device_id()).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                metrics.record(ConnectivityEvent::ConnectionFinished {
+                    duration_ms: elapsed_ms(connection_started),
+                    success: false,
+                    family: AddressFamily::of(punch.peer_addr),
+                    transport: TransportKind::Quic,
+                });
+                metrics.record(ConnectivityEvent::FailureClassified(
+                    failure_class_of_transport(&error),
+                ));
+                return Err(error.into());
+            }
+        };
         let timings = connection.timings();
         if let Some(attempt) = attempt {
             attempt.commit();
         }
-        open_session(
+        let duration_ms = elapsed_ms(connection_started);
+        let peer_addr = punch.peer_addr;
+        match open_session(
             connection,
             local_device_id,
             identity_generation,
@@ -718,7 +923,28 @@ impl Node {
                 total: started.elapsed(),
             },
             registry,
-        )
+            Arc::clone(&metrics),
+        ) {
+            Ok(session) => {
+                metrics.record(ConnectivityEvent::ConnectionFinished {
+                    duration_ms,
+                    success: true,
+                    family: AddressFamily::of(peer_addr),
+                    transport: TransportKind::Quic,
+                });
+                Ok(session)
+            }
+            Err(error) => {
+                metrics.record(ConnectivityEvent::ConnectionFinished {
+                    duration_ms,
+                    success: false,
+                    family: AddressFamily::of(peer_addr),
+                    transport: TransportKind::Quic,
+                });
+                metrics.record(ConnectivityEvent::FailureClassified(error.failure_class()));
+                Err(error)
+            }
+        }
     }
 
     /// Hole punch towards the peer and accept a direct authenticated QUIC session.
@@ -752,6 +978,7 @@ impl Node {
         let identity_generation_source = self.config.identity_generation_source.clone();
         let session_binding = self.config.session_binding;
         let registry = Arc::clone(&self.registry);
+        let connectivity = Arc::clone(&self.metrics);
         let verify_started = Instant::now();
         let peer = self.verify_ticket(peer_ticket)?;
         self.check_admission(&peer)?;
@@ -764,20 +991,7 @@ impl Node {
         let socket = self.socket.take().ok_or(NodeError::SocketConsumed)?;
         let cookie = punch_cookie(&self.verified, &peer);
         let targets = self.punch_targets(&peer)?;
-        let punch = match self.config.punch_wire {
-            PunchWire::V2 => punch(&socket, &targets, cookie, &self.config.punch).await?,
-            PunchWire::V3 => {
-                punch_v3(
-                    &socket,
-                    &targets,
-                    cookie,
-                    &self.config.identity,
-                    peer.public_key(),
-                    &self.config.punch,
-                )
-                .await?
-            }
-        };
+        let punch = self.punch_peer(&socket, &targets, cookie, &peer).await?;
 
         let std_socket = socket.into_std()?;
         let transport = QuicTransport::new(
@@ -786,12 +1000,29 @@ impl Node {
             self.config.transport.clone(),
         )?
         .with_revocation(Arc::clone(&registry));
-        let connection = transport.accept(peer.device_id()).await?;
+        let connection_started = Instant::now();
+        let connection = match transport.accept(peer.device_id()).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                connectivity.record(ConnectivityEvent::ConnectionFinished {
+                    duration_ms: elapsed_ms(connection_started),
+                    success: false,
+                    family: AddressFamily::of(punch.peer_addr),
+                    transport: TransportKind::Quic,
+                });
+                connectivity.record(ConnectivityEvent::FailureClassified(
+                    failure_class_of_transport(&error),
+                ));
+                return Err(error.into());
+            }
+        };
         let timings = connection.timings();
         if let Some(attempt) = attempt {
             attempt.commit();
         }
-        open_session(
+        let duration_ms = elapsed_ms(connection_started);
+        let peer_addr = punch.peer_addr;
+        match open_session(
             connection,
             local_device_id,
             identity_generation,
@@ -805,7 +1036,28 @@ impl Node {
                 total: started.elapsed(),
             },
             registry,
-        )
+            Arc::clone(&connectivity),
+        ) {
+            Ok(session) => {
+                connectivity.record(ConnectivityEvent::ConnectionFinished {
+                    duration_ms,
+                    success: true,
+                    family: AddressFamily::of(peer_addr),
+                    transport: TransportKind::Quic,
+                });
+                Ok(session)
+            }
+            Err(error) => {
+                connectivity.record(ConnectivityEvent::ConnectionFinished {
+                    duration_ms,
+                    success: false,
+                    family: AddressFamily::of(peer_addr),
+                    transport: TransportKind::Quic,
+                });
+                connectivity.record(ConnectivityEvent::FailureClassified(error.failure_class()));
+                Err(error)
+            }
+        }
     }
 }
 
@@ -825,6 +1077,7 @@ fn open_session(
     session_binding: Option<SessionBinding>,
     metrics: SessionMetrics,
     registry: Arc<RevocationRegistry>,
+    connectivity: Arc<ConnectivityMetrics>,
 ) -> Result<PeerSession, NodeError> {
     let peer_id = connection.peer_id();
     let registration = registry.register(local_device_id, peer_id, connection.closer());
@@ -862,6 +1115,7 @@ fn open_session(
         identity_generation_source,
         session_binding,
         metrics,
+        connectivity,
         registry,
         deferred: VecDeque::new(),
         _registration: registration,
@@ -932,6 +1186,7 @@ pub struct PeerSession {
     identity_generation_source: Option<Arc<AtomicU64>>,
     session_binding: Option<SessionBinding>,
     metrics: SessionMetrics,
+    connectivity: Arc<ConnectivityMetrics>,
     registry: Arc<RevocationRegistry>,
     /// Frames consumed while validating a new path, returned before new reads.
     deferred: VecDeque<Frame>,
@@ -1287,6 +1542,18 @@ impl PeerSession {
         self.connection.path_diagnostics()
     }
 
+    /// The bounded connectivity recorder shared with this session's node.
+    ///
+    /// It is local-only: nothing is transmitted or written by the recorder.
+    pub fn connectivity_metrics(&self) -> Arc<ConnectivityMetrics> {
+        Arc::clone(&self.connectivity)
+    }
+
+    /// A bounded diagnostic snapshot of connectivity events and counters.
+    pub fn connectivity_snapshot(&self) -> ConnectivitySnapshot {
+        self.connectivity.snapshot()
+    }
+
     /// Feed an externally detected network change into the path state.
     ///
     /// The runtime does not watch OS interfaces itself; a platform adapter or
@@ -1338,6 +1605,7 @@ impl PeerSession {
             return Err(NodeError::PathMigrationUnsupported);
         }
         let started = Instant::now();
+        let connectivity = Arc::clone(&self.connectivity);
         let mut last_reason = PathFailureKind::AttemptsExhausted;
         for attempt in 1..=policy.max_attempts {
             let socket = match StdUdpSocket::bind(bind_addr) {
@@ -1374,6 +1642,10 @@ impl PeerSession {
                 Ok(()) => {
                     self.connection
                         .note_path_event(PathEvent::MigrationValidated)?;
+                    connectivity.record(ConnectivityEvent::RecoveryFinished {
+                        duration_ms: elapsed_ms(started),
+                        outcome: RecoveryOutcome::Succeeded,
+                    });
                     return Ok(PathMigrationReport {
                         attempts: attempt,
                         diagnostics: self.connection.path_diagnostics(),
@@ -1396,6 +1668,10 @@ impl PeerSession {
         self.connection
             .closer()
             .close(PATH_MIGRATION_CLOSE_CODE, PATH_MIGRATION_CLOSE_REASON);
+        connectivity.record(ConnectivityEvent::RecoveryFinished {
+            duration_ms: elapsed_ms(started),
+            outcome: RecoveryOutcome::ReconnectRequired,
+        });
         Err(NodeError::PathMigrationFailed {
             attempts: policy.max_attempts,
             reason: last_reason,
@@ -1894,6 +2170,53 @@ impl NodeError {
             _ => None,
         }
     }
+
+    /// Coarse failure class for bounded connectivity diagnostics.
+    ///
+    /// The class is derived from the actual error. It is not an active probe,
+    /// carries no address and does not promise a retry will succeed.
+    pub fn failure_class(&self) -> FailureClass {
+        match self {
+            Self::NoCandidates { .. } => FailureClass::NoCandidates,
+            Self::PeerRevoked { .. } | Self::LocalIdentityRevoked => FailureClass::Revoked,
+            Self::Punch(error) => failure_class_of_punch(error),
+            Self::Transport(error) => failure_class_of_transport(error),
+            Self::Ticket(_)
+            | Self::Replay(_)
+            | Self::SelfConnection
+            | Self::SessionBindingMismatch { .. }
+            | Self::StaleSession { .. }
+            | Self::RevocationRegistryExhausted { .. }
+            | Self::PathMigrationUnsupported => FailureClass::Rejected,
+            Self::PeerClosed { .. } => FailureClass::Rejected,
+            Self::PeerProtocolError { .. } | Self::UnexpectedFrame(_) | Self::Session(_) => {
+                FailureClass::Malformed
+            }
+            Self::PathMigrationFailed { reason, .. } => match reason {
+                PathFailureKind::ValidationTimeout | PathFailureKind::AttemptsExhausted => {
+                    FailureClass::Timeout
+                }
+                PathFailureKind::RebindRejected
+                | PathFailureKind::InvalidAddress
+                | PathFailureKind::SessionClosed => FailureClass::Unreachable,
+                PathFailureKind::PeerClosed | PathFailureKind::UnsupportedSide => {
+                    FailureClass::Rejected
+                }
+                PathFailureKind::PeerProtocolError | PathFailureKind::DeferredOverflow => {
+                    FailureClass::Malformed
+                }
+            },
+            Self::Io(error) => match Reachability::from_io_error(error) {
+                Some(Reachability::TimedOut) => FailureClass::Timeout,
+                Some(Reachability::Refused) => FailureClass::Rejected,
+                Some(Reachability::Offline | Reachability::Unreachable) => {
+                    FailureClass::Unreachable
+                }
+                None => FailureClass::Other,
+            },
+            Self::BadConfig(_) | Self::SocketConsumed | Self::Resume(_) => FailureClass::Other,
+        }
+    }
 }
 
 /// Coarse reachability class derived from a session-establishment error.
@@ -1934,6 +2257,111 @@ impl Reachability {
             _ => None,
         }
     }
+}
+
+fn failure_class_of_punch(error: &PunchError) -> FailureClass {
+    match error {
+        PunchError::NoCandidates => FailureClass::NoCandidates,
+        PunchError::BadConfig | PunchError::Signer(_) => FailureClass::Other,
+        PunchError::Io(_) => FailureClass::Unreachable,
+        PunchError::TimedOut { .. } | PunchError::V3TimedOut { .. } => FailureClass::Timeout,
+    }
+}
+
+fn failure_class_of_session(error: &SessionError) -> FailureClass {
+    match error {
+        SessionError::PeerMismatch { .. } | SessionError::Identity(_) => FailureClass::Identity,
+        SessionError::Revoked { .. } => FailureClass::Revoked,
+        SessionError::SelfConnection | SessionError::PathMigrationUnsupported => {
+            FailureClass::Rejected
+        }
+        SessionError::Codec(_) | SessionError::ProtocolViolation(_) => FailureClass::Malformed,
+        SessionError::Connection(_) | SessionError::PathRebind(_) | SessionError::Path(_) => {
+            FailureClass::Unreachable
+        }
+        _ => FailureClass::Other,
+    }
+}
+
+fn failure_class_of_transport(error: &TransportError) -> FailureClass {
+    match error {
+        TransportError::PeerMismatch { .. } | TransportError::Identity(_) => FailureClass::Identity,
+        TransportError::PeerRevoked { .. } => FailureClass::Revoked,
+        TransportError::SelfConnection => FailureClass::Rejected,
+        TransportError::ConnectTimeout | TransportError::HandshakeTimeout => FailureClass::Timeout,
+        TransportError::Connect(_)
+        | TransportError::Connection(_)
+        | TransportError::Endpoint(_) => FailureClass::Unreachable,
+        TransportError::ProtocolViolation(_) | TransportError::Codec(_) => FailureClass::Malformed,
+        TransportError::Session(error) => failure_class_of_session(error),
+        _ => FailureClass::Other,
+    }
+}
+
+/// Count wire-visible punch datagrams. Acknowledgements we send are not in
+/// [`PunchResult`], so `packets_sent` is a lower bound; QUIC traffic is not
+/// included.
+fn punch_error_packets(error: &PunchError) -> Option<(u64, u64)> {
+    match error {
+        PunchError::TimedOut {
+            probes_sent,
+            probes_received,
+            acks_received,
+            done_sent,
+            done_received,
+            done_acks_received,
+            ..
+        }
+        | PunchError::V3TimedOut {
+            probes_sent,
+            probes_received,
+            acks_received,
+            done_sent,
+            done_received,
+            done_acks_received,
+            ..
+        } => Some((
+            u64::from(*probes_sent) + u64::from(*done_sent),
+            u64::from(*probes_received)
+                + u64::from(*acks_received)
+                + u64::from(*done_received)
+                + u64::from(*done_acks_received),
+        )),
+        _ => None,
+    }
+}
+
+fn record_probe_traffic(metrics: &ConnectivityMetrics, wire: PunchWire, sent: u64, received: u64) {
+    let packet_len = match wire {
+        PunchWire::V2 => PACKET_LEN as u64,
+        PunchWire::V3 => PACKET_V3_LEN as u64,
+    };
+    metrics.record(ConnectivityEvent::ProbeTraffic {
+        packets_sent: sent,
+        packets_received: received,
+        bytes_sent: sent.saturating_mul(packet_len),
+        bytes_received: received.saturating_mul(packet_len),
+    });
+}
+
+fn nat_discovery_class(profile: &NatProfile) -> NatDiscoveryClass {
+    if profile.mapping.known().is_some() || profile.filtering.known().is_some() {
+        NatDiscoveryClass::Known
+    } else if matches!(profile.mapping, Observation::Unsupported(_))
+        || matches!(profile.filtering, Observation::Unsupported(_))
+    {
+        NatDiscoveryClass::Unsupported
+    } else if matches!(profile.mapping, Observation::Failed(_))
+        || matches!(profile.filtering, Observation::Failed(_))
+    {
+        NatDiscoveryClass::Failed
+    } else {
+        NatDiscoveryClass::Inconclusive
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
 #[cfg(test)]
@@ -2009,6 +2437,40 @@ mod tests {
         };
         assert!(accepted.local_addr().is_ipv6());
         exchange_bidirectionally(accepted, connected).await;
+    }
+
+    #[tokio::test]
+    async fn connectivity_snapshot_records_a_direct_session_without_addresses() {
+        let (accepted, connected) = run_pair(loopback()).await.expect("ipv4 available");
+        let snapshot = connected.connectivity_snapshot();
+        assert_eq!(snapshot.punch.unconditional.attempts, 1);
+        assert_eq!(snapshot.punch.unconditional.successes, 1);
+        assert_eq!(snapshot.connections.attempts, 1);
+        assert_eq!(snapshot.connections.successes, 1);
+        assert_eq!(snapshot.connections.family.ipv4.attempts, 1);
+        assert!(snapshot.probes.packets_sent > 0);
+        assert!(snapshot.probes.bytes_sent > 0);
+        // Export is bounded and carries no raw address.
+        let text = format!("{snapshot:?}");
+        let local = accepted.local_addr().ip().to_string();
+        assert!(!text.contains(&local), "snapshot leaked {local}");
+        assert!(!text.contains("127.0.0.1"));
+        assert!(!snapshot.to_cbor().unwrap().is_empty());
+        exchange_bidirectionally(accepted, connected).await;
+    }
+
+    #[tokio::test]
+    async fn failed_nat_discovery_is_recorded_honestly() {
+        let node = Node::bind(config(31, loopback())).await.unwrap();
+        let mut settings = NatDiscoveryConfig::new(vec!["127.0.0.1:1".parse().unwrap()]);
+        settings.request_timeout = Duration::from_millis(20);
+        settings.max_attempts_per_test = 1;
+        settings.min_request_interval = Duration::ZERO;
+        assert!(node.discover_nat_profile(settings).await.is_err());
+        let snapshot = node.connectivity_snapshot();
+        assert_eq!(snapshot.nat.discoveries, 1);
+        assert_eq!(snapshot.nat.failed, 1);
+        assert_eq!(snapshot.nat.known_mapping, 0);
     }
 
     #[tokio::test]

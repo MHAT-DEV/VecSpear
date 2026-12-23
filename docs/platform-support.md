@@ -38,6 +38,9 @@ platform this workspace has been exercised on.
 | Path migration and resume | **Tested** (loopback only) | **Not tested** | **Not tested** | **Not tested** | Initiator-only QUIC rebind with ping/pong validation; no Wi-Fi/mobile evidence. |
 | Identity update log | **Tested** | **Not tested** | **Not tested** | **Not tested** | Durable chains re-verified on load; no remote revocation transport. |
 | Mailbox storage (file provider) | **Tested** | **Not tested** | **Not tested** | **Not tested** | One-writer-per-mailbox assumption; no platform vault involved. |
+| NAT behavior discovery (RFC 5780 subset) | **Tested** (mock STUN, loopback) | **Not tested** | **Not tested** | **Not tested** | Mapping from multiple observations; filtering depends on server `CHANGE-REQUEST`/`OTHER-ADDRESS` support; no real NAT. |
+| Connectivity observability | **Tested** | **Not tested** | **Not tested** | **Not tested** | Pure in-memory recorder; no platform dependency and no external reporting. |
+| Linux network simulation matrix | **Not supported** (Linux-only scripts) | **Specified only** (scripts unexecuted) | **Not supported** | **Not supported** | `scripts/net-sim/`; the portable manifest test runs on the host. |
 
 ## Notes
 

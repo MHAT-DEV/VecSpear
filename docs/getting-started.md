@@ -57,6 +57,7 @@ loopback-only; pairing is bounded by the punch and transport timeouts, and
 | `discovery_directory` | Discovery records and directory, and why a ticket is still required to dial. |
 | `ticket_errors` | Typed ticket and policy failures. |
 | `punch_wire` | Punch V2 vs V3 and the mixed pair with no fallback. |
+| `path_migration` | Initiator socket rebind, validated path, stable-id send and acknowledgement. |
 
 ```powershell
 cargo run -p vecspear-runtime --example loopback_direct
@@ -70,6 +71,35 @@ cargo run -p vecspear-runtime --example ticket_errors
 cargo run -p vecspear-runtime --example punch_wire
 cargo run -p vecspear-runtime --example path_migration
 ```
+
+Connectivity-only examples (no runtime node):
+
+```powershell
+cargo run -p vecspear-connectivity --example nat_profile
+cargo run -p vecspear-connectivity --example connectivity_snapshot
+```
+
+`nat_profile` runs discovery against local STUN responders, prints typed
+mapping/filtering states and a cached second run, classifies a dead server, and
+shows a local-only snapshot. `connectivity_snapshot` shows bounded retention,
+windowed percentiles, unconditional vs conditional success and CBOR export.
+
+Using NAT discovery from Rust:
+
+```rust
+use std::time::Duration;
+use vecspear_connectivity::nat::{NatDiscoveryConfig, NatDiscoverer};
+
+let mut config = NatDiscoveryConfig::new(vec![stun_server]);
+config.request_timeout = Duration::from_secs(2);
+config.filtering = true; // needs CHANGE-REQUEST + OTHER-ADDRESS support
+let discoverer = NatDiscoverer::new(config)?;
+let profile = discoverer.discover(&socket).await?;
+// `profile` is evidence, not a connectivity guarantee.
+```
+
+More detail is in `docs/connectivity.md`; the API is also re-exported by
+`vecspear-runtime`.
 
 `loopback_direct` establishes one authenticated session between two nodes in
 one process and sends one message each way. The shape is:

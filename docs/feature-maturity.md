@@ -36,6 +36,9 @@ Maturity is never inferred from portability or from an API existing. A row is
 | Stable-id resume and bounded dedup | Experimental | `PeerSession::send_tracked`, `resume_outbox`, `next_tracked`, `Outbox`, `InboundDedup`, `TrackedEvent` | Loopback reconnect test (`paths`); bounded window is at-least-once, not exactly-once; no persistence across processes. |
 | Candidate-pair ordered punch targets | Implemented, tested | Internal `CheckList`; `vecspear_connectivity::pair` | Connectivity pair tests. Ordering is a heuristic, not reachability proof. |
 | Coarse reachability classification | Implemented | `NodeError::reachability`, `Reachability` | Best-effort label from the observed error; not an active probe. |
+| Typed NAT behavior discovery | Implemented, tested (mock/loopback) | `NatDiscoverer`, `NatProfile`, `NatDiscoveryConfig`, `Node::discover_nat_profile` | Mapping is conservative; filtering needs `CHANGE-REQUEST`/`OTHER-ADDRESS`; `MESSAGE-INTEGRITY` unverified; no real NAT evidence. |
+| Bounded connectivity observability | Implemented, tested | `ConnectivityMetrics`, `ConnectivityEvent`, `ConnectivitySnapshot`, `Node::bind_with_metrics`, `Node::connectivity_snapshot`, `PeerSession::connectivity_snapshot` | Local-only, address-free, windowed percentiles; probe bytes are a lower bound and exclude QUIC. |
+| Failure classification for metrics | Implemented | `NodeError::failure_class`, `FailureClass` | Coarse label; it carries no address and is not a probe. |
 | Revocation of peers and local identity | Implemented, tested | `RevocationRegistry`, `NodeConfig::revoked_peers`, `PeerSession::revocation_exhausted` | In-process only: closes matching live sessions on nodes sharing the registry. No remote notification. |
 | Identity generation binding | Implemented, tested | `NodeConfig::session_binding`, `identity_generation`, `identity_generation_source`, `PeerSession::check_binding`, `NodeError::StaleSession` | In-process check only; the runtime does not read the lifecycle directory, and a bump is observed on the next operation. Not a remote revocation. |
 | Multi-peer on one node | Not implemented | - | One `Node` owns one socket and establishes one session. Run one pair of nodes per session; see `multi_session_process`. |
@@ -74,7 +77,8 @@ Maturity is never inferred from portability or from an API existing. A row is
 
 Every example under `crates/vecspear-runtime/examples/` compiles with
 `cargo check -p vecspear-runtime --examples --locked --offline` and was run on
-the Windows development host.
+the Windows development host. `vecspear-connectivity` also has `nat_profile`
+and `connectivity_snapshot` examples; both were run.
 
 | Example | Shows | Limit |
 | --- | --- | --- |
@@ -88,6 +92,8 @@ the Windows development host.
 | `ticket_errors` | Typed ticket and candidate-policy failures. | Loopback only. |
 | `punch_wire` | V2, V3 and the mixed pair that times out. | Loopback only. |
 | `path_migration` | Initiator socket rebind, path validation, stable-id send and acknowledgement. | Loopback only; no Wi-Fi/mobile transition. |
+| `nat_profile` (connectivity) | Local STUN responders, multiple server configuration, profile states, TTL cache, failure classification and a snapshot. | Loopback has no NAT; filtering is unsupported without a `CHANGE-REQUEST` server. |
+| `connectivity_snapshot` (connectivity) | Bounded event ring, windowed percentiles, conditional statistics, CBOR export. | Synthetic events; no network. |
 
 ## 4. API friction observed
 

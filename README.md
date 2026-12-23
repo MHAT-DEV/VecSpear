@@ -84,6 +84,8 @@ integrity.
 | Ed25519 device identity | IMPLEMENTED, TESTED | Domain-separated `DeviceId` |
 | Signed, expiring pairing tickets | IMPLEMENTED, TESTED | Out-of-band bearer documents |
 | STUN binding client | IMPLEMENTED, TESTED | RFC 5389 subset; mapping diagnostics are not reachability claims |
+| NAT behavior discovery | IMPLEMENTED, TESTED (mock/loopback) | Typed profile with honest unsupported/inconclusive states; filtering needs server `CHANGE-REQUEST`/`OTHER-ADDRESS`; no real NAT evidence |
+| Connectivity observability | IMPLEMENTED, TESTED | Bounded local-only metrics and snapshots; no addresses, payload or hidden export |
 | UDP hole punching V2 | IMPLEMENTED, TESTED | Invocation-bound `DONE`/`DONE_ACK` |
 | Authenticated punch V3 | IMPLEMENTED, TESTED | Opt-in; per-packet Ed25519; no downgrade |
 | Direct QUIC transport | IMPLEMENTED, TESTED | `quinn`, shared pre-bound socket |
@@ -162,6 +164,8 @@ cargo run -p vecspear-runtime --example discovery_directory
 cargo run -p vecspear-runtime --example ticket_errors
 cargo run -p vecspear-runtime --example punch_wire
 cargo run -p vecspear-runtime --example path_migration
+cargo run -p vecspear-connectivity --example nat_profile
+cargo run -p vecspear-connectivity --example connectivity_snapshot
 cargo run -p vecspear-group --example topology_plan
 cargo run -p vecspear-example-two-peers -- --help
 ```
@@ -212,16 +216,21 @@ Details: `docs/security-model.md`, `docs/architecture.md`, ADRs under
 
 ## Roadmap
 
-- **Phase 1** direct connectivity: implemented and hardened; real-device LAN,
-  NAT and CGNAT validation remains BLOCKED.
-- **Phase 2** identity and authenticated sessions: acceptance passes locally;
-  cross-platform vaults and remote revocation remain open.
-- **Phase 3** group messaging: foundation only; OpenMLS integration is BLOCKED
-  in the current environment. No group encryption is claimed.
-- **Phase 4** persistence and sync: not started.
-- **Phase 5** FFI and SDKs: C ABI foundation in `vecspear-ffi`; no language
-  binding or platform secure-storage adapter implemented.
-- **Phase 6** release hardening: not started.
+- **Phase A (Round 13)** adaptive connectivity foundation: NAT behavior
+  discovery, bounded observability and a Linux simulation plan are implemented;
+  the simulation matrix is not executed on this host.
+- **Phase B** direct connectivity intelligence (multi-candidate engine,
+  IPv6-first selection, adaptive punching): partial.
+- **Phase C** network mobility: partial (manual validated migration and resume).
+- **Phase D** router assistance (PCP/NAT-PMP/UPnP): planned, disabled by
+  default.
+- **Phase E** multi-interface and multipath: planned.
+- **Phase F** independent validation: blocked on Linux, field devices and an
+  external audit.
+- Long-term product phases are retained in `planned.md` section 12A:
+  Phase 1 direct connectivity is hardened but field validation is BLOCKED;
+  Phase 2 identity passes locally; Phase 3 group encryption is BLOCKED on
+  OpenMLS; Phases 4-6 are not started.
 
 `planned.md` is the authoritative roadmap and progress log.
 

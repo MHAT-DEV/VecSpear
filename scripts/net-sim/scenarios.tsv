@@ -1,0 +1,11 @@
+name	family	nat	loss_percent	delay_ms	jitter_ms	description
+public_ipv4	ipv4	none	0	0	0	Two hosts on one routed segment, no NAT.
+public_ipv6	ipv6	none	0	0	0	Same segment over IPv6 ULA addresses.
+lan	ipv4	none	0	2	0	Low-latency LAN with no NAT.
+restricted_nat	ipv4	restricted	0	0	0	Masquerading router with connection tracking; approximately port-restricted cone.
+symmetric_nat	ipv4	symmetric	0	0	0	Masquerade with fully random port allocation; approximates address-and-port-dependent mapping.
+cgnat_nested	ipv4	cgnat	0	0	0	Two stacked masquerading routers. NOT a carrier CGNAT.
+udp_filter	ipv4	filter	0	0	0	Forwarding router drops unsolicited inbound UDP to the client.
+lossy_path	ipv4	none	10	30	5	Ten percent loss with 30 ms delay and 5 ms jitter.
+mobile_latency	ipv4	none	2	80	20	High latency and jitter with light loss.
+address_change	ipv4	none	0	5	0	The client address is renumbered mid-run to exercise path-change events.

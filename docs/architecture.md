@@ -4,7 +4,9 @@ Status: Phase 0 complete; Phase 1 prototype implemented; Phase 1 acceptance open
 pending real-device LAN/NAT/CGNAT evidence. Phase 2 identity is locally
 accepted. Phase 3 group foundation and the Round 12 topology, path, mailbox and
 ABI foundations are implemented; group encryption and language SDKs are not.
-Last updated: 2026-12-23.
+Round 13 adds Phase A of the Adaptive Direct Connectivity roadmap: NAT behavior
+discovery, bounded observability and a Linux simulation plan. Last updated:
+2026-12-23.
 
 ## 1. Invariants
 
@@ -41,7 +43,7 @@ review cover that gap.
 | Runtime | `vecspear-runtime` | Tokio-based, one session per node, explicit punch wire selection |
 | Identity | `vecspear-identity` | Ed25519 device key/id, `DeviceSigner`, encrypted `KeyStore` (v2 AEAD; DPAPI key on Windows), lifecycle rotation/revocation |
 | Discovery | `vecspear-connectivity` (tickets, peer directory) | Out-of-band signed tickets; bounded discovery records and directory (no mDNS/DHT transport, not yet consumed by the runtime) |
-| Connectivity | `vecspear-connectivity` | candidates, STUN, UDP hole punching (V2 default, authenticated V3 opt-in), ticket replay policy |
+| Connectivity | `vecspear-connectivity` | candidates, STUN, typed NAT behavior discovery, bounded local observability, UDP hole punching (V2 default, authenticated V3 opt-in), ticket replay policy |
 | Transport | `vecspear-transport` | direct QUIC (quinn), framed streams, reliable messaging layer, bounded incoming and established-session resources |
 | Security | `vecspear-transport` + `vecspear-protocol` | session-bound Ed25519 auth through `DeviceSigner`; MLS later |
 | Group engine | `vecspear-group` | Foundation only: identity-bound credentials, epoch state, replay rejection; OpenMLS not integrated |
@@ -139,6 +141,9 @@ Private keys stay inside `DeviceKey`; `Debug` is redacted and the underlying
   packages by a test (a tripwire, not a behavioral proof).
 - Connectivity has no dependency on protocol/transport/runtime and carries no
   frame types, so STUN/punch code cannot forward payload.
+- NAT behavior discovery sends only STUN binding requests and keeps no
+  application data. The observability recorder performs no I/O, has no sender
+  and stores address-family labels instead of addresses.
 - `vecspear-mailbox` depends on identity only (plus serde/thiserror/ciborium):
   it has no transport or session handle and cannot forward a stored message to
   a peer. It stores opaque bytes and never parses them.
@@ -236,3 +241,12 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
 17. **Revocation is still local knowledge.** The identity update log records
     chains durably, but there is no gossip, CRL or peer notification. An
     offline device can hold stale revocation information until it synchronizes.
+18. **NAT profiles are evidence, not predictions.** STUN is unauthenticated,
+    `MESSAGE-INTEGRITY` is never verified, filtering is often unsupported by
+    servers, and a silent change test is deliberately reported as inconclusive.
+    No real NAT has been measured (ADR 0026).
+19. **Observability is bounded and windowed.** Percentiles describe the
+    retained samples, probe bytes are a lower bound, and no real-network
+    baseline exists yet.
+20. **The simulation matrix is unexecuted.** The Linux scripts have not run on
+    this Windows host, and local namespace NATs are not carrier CGNAT.
