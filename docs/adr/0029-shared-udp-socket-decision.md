@@ -73,3 +73,32 @@ lane still owns its socket, ticket and punch invocation. This reinforces the
 deferral: no safe shared-socket punch flow exists, and no Quinn limitation was
 found that would make one impossible later. The transport-level multi-connection
 test remains the only sharing evidence.
+
+## Round 17 research update
+
+The Quinn 0.11.12 source was inspected for this round. Its endpoint rebind
+documentation states that switching to a new UDP socket updates the endpoint's
+address live and affects **all active connections**; incoming connections and
+connections to servers unreachable from the new address are lost. The
+implementation sends a `ConnectionEvent::Rebind` to every connection on the
+endpoint. Quinn also documents peer-address migration for the QUIC server side
+when `ServerConfig::migration` is enabled: a client may change its source
+address, for example when switching networks.
+
+Consequences for VecSpear:
+
+- **Remote address change** can be handled per connection by QUIC migration on
+  the side that is the server. This is not shared-socket punching.
+- **Local address change** has no per-connection Quinn API. `Endpoint::rebind`
+  is endpoint-wide, so with several connections on one socket every connection
+  moves and any that cannot use the new address are lost.
+- **Socket ownership** is exclusive: punch must finish before QUIC owns the
+  socket, and a rebind replaces the endpoint socket for all connections.
+- **Isolation and cancellation** would need a per-connection failure policy and
+  replacement path around an endpoint-wide rebind, not a simple call.
+
+Decision unchanged: shared-socket punching and multiplexed punching remain
+deferred. Several QUIC connections sharing an endpoint is transport evidence,
+not hole-punch multiplexing. A future design would need to prove pinhole
+preservation, per-connection recovery after an endpoint rebind, and bounded
+failure isolation before implementation.

@@ -301,6 +301,21 @@ The six parallel agents added:
 24. **The Linux lab is a WSL2 namespace simulation.** It is not a physical Linux
     host, carrier network or multi-device field test. This WSL instance also had
     a broken root-namespace loopback, so tests ran inside a fresh namespace.
+25. **Recovery classification trusts close metadata.** Revocation and identity
+    supersession are recognized by local state and application close codes, not
+    by a live revocation authority. An attacker who can forge a peer close code
+    can at most stop recovery (denial), not start an unauthorized session:
+    every replacement still passes ticket, replay, revocation and identity
+    checks. Recovery never regenerates identity.
+26. **Per-ACK evidence is not authentication.** An ACK or probe only reorders
+    already validated targets and shifts bounded probe allowance. The
+    invocation-bound completion handshake and QUIC identity authentication
+    remain the gates (ADR 0034).
+27. **Recovery inherits path-migration constraints.** A local rebind moves the
+    whole Quinn endpoint, cannot be rolled back, and needs the peer to answer on
+    the new path. A stale ticket after a peer rebind makes reconnect fail
+    closed. No interface watcher or cross-process epoch exists (ADR 0022,
+    ADR 0029, ADR 0033).
 
 ## 6. Key handling rules
 

@@ -93,7 +93,10 @@ fn manifest_is_unique_and_bounded() {
                     | "renumber_client"
                     | "renumber_server"
                     | "renumber_both"
+                    | "renumber_client_repeated"
                     | "filter_temporary"
+                    | "filter_temporary_long"
+                    | "filter_temporary_repeated"
             ),
             "{}",
             scenario.action
@@ -137,7 +140,13 @@ fn manifest_covers_the_required_matrix() {
     assert!(scenarios.iter().any(|s| s.reorder_percent > 0));
     assert!(scenarios.iter().any(|s| s.action == "renumber_client"));
     assert!(scenarios.iter().any(|s| s.action == "renumber_both"));
+    assert!(scenarios
+        .iter()
+        .any(|s| s.action == "renumber_client_repeated"));
     assert!(scenarios.iter().any(|s| s.action == "filter_temporary"));
+    assert!(scenarios
+        .iter()
+        .any(|s| s.action == "filter_temporary_long"));
     for nat in [
         "none",
         "restricted",

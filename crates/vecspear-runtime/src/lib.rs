@@ -20,7 +20,7 @@ use vecspear_connectivity::candidate::{
 };
 use vecspear_connectivity::pair::{CheckList, PairPolicy};
 use vecspear_connectivity::punch::{
-    punch, punch_cookie, punch_v3, PunchResult, PACKET_LEN, PACKET_V3_LEN,
+    punch, punch_cookie, punch_v3, punch_with_scheduler, PunchResult, PACKET_LEN, PACKET_V3_LEN,
 };
 pub use vecspear_connectivity::punch::{PunchConfig, PunchError, PunchWire};
 use vecspear_connectivity::schedule::{PairOutcome, PairScheduler};
@@ -182,6 +182,13 @@ pub struct NodeConfig {
     /// punch outcome is fed back. It never adds a target and never bypasses
     /// authentication.
     pub pair_scheduler: Option<Arc<PairScheduler>>,
+    /// Per-ACK adaptation inside one V2 punch attempt.
+    ///
+    /// When a pair scheduler is also set, in-attempt ACK, probe and timeout
+    /// evidence reorders targets and shifts extra probes to targets that showed
+    /// evidence. It never adds a target or bypasses authentication. On by
+    /// default; turn it off to compare plain Round 16 ordering.
+    pub per_ack_punch: bool,
     /// Punch wire version. V2 is the default; V3 requires both peers to opt in.
     pub punch_wire: PunchWire,
     /// QUIC transport settings.
@@ -287,6 +294,7 @@ impl NodeConfig {
             ticket_ttl: Duration::from_secs(600),
             punch: PunchConfig::default(),
             pair_scheduler: None,
+            per_ack_punch: true,
             punch_wire: PunchWire::default(),
             transport: TransportConfig::default(),
             replay: None,
@@ -884,7 +892,19 @@ impl Node {
             .any(|candidate| candidate.kind == CandidateKind::ServerReflexive);
         let started = Instant::now();
         let result = match self.config.punch_wire {
-            PunchWire::V2 => punch(socket, targets, cookie, &self.config.punch).await,
+            PunchWire::V2 => match &self.config.pair_scheduler {
+                Some(scheduler) if self.config.per_ack_punch => {
+                    punch_with_scheduler(
+                        socket,
+                        targets,
+                        cookie,
+                        &self.config.punch,
+                        Some(scheduler),
+                    )
+                    .await
+                }
+                _ => punch(socket, targets, cookie, &self.config.punch).await,
+            },
             PunchWire::V3 => {
                 punch_v3(
                     socket,

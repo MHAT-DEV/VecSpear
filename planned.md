@@ -405,7 +405,7 @@ real-world NAT or platform claim.
 | R3 | IPv4/IPv6 dual-stack and IPv6-first selection | B | 14 | **IMPLEMENTED** (bounded IPv6-first attempt with IPv4 fallback in the manager) |
 | R4 | Adaptive UDP hole punching | B | 14-16 | **PARTIAL** (family ordering, cadence, lane racing and bounded pair scheduling; per-ack tuning and real-network evidence remain) |
 | R5 | QUIC path migration and recovery | C | 16 | **PARTIAL** (manual initiator migration + resume) |
-| R6 | PCP, NAT-PMP and UPnP IGD | D | 17 | **PLANNED** (evaluated in ADR 0011) |
+| R6 | PCP, NAT-PMP and UPnP IGD | D | later | **PLANNED** (evaluated in ADR 0011; Round 17 re-scoped to recovery and per-ACK adaptation) |
 | R7 | Multi-interface connectivity | E | 18 | **PLANNED** (multipath also not implemented) |
 | - | Independent validation | F | ongoing | **PARTIAL / BLOCKED** (WSL2 Linux namespace lab executed; no carrier or field devices) |
 
@@ -501,6 +501,16 @@ from recorded outcomes with TTL and cooldown. The Linux lab executed the
 workspace tests and the scenario matrix through WSL2. Real carrier NAT, field
 devices and a full simulation matrix in a dedicated Linux host remain open.
 
+Round 17 progress: the scheduler gained a bounded per-attempt view driven by
+real ACK, valid-probe and unanswered-round evidence. `punch_with_scheduler`
+(V2) reorders targets and shifts at most four extra probes per round to targets
+that showed evidence; silent targets drop to a two-probe tail after three
+rounds. In a loopback delayed-ACK benchmark over 30 trials per strategy, average
+probes fell from 15.0 (static and Round 16 ordering) to 11.0, and median punch
+time from about 156 ms to about 93 ms. The full connect benchmark showed no
+difference when the live path answered immediately. Punch V3 remains static and
+real-network evidence is still absent.
+
 ### 12.4 Phase C --- Network Mobility
 
 - **R5 QUIC path migration and recovery**: validated rebind, peer confirmation,
@@ -515,6 +525,17 @@ Acceptance: a simulated address change produces a validated path or a typed
 `ReconnectRequired`; no frame is lost between validation and delivery beyond
 the documented bounded deferral; a resumed session deduplicates stable ids; a
 two-device Wi-Fi/mobile transition is measured (BLOCKED here).
+
+Round 17 progress: `PeerManager` now distinguishes transient from terminal
+session ends, enters a typed `Recovering` state with at most five bounded
+attempts and exponential backoff, and never lets a stale generation adopt a
+session. Path events can trigger validated initiator-side migration first; the
+accept side or a failed migration starts recovery. Cancellation, removal,
+shutdown, revocation and identity supersession stay terminal. A multi-peer
+stress test runs four concurrent recoveries with two attempt permits. A
+successful accept-side reconnect still needs a current peer ticket, and no OS
+interface watcher exists, so real Wi-Fi/mobile transition evidence remains
+blocked.
 
 ### 12.5 Phase D --- Router Assistance
 
@@ -579,19 +600,21 @@ These are done foundations, not part of the new phase numbering:
 - Candidate-pair check list, group topology planning, opaque-ciphertext mailbox,
   durable identity-update log and C ABI foundation.
 
-### 12.9 Current implementation status (Round 13)
+### 12.9 Current implementation status (updated Round 17)
 
 | Area | Status | Honest limit |
 | --- | --- | --- |
 | Direct QUIC session | IMPLEMENTED, TESTED | Loopback and same-host LAN address only |
-| Punch V2 / V3 | IMPLEMENTED, TESTED | Same-host only; no NAT traversal evidence |
+| Punch V2 / V3 | IMPLEMENTED, TESTED | Same-host/WSL2 namespace only; no real NAT traversal evidence |
+| Per-ACK punch scheduling | IMPLEMENTED (V2), PARTIAL (V3) | Loopback model improvement; V3 keeps static order |
+| Session recovery | IMPLEMENTED (loopback), PARTIAL | Bounded typed recovery; accept-side success needs a current peer ticket |
 | NAT behavior discovery | IMPLEMENTED, TESTED (mock/loopback) | No real NAT; filtering depends on server support; `MESSAGE-INTEGRITY` unverified |
 | Connectivity observability | IMPLEMENTED, TESTED | Local-only; percentiles are windowed; no external reporting |
-| Network simulation | PARTIAL | Linux scripts unexecuted; portable manifest test only |
-| Path migration / resume | PARTIAL | Initiator-only; no OS watcher; no Wi-Fi/mobile evidence |
-| Multi-candidate engine | PARTIAL | Check list exists; one session per node |
-| IPv6-first selection | PARTIAL | Family fitting only |
-| Router assistance | PLANNED | Disabled by default when implemented |
+| Network simulation | PARTIAL | WSL2 matrix executed in Round 16; Round 17 scenarios not run through two-peers |
+| Path migration / resume | PARTIAL | Initiator-only; manager recovery added; no OS watcher; no Wi-Fi/mobile evidence |
+| Multi-candidate engine | IMPLEMENTED (bounded racing) | One adopted session per node |
+| IPv6-first selection | IMPLEMENTED | Family planning and bounded fallback; no dual-stack field evidence |
+| Router assistance | PLANNED | Deferred past Round 17; disabled by default when implemented |
 | Multi-interface / multipath | PLANNED | No interface enumeration, no multipath |
 | Group encryption (MLS) | BLOCKED | OpenMLS unavailable offline |
 | Language SDKs | PLANNED | C ABI foundation only |
@@ -609,6 +632,7 @@ These are done foundations, not part of the new phase numbering:
 - Punch byte counters are a lower bound and exclude QUIC.
 - One node still establishes one session.
 - No OS interface watcher, non-Windows vault, hardware signer or language SDK.
+- Recovery is bounded and generation-safe, but a peer that rebinds needs a refreshed ticket or discovery; the manager does not invent one.
 - Remote revocation notification is not live.
 
 ### 12.11 Security and privacy requirements for every phase
@@ -633,6 +657,68 @@ These are done foundations, not part of the new phase numbering:
    reporting needs a separately designed privacy boundary and explicit consent.
 9. NAT profiles are evidence, never authorization. They do not admit peers,
    bypass QUIC authentication or promise traversal.
+
+### 12.12 Round 17 plan --- Connection recovery and adaptive connectivity
+
+Round 17 continues from 61d8586 and re-scopes the round from the old R6
+(router assistance) placeholder to recovery and per-ACK adaptation. R6 stays
+planned for a later round; it is not silently dropped.
+
+Dependencies: Round 12 `PathManager`/resume, Round 14 multi-peer manager,
+Round 15 generation-safe lanes, Round 16 coordinated racing and bounded pair
+scheduling, and the WSL2 Linux namespace lab qualified in Round 16.
+
+Workstreams and acceptance criteria:
+
+- **A (P0) --- failure detection and recovery.** Typed path/session states for
+  address change, path failure, prolonged loss and temporary UDP filtering;
+  bounded timers separate transient from terminal causes. Recovery first tries
+  validated direct path migration where this QUIC side supports it, then a safe
+  fresh direct reconnect. It integrates with `PeerManager` generations,
+  cancellation, revocation and session replacement. A stale recovery can never
+  replace a newer session. Peer identity and caller-supplied stable message ids
+  survive a retry. An interrupted session is never reported as recovered
+  without an authenticated replacement session. Acceptance: loopback tests for
+  one-sided/both-sided address change, temporary filtering, loss, cancellation,
+  repeated requests, revocation during recovery and stale-generation
+  completion; OS interface watching is explicitly not claimed.
+- **B (P1) --- per-ACK adaptive punch scheduling.** Extend `PairScheduler` with
+  a bounded per-attempt view that consumes real ACK, probe-seen, timeout and
+  success evidence. Adaptation happens inside one punch attempt, not only
+  between attempts. Entries, update frequency, probe budgets and memory are
+  bounded; stale evidence has TTL, confidence, cooldown and neutral recovery.
+  It reorders only already validated targets and never authenticates a peer.
+  Punch V2/V3 wire formats and completion checks are unchanged. Acceptance:
+  deterministic unit tests plus a repeated-trial benchmark against static
+  ordering and Round 16 ordering, reporting success rate, time to
+  authenticated connection, probes, bytes, timeouts and CPU. No improvement is
+  claimed unless the samples support it.
+- **C (P2) --- multi-peer recovery and stress.** Extend the WSL2 namespace
+  scenarios with repeated renumbering, longer temporary filtering, mixed
+  conditions and concurrent peer recovery. Record topology, peer counts,
+  repetitions, success/failure counts, P50/P95/P99 only when the sample size
+  justifies them, and overhead. Keep namespace, VM, LAN and NAT evidence
+  separate. Unsupported scenarios are reported as such.
+- **D (P3, research only) --- shared endpoint architecture.** Document Quinn's
+  endpoint-wide versus per-connection migration constraints, socket ownership,
+  isolation, failure handling and cancellation. Update ADR 0029 if the evidence
+  changes. Do not implement shared-socket punching and do not claim multiplexed
+  punching from several QUIC connections on one endpoint.
+- **E --- documentation and examples.** Update this plan, architecture,
+  connectivity, security/failure model, platform maturity, Linux lab, testing
+  docs and runnable examples for recovery and per-ACK scheduling.
+
+Non-negotiable: direct P2P application payloads only; QUIC-first with no
+iroh/noq substitution; no relay, TURN, proxy or silent fallback; STUN/DHT/
+discovery/coordination never forward payloads; Punch V2/V3 compatibility; no
+silent downgrade or identity regeneration; shared `DeviceIdentity` and
+generation checks preserved; replay protection and revocation preserved; typed
+errors, bounded memory/concurrency and cancellation safety; no homemade
+cryptography; no unsupported NAT/CGNAT/migration/cross-platform claims.
+
+Implementation order: plan (this section), recovery state machine and manager
+integration, per-ACK scheduler and punch integration, focused tests, benchmark,
+Linux scenarios, shared-endpoint research, documentation, full gates, commit.
 
 ## 12A. Legacy product phase plan (superseded; retained for history)
 
@@ -2088,3 +2174,73 @@ It does not prove carrier behavior. Round 17 should add per-ack pair adaptation,
 measure it against static ordering, and extend the Linux scenario matrix to
 multi-peer races.
 
+### Session 2026-12-23 (twenty-second session) - Connection recovery and adaptive connectivity (round 17)
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: exit 0.
+- `cargo test --workspace --locked --offline`: 848 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+- License check: passed (`MIT OR Apache-2.0` unchanged).
+- Linux lab: WSL2 Ubuntu 26.04, kernel 6.18.26.1; connectivity and runtime suites
+  executed in a fresh network namespace, manager suite 26/26. Extended
+  two-peers scenario rows were not executed (no reconnect loop in that example).
+
+Workstream status:
+- A --- failure detection and recovery: **PARTIAL**. Typed `Recovering` state,
+  transient/terminal classification, bounded attempts and backoff, generation
+  ownership, cancellation/revocation safety, validated initiator-side path
+  migration through the manager, explicit path events, and a four-peer stress
+  test are implemented. A successful accept-side reconnect after a peer rebind
+  still needs a refreshed peer ticket and is not proven end to end.
+- B --- per-ACK adaptive punch scheduling: **PARTIAL**. V2 is implemented with a
+  bounded `AttemptScheduler`, real ACK/probe/timeout evidence and a measured
+  loopback improvement. V3 keeps its wire format and static order.
+- C --- multi-peer recovery and stress testing: **PARTIAL**. Four-peer recovery
+  under two attempt permits, cancellation and typed exhaustion run in the WSL2
+  namespace suite. The manifest gained repeated renumber, longer/repeated filter
+  and multi-peer rows, but they were not run through two-peers.
+- D --- shared endpoint research: **IMPLEMENTED (research only)**. Quinn's
+  endpoint-wide rebind and server-side peer migration constraints are recorded
+  in ADR 0029. No shared-socket punching was implemented and no multiplexing is
+  claimed.
+- E --- documentation and examples: **IMPLEMENTED**. ADR 0033/0034, these docs,
+  the updated `peer_manager` example, `per_ack_punch` and
+  `adaptive_punch_benchmark`.
+
+Completed:
+- [x] `PeerState::Recovering`, `RecoveryConfig`, bounded recovery counters and
+      events, and recovery-aware attempt reuse (ADR 0033).
+- [x] `PeerManager::note_path_event` and `PeerManager::recover`; validated
+      migration on the initiator, bounded suspension grace, accept-side recovery.
+- [x] Generation ownership: stale recovery cannot adopt a session or overwrite a
+      newer state; cancellation stays sticky.
+- [x] `PeerManager::send_with_id` for a caller-chosen stable message id across a
+      retry. Ambiguous delivery is not reported as acknowledged.
+- [x] `AttemptScheduler` and `punch_with_scheduler` (V2) with TTL/cooldown-seeded
+      order, heard-target priority, extra-probe bound, silent-target tail,
+      target/update bounds and ACK feedback into `PairScheduler` (ADR 0034).
+- [x] Loopback benchmarks. Delayed-ACK punch, 30 trials per strategy: static
+      p50 155.6 ms / 15.0 probes, Round 16 p50 156.2 ms / 15.0 probes, per-ACK
+      p50 93.3 ms / 11.0 probes; all 30 succeeded. Full runtime connect, 20
+      trials: static p50 9.58 ms, Round 16 7.43 ms, per-ACK 7.52 ms, 3 probes
+      each; no per-ACK claim when the live path answers immediately. Scheduling
+      overhead 112 ns/order and 629 ns/adaptive round for eight targets.
+- [x] Linux: connectivity and runtime suites in a WSL2 namespace; extended
+      scenario manifest and repeated renumber/filter actions in `run.sh`.
+
+Explicitly not done:
+- A successful accept-side reconnect with a refreshed peer ticket, and any
+  real address-change recovery through the two-peers lab.
+- OS interface watching; path events remain caller-supplied.
+- Per-ACK adaptation for Punch V3.
+- Real NAT/CGNAT, carrier, firewall, Wi-Fi/mobile and multi-device evidence.
+- Shared-socket punching, router assistance, interface enumeration and
+  multipath.
+- OpenMLS group encryption, language SDKs and non-Windows vaults.
+
+Round 17 turns the Round 16 lab failures into a bounded, typed recovery design
+and measures per-ACK scheduling in a loopback model. It does not prove carrier
+mobility. The next round should add a recovery-capable lab harness and ticket
+refresh, then test repeated renumbering and filtering end to end.

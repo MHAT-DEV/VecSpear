@@ -5,8 +5,9 @@ NAT traversal claims are **not** verified. Round 13 adds NAT behavior discovery
 and connectivity observability; Round 14 adds a bounded multi-peer manager,
 IPv6-first family planning and adaptive cadence; Round 15 adds family-lane
 racing; Round 16 adds coordinated bidirectional racing, pair scheduling and a
-WSL2 Linux namespace run. The Linux matrix is namespace simulation, not carrier
-NAT. Last updated: 2026-12-23.
+WSL2 Linux namespace run; Round 17 adds typed session recovery and per-ACK
+scheduling inside one punch attempt. The Linux matrix is namespace simulation,
+not carrier NAT. Last updated: 2026-12-23.
 
 ## 1. Principles
 
@@ -352,9 +353,52 @@ repeated recent failures demote it, and stale entries return to neutral.
 an address or bypass ticket checks. Snapshots expose only tracked/promoted/
 demoted counts.
 
-The model test shows the ordering effect. No network-time improvement is
-claimed: the punch still probes every target in a round, so ordering mainly
-changes send order.
+The model test shows the ordering effect. Ordering alone does not change how
+often each target is probed: the punch still probes every target in a round.
+
+### Per-ACK attempt scheduling (Round 17)
+
+`PairScheduler::begin_attempt` adds a bounded view used *inside* one punch:
+at most 16 targets, 512 evidence updates, and the existing per-target probe cap.
+It consumes real ACK, valid-probe and unanswered-round evidence. Targets that
+heard us get up to four extra probes per round; silent targets drop to a
+two-probe tail after three unanswered rounds instead of being blacklisted. ACKs
+are also recorded as successes in the long-lived scheduler. It only reorders
+already validated targets and never authenticates a peer; the invocation-bound
+completion handshake is unchanged (ADR 0034).
+
+`punch_with_scheduler` is the V2 entry point. `NodeConfig::per_ack_punch`
+(default on) selects it when a pair scheduler is configured. Punch V3 keeps its
+wire format and static ordering in Round 17.
+
+Loopback benchmark with a delayed-ACK responder, 30 trials per strategy: static
+15.0 probes on average, Round 16 ordering 15.0, per-ACK 11.0. Median punch time
+was about 156 ms, 156 ms and 93 ms. All 30 trials succeeded. This is a loopback
+model, not NAT evidence. In the full runtime benchmark (punch + QUIC +
+authentication) the live path answered the first probe, so all strategies used
+3 probes and no per-ACK improvement is claimed there.
+
+### Session recovery (Round 17)
+
+`PeerManager` distinguishes transient from terminal session ends. Transport
+timeout, transport loss and a failed path migration enter
+`PeerState::Recovering { attempt }` with bounded exponential backoff (at most
+five attempts, ADR 0033). Explicit peer closes, local closes, cancellation,
+removal, shutdown, revocation and identity supersession are terminal.
+
+Path events are supplied by the caller (`PeerManager::note_path_event`); the
+runtime does not watch OS interfaces. On the QUIC initiator side a local address
+change first attempts a validated direct migration and reports `Migrated` only
+after a peer frame arrives on the new path. The accept side cannot rebind and
+moves to recovery. `NetworkLost` suspends the path for a bounded grace period.
+Every recovery attempt checks the peer generation, so a stale task cannot
+replace a newer session. Identity is preserved and `send_with_id` lets a caller
+reuse a stable message id across a retry; an interrupted send stays ambiguous
+until acknowledged.
+
+Recovery reconnects need a current peer ticket. The manager does not invent one
+after a peer rebinds to a new address; discovery or caller ticket refresh is
+still required.
 
 ### Linux network lab (Round 16)
 
@@ -364,7 +408,9 @@ was broken. VecSpear sessions connected through public IPv4/IPv6, LAN,
 restricted NAT, symmetric-NAT-like masquerade, nested NAT, UDP filtering, loss,
 reordering and high latency. All-inbound UDP blocking failed with a typed punch
 timeout. Address renumbering and one second of temporary filtering broke a long
-exchange; there is no automatic recovery.
+exchange; there is no automatic recovery. Round 17 adds recovery to the manager
+and repeated renumber/filter scenarios to the manifest, but the two-peers lab
+binary still has no reconnect loop, so those scenarios remain a documented gap.
 
 This is Linux namespace simulation. It is not carrier CGNAT and not real-device
 field evidence. Details: `docs/linux-lab.md`.
@@ -375,8 +421,12 @@ One Quinn endpoint can carry several direct connections on one UDP socket;
 `vecspear-transport/tests/shared_endpoint.rs` proves four authenticated
 connections per endpoint. Full shared-socket punching is deferred: punch needs
 exclusive socket ownership, `Node` hands the socket to QUIC immediately, and an
-endpoint-wide path rebind would affect every connection. The manager keeps one
-socket per concurrent attempt. See ADR 0029.
+endpoint-wide path rebind would affect every connection. Round 17's Quinn
+source review confirmed that `Endpoint::rebind` updates all active connections
+and can lose those that cannot use the new address; Quinn also supports
+per-connection peer-address migration on the server side. Neither enables
+multiplexed punching. The manager keeps one socket per concurrent attempt. See
+ADR 0029.
 
 ## 6. QUIC handoff
 
@@ -486,10 +536,12 @@ or gate reason, and the raw JSONL. Never pool roles or network classes.
 
 ## 9. Next steps
 
-1. Round 17 (Phase B/C): per-ack pair adaptation and a measured comparison
-   against static ordering, with Punch V2/V3 unchanged.
-2. Turn the recorded address-change and temporary-filter failures into an
-   explicit recovery path (path events, validated rebind or typed reconnect).
+1. Per-ACK pair adaptation is implemented for Punch V2 with a loopback
+   comparison against static and Round 16 ordering (ADR 0034); V3 integration
+   and real-network evidence remain open.
+2. Typed session recovery is implemented in the manager (ADR 0033); the
+   two-peers lab binary and a successful accept-side reconnect with refreshed
+   tickets remain open.
 3. Redesign path migration for a possible shared endpoint before implementing
    socket multiplexing; prove pinhole preservation on real NATs (ADR 0029).
 4. Extend the Linux matrix to multi-peer races, repeat trials and confidence

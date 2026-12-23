@@ -36,7 +36,10 @@ use vecspear_identity::DeviceId;
 use vecspear_protocol::{Frame, Message};
 use vecspear_transport::TransportConfig;
 
-use crate::{MessageId, Node, NodeConfig, NodeError, NodeIdentity, PeerSession};
+use crate::{
+    MessageId, Node, NodeConfig, NodeError, NodeIdentity, PathPolicy, PeerSession, ReconnectPolicy,
+};
+use vecspear_transport::{CloseReason, PathDiagnostics, PathEvent, PathFailureKind, PathState};
 
 /// Default maximum number of registered peers.
 pub const DEFAULT_MAX_PEERS: usize = 8;
@@ -197,6 +200,72 @@ impl PeerRegistration {
     }
 }
 
+/// Default bounded recovery attempts after an unexpected session loss.
+pub const DEFAULT_RECOVERY_ATTEMPTS: u32 = 3;
+/// Hard maximum recovery attempts after an unexpected session loss.
+pub const MAX_RECOVERY_ATTEMPTS: u32 = 5;
+/// Default grace period for a suspended path before recovery starts.
+pub const DEFAULT_RECOVERY_GRACE: Duration = Duration::from_secs(2);
+/// Hard maximum grace period for a suspended path.
+pub const MAX_RECOVERY_GRACE: Duration = Duration::from_secs(30);
+
+/// Bounded recovery policy for one managed peer.
+///
+/// Recovery is only started for transient causes. Cancellation, removal,
+/// shutdown, revocation, identity supersession and an explicit peer close are
+/// terminal and never reconnect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecoveryConfig {
+    /// Whether an unexpected session loss starts recovery.
+    pub enabled: bool,
+    /// Attempt and backoff bounds, reused from the runtime reconnect policy.
+    pub policy: ReconnectPolicy,
+    /// How long a suspended path may stay unvalidated before recovery starts.
+    pub grace: Duration,
+    /// Validation deadline for a direct path migration attempt.
+    pub path_validation_timeout: Duration,
+}
+
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            policy: ReconnectPolicy {
+                max_attempts: DEFAULT_RECOVERY_ATTEMPTS,
+                initial_backoff: Duration::from_millis(200),
+                max_backoff: Duration::from_secs(5),
+                multiplier: 2.0,
+            },
+            grace: DEFAULT_RECOVERY_GRACE,
+            path_validation_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+impl RecoveryConfig {
+    /// Reject unbounded or unusable recovery settings.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.policy.max_attempts == 0 || self.policy.max_attempts > MAX_RECOVERY_ATTEMPTS {
+            return Err("recovery attempts out of bounds");
+        }
+        if self.policy.initial_backoff.is_zero()
+            || self.policy.max_backoff < self.policy.initial_backoff
+        {
+            return Err("recovery backoff out of bounds");
+        }
+        if !self.policy.multiplier.is_finite() || self.policy.multiplier < 1.0 {
+            return Err("recovery multiplier out of bounds");
+        }
+        if self.grace.is_zero() || self.grace > MAX_RECOVERY_GRACE {
+            return Err("recovery grace out of bounds");
+        }
+        if self.path_validation_timeout.is_zero() {
+            return Err("path validation timeout is zero");
+        }
+        Ok(())
+    }
+}
+
 /// Connection-manager bounds and node template.
 #[derive(Debug, Clone)]
 pub struct PeerManagerConfig {
@@ -251,6 +320,8 @@ pub struct PeerManagerConfig {
     /// How long to collect the peer's racing tickets before starting paired
     /// lanes. Only used by coordinated bidirectional racing.
     pub race_collect_timeout: Duration,
+    /// Bounded recovery after an unexpected session loss or path failure.
+    pub recovery: RecoveryConfig,
     /// Optional shared ticket replay cache for every attempt.
     ///
     /// Concurrent racing lanes may hold several in-flight entries for one
@@ -287,6 +358,7 @@ impl Default for PeerManagerConfig {
             race_families: false,
             max_race_lanes: DEFAULT_RACE_LANES,
             race_collect_timeout: Duration::from_millis(500),
+            recovery: RecoveryConfig::default(),
             replay: None,
             pair_scheduler: None,
         }
@@ -340,6 +412,7 @@ impl PeerManagerConfig {
         {
             return Err("race collect timeout out of bounds");
         }
+        self.recovery.validate()?;
         self.strategy.validate()?;
         self.candidate_policy
             .validate()
@@ -458,6 +531,12 @@ pub enum PeerState {
         /// Next attempt number, 1-based.
         attempt: u8,
     },
+    /// Recovering a lost session with bounded direct reconnects or path
+    /// migration.
+    Recovering {
+        /// Recovery attempt number, 1-based.
+        attempt: u8,
+    },
     /// Terminal typed failure.
     Failed {
         /// Coarse class.
@@ -488,6 +567,7 @@ impl PeerState {
             Self::Racing { .. } => "racing",
             Self::Connected { .. } => "connected",
             Self::Reconnecting { .. } => "reconnecting",
+            Self::Recovering { .. } => "recovering",
             Self::Failed { .. } => "failed",
             Self::Cancelled => "cancelled",
             Self::Closed => "closed",
@@ -561,6 +641,54 @@ pub enum PeerEvent {
         /// Delay.
         delay_ms: u64,
     },
+    /// Bounded recovery started after an unexpected session loss.
+    RecoveryStarted {
+        /// First recovery attempt.
+        attempt: u8,
+        /// Cause class.
+        class: FailureClass,
+    },
+    /// One recovery attempt began.
+    RecoveryAttempt {
+        /// Recovery attempt number.
+        attempt: u8,
+        /// Family attempted.
+        family: AddressFamily,
+    },
+    /// Recovery established a fresh authenticated session.
+    RecoveryFinished {
+        /// Attempt that succeeded.
+        attempt: u8,
+        /// Selected family.
+        family: AddressFamily,
+    },
+    /// One recovery attempt failed.
+    RecoveryFailed {
+        /// Recovery attempt number.
+        attempt: u8,
+        /// Failure class.
+        class: FailureClass,
+    },
+    /// Recovery stopped without a replacement session.
+    RecoveryAbandoned {
+        /// Last failure class.
+        class: FailureClass,
+    },
+    /// A path event was recorded.
+    PathChanged {
+        /// Resulting path state.
+        state: PathState,
+    },
+    /// A direct path migration validated the existing connection.
+    PathMigrated {
+        /// Migration attempt.
+        attempt: u32,
+    },
+    /// A direct path migration failed.
+    PathRecoveryFailed {
+        /// Classified reason.
+        reason: PathFailureKind,
+    },
     /// Racing lanes started for one attempt.
     RaceStarted {
         /// Attempt number.
@@ -631,6 +759,19 @@ pub struct PeerCountersSnapshot {
     pub cancellations: u64,
     /// Retry rounds.
     pub reconnects: u64,
+    /// Recovery rounds started after an unexpected session loss.
+    pub recoveries: u64,
+    /// Recovery rounds that established a session.
+    pub recovery_successes: u64,
+    /// Recovery rounds that ended without a session.
+    pub recovery_failures: u64,
+    /// Completed recovery work discarded because a newer generation owned the
+    /// peer.
+    pub stale_recoveries: u64,
+    /// Successful direct path migrations.
+    pub path_migrations: u64,
+    /// Failed direct path migrations.
+    pub path_migration_failures: u64,
     /// Attempt latency.
     pub latency: LatencySummary,
 }
@@ -705,6 +846,12 @@ pub struct ManagerAggregateSnapshot {
     pub fallbacks: u64,
     /// Cancellations.
     pub cancellations: u64,
+    /// Recovery rounds started.
+    pub recoveries: u64,
+    /// Recovery rounds that established a session.
+    pub recovery_successes: u64,
+    /// Recovery rounds that ended without a session.
+    pub recovery_failures: u64,
     /// Attempt latency.
     pub latency: LatencySummary,
 }
@@ -742,6 +889,12 @@ struct PeerCounters {
     ipv4_fallbacks: u64,
     cancellations: u64,
     reconnects: u64,
+    recoveries: u64,
+    recovery_successes: u64,
+    recovery_failures: u64,
+    stale_recoveries: u64,
+    path_migrations: u64,
+    path_migration_failures: u64,
     latency: LatencyWindow,
 }
 
@@ -758,6 +911,12 @@ impl PeerCounters {
             ipv4_fallbacks: 0,
             cancellations: 0,
             reconnects: 0,
+            recoveries: 0,
+            recovery_successes: 0,
+            recovery_failures: 0,
+            stale_recoveries: 0,
+            path_migrations: 0,
+            path_migration_failures: 0,
             latency: LatencyWindow::new(latency_samples),
         }
     }
@@ -774,6 +933,12 @@ impl PeerCounters {
             ipv4_fallbacks: self.ipv4_fallbacks,
             cancellations: self.cancellations,
             reconnects: self.reconnects,
+            recoveries: self.recoveries,
+            recovery_successes: self.recovery_successes,
+            recovery_failures: self.recovery_failures,
+            stale_recoveries: self.stale_recoveries,
+            path_migrations: self.path_migrations,
+            path_migration_failures: self.path_migration_failures,
             latency: self.latency.summary(),
         }
     }
@@ -847,6 +1012,9 @@ struct Aggregate {
     failures: u64,
     fallbacks: u64,
     cancellations: u64,
+    recoveries: u64,
+    recovery_successes: u64,
+    recovery_failures: u64,
     latency: LatencyWindow,
 }
 
@@ -860,6 +1028,9 @@ impl Aggregate {
             failures: 0,
             fallbacks: 0,
             cancellations: 0,
+            recoveries: 0,
+            recovery_successes: 0,
+            recovery_failures: 0,
             latency: LatencyWindow::new(latency_samples),
         }
     }
@@ -873,6 +1044,9 @@ impl Aggregate {
             failures: self.failures,
             fallbacks: self.fallbacks,
             cancellations: self.cancellations,
+            recoveries: self.recoveries,
+            recovery_successes: self.recovery_successes,
+            recovery_failures: self.recovery_failures,
             latency: self.latency.summary(),
         }
     }
@@ -1021,6 +1195,7 @@ impl PeerManager {
                         | PeerState::Racing { .. }
                         | PeerState::Connected { .. }
                         | PeerState::Reconnecting { .. }
+                        | PeerState::Recovering { .. }
                 )
             {
                 return Err(PeerManagerError::AlreadyActive {
@@ -1053,6 +1228,7 @@ impl PeerManager {
             Arc::clone(&slot),
             cancel_rx,
             generation,
+            None,
         ));
         slot.lock().task = Some(task);
         Ok(())
@@ -1103,12 +1279,36 @@ impl PeerManager {
         peer_id: DeviceId,
         payload: &[u8],
     ) -> Result<MessageId, PeerManagerError> {
+        self.send_inner(peer_id, None, payload).await
+    }
+
+    /// Send one message with a caller-chosen stable id.
+    ///
+    /// The receiver's bounded dedup window can then suppress a resend after a
+    /// reconnect. This is not a delivery acknowledgement: an interrupted send
+    /// stays ambiguous until the peer acknowledges the id.
+    pub async fn send_with_id(
+        &self,
+        peer_id: DeviceId,
+        id: MessageId,
+        payload: &[u8],
+    ) -> Result<MessageId, PeerManagerError> {
+        self.send_inner(peer_id, Some(id), payload).await
+    }
+
+    async fn send_inner(
+        &self,
+        peer_id: DeviceId,
+        id: Option<MessageId>,
+        payload: &[u8],
+    ) -> Result<MessageId, PeerManagerError> {
         self.check_payload(payload.len())?;
         let (reply, response) = oneshot::channel();
         self.command(
             peer_id,
             PeerCommand::Send {
                 payload: payload.to_vec(),
+                id,
                 reply,
             },
         )
@@ -1175,6 +1375,43 @@ impl PeerManager {
         }
     }
 
+    /// Feed an externally detected path change into a connected peer.
+    ///
+    /// The runtime does not watch OS interfaces. A platform adapter or the
+    /// application supplies events. On a local address change this tries a
+    /// validated direct migration when this QUIC side can migrate; otherwise it
+    /// records the change and starts bounded recovery. A suspended path gets a
+    /// bounded grace period before recovery. Illegal transitions are typed and
+    /// change nothing.
+    pub async fn note_path_event(
+        &self,
+        peer_id: DeviceId,
+        event: PathEvent,
+    ) -> Result<PathDiagnostics, PeerManagerError> {
+        let (reply, response) = oneshot::channel();
+        self.command(peer_id, PeerCommand::PathEvent { event, reply })
+            .await?;
+        match timeout(self.inner.config.command_timeout, response).await {
+            Ok(reply) => reply.map_err(|_| PeerManagerError::ActorGone)?,
+            Err(_) => Err(PeerManagerError::CommandTimeout),
+        }
+    }
+
+    /// Ask a connected peer to abandon its session and start bounded recovery.
+    ///
+    /// Repeated requests while recovery already runs return
+    /// [`PeerManagerError::NotConnected`]. Cancellation, removal and shutdown
+    /// still win over recovery.
+    pub async fn recover(&self, peer_id: DeviceId) -> Result<(), PeerManagerError> {
+        let (reply, response) = oneshot::channel();
+        self.command(peer_id, PeerCommand::Recover { reply })
+            .await?;
+        match timeout(self.inner.config.command_timeout, response).await {
+            Ok(reply) => reply.map_err(|_| PeerManagerError::ActorGone)?,
+            Err(_) => Err(PeerManagerError::CommandTimeout),
+        }
+    }
+
     /// Per-peer snapshot.
     pub fn peer_snapshot(&self, peer_id: DeviceId) -> Option<PeerSnapshot> {
         let slot = self.lock_peers().get(&peer_id).cloned()?;
@@ -1198,6 +1435,7 @@ impl PeerManager {
                     PeerState::Connecting { .. }
                         | PeerState::Racing { .. }
                         | PeerState::Reconnecting { .. }
+                        | PeerState::Recovering { .. }
                 )
             })
             .count();
@@ -1359,6 +1597,8 @@ impl Drop for PeerManager {
 enum PeerCommand {
     Send {
         payload: Vec<u8>,
+        /// Caller-chosen stable id for deduplication after a reconnect.
+        id: Option<MessageId>,
         reply: oneshot::Sender<Result<MessageId, PeerManagerError>>,
     },
     Recv {
@@ -1372,6 +1612,13 @@ enum PeerCommand {
         code: u16,
         reason: String,
         reply: oneshot::Sender<()>,
+    },
+    PathEvent {
+        event: PathEvent,
+        reply: oneshot::Sender<Result<PathDiagnostics, PeerManagerError>>,
+    },
+    Recover {
+        reply: oneshot::Sender<Result<(), PeerManagerError>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -1448,13 +1695,15 @@ fn record_attempt_started(
     if runtime.generation != generation
         || !matches!(
             runtime.state,
-            PeerState::Connecting { .. } | PeerState::Racing { .. }
+            PeerState::Connecting { .. } | PeerState::Racing { .. } | PeerState::Recovering { .. }
         )
     {
         return false;
     }
+    let recovering = matches!(runtime.state, PeerState::Recovering { .. });
     runtime.state = match racing_lanes {
         Some(lanes) => PeerState::Racing { attempt, lanes },
+        None if recovering => PeerState::Recovering { attempt },
         None => PeerState::Connecting { attempt, family },
     };
     runtime.counters.attempts = runtime.counters.attempts.saturating_add(1);
@@ -1496,6 +1745,13 @@ fn record_attempt_started(
         inner.now_ms(),
         PeerEvent::AttemptStarted { attempt, family },
     );
+    if recovering {
+        slot.push_event(
+            &mut runtime,
+            inner.now_ms(),
+            PeerEvent::RecoveryAttempt { attempt, family },
+        );
+    }
     let mut aggregate = inner.aggregate();
     aggregate.attempts = aggregate.attempts.saturating_add(1);
     true
@@ -2384,11 +2640,18 @@ async fn race_lane(
     }
 }
 
+/// Bounded recovery round parameters.
+#[derive(Debug, Clone, Copy)]
+struct RecoveryRun {
+    policy: ReconnectPolicy,
+}
+
 async fn run_peer(
     inner: Arc<PeerManagerInner>,
     slot: Arc<PeerSlot>,
     mut cancel: oneshot::Receiver<()>,
     generation: u64,
+    recovery: Option<RecoveryRun>,
 ) {
     let mut peer_race_tickets = slot
         .peer_race_tickets
@@ -2396,6 +2659,10 @@ async fn run_peer(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     let mut attempt = 0u8;
+    let max_attempts = recovery.map_or(u32::from(inner.config.max_attempts_per_peer), |run| {
+        run.policy.max_attempts.min(u32::from(u8::MAX))
+    });
+    let mut last_class = FailureClass::Timeout;
     loop {
         attempt = attempt.saturating_add(1);
         let strategy = strategy_for(&inner, &slot);
@@ -2426,8 +2693,11 @@ async fn run_peer(
                 match outcome {
                     RaceOutcome::Won | RaceOutcome::Stale => return,
                     RaceOutcome::Failed => {
-                        set_failed(&slot, FailureClass::Timeout, generation);
-                        return;
+                        last_class = FailureClass::Timeout;
+                        if recovery.is_none() {
+                            set_failed(&slot, FailureClass::Timeout, generation);
+                            return;
+                        }
                     }
                 }
             }
@@ -2492,6 +2762,7 @@ async fn run_peer(
                     Ok(node) => node,
                     Err(error) => {
                         drop(permit);
+                        last_class = error.failure_class();
                         record_attempt_finished(
                             &inner,
                             &slot,
@@ -2547,6 +2818,7 @@ async fn run_peer(
                         return;
                     }
                     Ok(Err(error)) => {
+                        last_class = error.failure_class();
                         record_attempt_finished(
                             &inner,
                             &slot,
@@ -2557,6 +2829,7 @@ async fn run_peer(
                         );
                     }
                     Err(_) => {
+                        last_class = FailureClass::Timeout;
                         record_attempt_finished(
                             &inner,
                             &slot,
@@ -2569,35 +2842,61 @@ async fn run_peer(
                 }
             }
         }
-        if attempt >= inner.config.max_attempts_per_peer {
-            set_failed(&slot, FailureClass::Timeout, generation);
+        if u32::from(attempt) >= max_attempts {
+            match recovery {
+                Some(_) => {
+                    let mut runtime = slot.lock();
+                    if runtime.generation == generation {
+                        runtime.counters.recovery_failures =
+                            runtime.counters.recovery_failures.saturating_add(1);
+                        runtime.state = PeerState::Failed { class: last_class };
+                        slot.push_event(
+                            &mut runtime,
+                            inner.now_ms(),
+                            PeerEvent::RecoveryAbandoned { class: last_class },
+                        );
+                        let mut aggregate = inner.aggregate();
+                        aggregate.recovery_failures = aggregate.recovery_failures.saturating_add(1);
+                    }
+                }
+                None => set_failed(&slot, FailureClass::Timeout, generation),
+            }
             return;
         }
-        {
+        let delay = {
             let mut runtime = slot.lock();
-            runtime.state = PeerState::Reconnecting {
-                attempt: attempt.saturating_add(1),
-            };
+            if runtime.generation != generation {
+                return;
+            }
+            if recovery.is_some() {
+                runtime.state = PeerState::Recovering {
+                    attempt: attempt.saturating_add(1),
+                };
+            } else {
+                runtime.state = PeerState::Reconnecting {
+                    attempt: attempt.saturating_add(1),
+                };
+            }
             runtime.counters.reconnects = runtime.counters.reconnects.saturating_add(1);
+            let delay = recovery.map_or(inner.config.retry_backoff, |run| {
+                run.policy.backoff(u32::from(attempt.saturating_sub(1)))
+            });
             slot.push_event(
                 &mut runtime,
                 inner.now_ms(),
                 PeerEvent::ReconnectScheduled {
                     attempt: attempt.saturating_add(1),
-                    delay_ms: inner
-                        .config
-                        .retry_backoff
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64,
+                    delay_ms: delay.as_millis().min(u128::from(u64::MAX)) as u64,
                 },
             );
-        }
+            delay
+        };
         tokio::select! {
             _ = &mut cancel => {
                 record_cancelled(&inner, &slot, generation);
                 return;
             }
-            _ = tokio::time::sleep(inner.config.retry_backoff) => {}
+            _ = tokio::time::sleep(delay) => {}
         }
     }
 }
@@ -2611,12 +2910,23 @@ fn establish_session(
 ) -> bool {
     let (command_tx, command_rx) = mpsc::channel(inner.config.command_capacity);
     let mut runtime = slot.lock();
+    let recovery_attempt = if runtime.generation == generation {
+        match runtime.state {
+            PeerState::Recovering { attempt } => Some(attempt),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let current = runtime.generation == generation
         && matches!(
             runtime.state,
-            PeerState::Connecting { .. } | PeerState::Racing { .. }
+            PeerState::Connecting { .. } | PeerState::Racing { .. } | PeerState::Recovering { .. }
         );
     if !current {
+        if recovery_attempt.is_some() || matches!(runtime.state, PeerState::Recovering { .. }) {
+            runtime.counters.stale_recoveries = runtime.counters.stale_recoveries.saturating_add(1);
+        }
         slot.push_event(
             &mut runtime,
             inner.now_ms(),
@@ -2644,17 +2954,29 @@ fn establish_session(
         inner.now_ms(),
         PeerEvent::SessionEstablished { family },
     );
+    if let Some(attempt) = recovery_attempt {
+        runtime.counters.recovery_successes = runtime.counters.recovery_successes.saturating_add(1);
+        slot.push_event(
+            &mut runtime,
+            inner.now_ms(),
+            PeerEvent::RecoveryFinished { attempt, family },
+        );
+    }
     let actor = tokio::spawn(session_actor(
         Arc::clone(inner),
         Arc::clone(slot),
         session,
         command_rx,
+        generation,
     ));
     runtime.actor = Some(actor);
     drop(runtime);
     {
         let mut aggregate = inner.aggregate();
         aggregate.successes = aggregate.successes.saturating_add(1);
+        if recovery_attempt.is_some() {
+            aggregate.recovery_successes = aggregate.recovery_successes.saturating_add(1);
+        }
     }
     true
 }
@@ -2664,9 +2986,12 @@ async fn session_actor(
     slot: Arc<PeerSlot>,
     session: PeerSession,
     mut commands: mpsc::Receiver<PeerCommand>,
+    generation: u64,
 ) {
     let mut session = Some(session);
     let mut failure: Option<FailureClass> = None;
+    let mut forced: Option<FailureClass> = None;
+    let mut lost_deadline: Option<Instant> = None;
     let command_timeout = inner.config.command_timeout;
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2675,18 +3000,28 @@ async fn session_actor(
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    PeerCommand::Send { payload, reply } => {
+                    PeerCommand::Send { payload, id, reply } => {
                         let Some(live) = session.as_mut() else {
                             let _ = reply.send(Err(PeerManagerError::ActorGone));
                             continue;
                         };
-                        let result = match timeout(command_timeout, live.send_message(&payload)).await {
-                            Ok(Ok(id)) => Ok(id),
-                            Ok(Err(error)) => {
-                                failure = Some(error.failure_class());
-                                Err(PeerManagerError::Node(error))
-                            }
-                            Err(_) => Err(PeerManagerError::CommandTimeout),
+                        let result = match id {
+                            Some(id) => match timeout(command_timeout, live.send_message_with_id(id, &payload)).await {
+                                Ok(Ok(())) => Ok(id),
+                                Ok(Err(error)) => {
+                                    failure = Some(error.failure_class());
+                                    Err(PeerManagerError::Node(error))
+                                }
+                                Err(_) => Err(PeerManagerError::CommandTimeout),
+                            },
+                            None => match timeout(command_timeout, live.send_message(&payload)).await {
+                                Ok(Ok(id)) => Ok(id),
+                                Ok(Err(error)) => {
+                                    failure = Some(error.failure_class());
+                                    Err(PeerManagerError::Node(error))
+                                }
+                                Err(_) => Err(PeerManagerError::CommandTimeout),
+                            },
                         };
                         let closed = live.is_closed();
                         if result.is_ok() {
@@ -2749,15 +3084,125 @@ async fn session_actor(
                         let _ = reply.send(());
                         break;
                     }
+                    PeerCommand::Recover { reply } => {
+                        let _ = reply.send(Ok(()));
+                        forced = Some(FailureClass::Unreachable);
+                        break;
+                    }
+                    PeerCommand::PathEvent { event, reply } => {
+                        let Some(live) = session.as_mut() else {
+                            let _ = reply.send(Err(PeerManagerError::ActorGone));
+                            continue;
+                        };
+                        let local = match event {
+                            PathEvent::LocalAddressChanged { local } => Some(local),
+                            _ => None,
+                        };
+                        let diagnostics = match live.note_path_event(event) {
+                            Ok(diagnostics) => diagnostics,
+                            Err(error) => {
+                                let _ = reply.send(Err(PeerManagerError::Node(error)));
+                                continue;
+                            }
+                        };
+                        {
+                            let mut runtime = slot.lock();
+                            slot.push_event(
+                                &mut runtime,
+                                inner.now_ms(),
+                                PeerEvent::PathChanged {
+                                    state: diagnostics.state,
+                                },
+                            );
+                        }
+                        match diagnostics.state {
+                            PathState::ReconnectRequired => {
+                                let _ = reply.send(Ok(diagnostics));
+                                forced = Some(FailureClass::Unreachable);
+                                break;
+                            }
+                            PathState::Suspended => {
+                                lost_deadline = Some(Instant::now() + inner.config.recovery.grace);
+                                let _ = reply.send(Ok(diagnostics));
+                            }
+                            PathState::Suspect => {
+                                lost_deadline = None;
+                                let Some(local) = local else {
+                                    let _ = reply.send(Ok(diagnostics));
+                                    continue;
+                                };
+                                if !live.can_migrate() {
+                                    // The accept side cannot rebind its QUIC endpoint. A fresh
+                                    // inbound session is the only direct recovery.
+                                    let _ = reply.send(Ok(diagnostics));
+                                    forced = Some(FailureClass::Unreachable);
+                                    break;
+                                }
+                                let policy = PathPolicy {
+                                    max_attempts: 1,
+                                    validation_timeout: inner.config.recovery.path_validation_timeout,
+                                };
+                                match live.migrate_local_addr(local, policy).await {
+                                    Ok(report) => {
+                                        {
+                                            let mut runtime = slot.lock();
+                                            runtime.counters.path_migrations =
+                                                runtime.counters.path_migrations.saturating_add(1);
+                                            slot.push_event(
+                                                &mut runtime,
+                                                inner.now_ms(),
+                                                PeerEvent::PathMigrated {
+                                                    attempt: report.attempts,
+                                                },
+                                            );
+                                        }
+                                        let _ = reply.send(Ok(report.diagnostics));
+                                    }
+                                    Err(error) => {
+                                        let reason = path_failure_of(&error);
+                                        {
+                                            let mut runtime = slot.lock();
+                                            runtime.counters.path_migration_failures = runtime
+                                                .counters
+                                                .path_migration_failures
+                                                .saturating_add(1);
+                                            if let Some(reason) = reason {
+                                                slot.push_event(
+                                                    &mut runtime,
+                                                    inner.now_ms(),
+                                                    PeerEvent::PathRecoveryFailed { reason },
+                                                );
+                                            }
+                                        }
+                                        forced = Some(error.failure_class());
+                                        let _ = reply.send(Err(PeerManagerError::Node(error)));
+                                        break;
+                                    }
+                                }
+                            }
+                            PathState::Direct | PathState::Migrated => {
+                                lost_deadline = None;
+                                let _ = reply.send(Ok(diagnostics));
+                            }
+                            PathState::Migrating | PathState::Closed => {
+                                let _ = reply.send(Ok(diagnostics));
+                            }
+                        }
+                    }
                 }
             }
             _ = ticker.tick() => {
                 if session.as_ref().is_none_or(PeerSession::is_closed) {
                     break;
                 }
+                if lost_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    forced = Some(FailureClass::Timeout);
+                    break;
+                }
             }
         }
     }
+    let close_reason = session.as_ref().and_then(PeerSession::close_reason);
     if let Some(live) = session.take() {
         let _ = timeout(
             Duration::from_secs(1),
@@ -2765,17 +3210,115 @@ async fn session_actor(
         )
         .await;
     }
-    let mut runtime = slot.lock();
-    if !matches!(runtime.state, PeerState::Cancelled | PeerState::Removed) {
-        runtime.state = match failure {
-            Some(class) => PeerState::Failed { class },
-            None => PeerState::Closed,
-        };
+    let class = failure
+        .or(forced)
+        .or_else(|| close_reason.as_ref().and_then(recovery_class));
+    {
+        let mut runtime = slot.lock();
+        runtime.command = None;
+        slot.push_event(
+            &mut runtime,
+            inner.now_ms(),
+            PeerEvent::SessionClosed { class },
+        );
     }
-    runtime.command = None;
-    slot.push_event(
-        &mut runtime,
-        inner.now_ms(),
-        PeerEvent::SessionClosed { class: failure },
-    );
+    let recovered = match class {
+        Some(class) if recovery_allowed(class) => begin_recovery(&inner, &slot, generation, class),
+        _ => false,
+    };
+    if !recovered {
+        let mut runtime = slot.lock();
+        if !matches!(runtime.state, PeerState::Cancelled | PeerState::Removed) {
+            runtime.state = match class {
+                Some(class) => PeerState::Failed { class },
+                None => PeerState::Closed,
+            };
+        }
+    }
+}
+
+/// Classify an observed QUIC close for recovery.
+///
+/// Only transport loss and a failed path migration are transient. An explicit
+/// peer close, revocation, identity supersession and a local close are terminal.
+fn recovery_class(reason: &CloseReason) -> Option<FailureClass> {
+    match reason {
+        CloseReason::TimedOut | CloseReason::Transport => Some(FailureClass::Unreachable),
+        CloseReason::Peer { code, .. } if *code == u64::from(crate::PATH_MIGRATION_CLOSE_CODE) => {
+            Some(FailureClass::Unreachable)
+        }
+        CloseReason::Peer { .. } | CloseReason::Local => None,
+    }
+}
+
+fn recovery_allowed(class: FailureClass) -> bool {
+    matches!(
+        class,
+        FailureClass::Timeout
+            | FailureClass::Unreachable
+            | FailureClass::NatRestriction
+            | FailureClass::Resource
+            | FailureClass::Other
+    )
+}
+
+fn path_failure_of(error: &NodeError) -> Option<PathFailureKind> {
+    match error {
+        NodeError::PathMigrationFailed { reason, .. } => Some(*reason),
+        _ => None,
+    }
+}
+
+/// Claim the peer generation and spawn one bounded recovery round.
+fn begin_recovery(
+    inner: &Arc<PeerManagerInner>,
+    slot: &Arc<PeerSlot>,
+    generation: u64,
+    class: FailureClass,
+) -> bool {
+    if !inner.config.recovery.enabled || inner.shutting_down.load(Ordering::Acquire) {
+        return false;
+    }
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let recovery_generation = {
+        let mut runtime = slot.lock();
+        if runtime.generation != generation
+            || runtime.state.is_terminal()
+            || matches!(runtime.state, PeerState::Cancelled | PeerState::Removed)
+        {
+            return false;
+        }
+        runtime.generation = runtime.generation.wrapping_add(1);
+        let next = runtime.generation;
+        runtime.cancel = Some(cancel_tx);
+        runtime.state = PeerState::Recovering { attempt: 1 };
+        runtime.actor = None;
+        runtime.counters.recoveries = runtime.counters.recoveries.saturating_add(1);
+        slot.push_event(
+            &mut runtime,
+            inner.now_ms(),
+            PeerEvent::RecoveryStarted { attempt: 1, class },
+        );
+        let mut aggregate = inner.aggregate();
+        aggregate.recoveries = aggregate.recoveries.saturating_add(1);
+        next
+    };
+    let task = tokio::spawn(run_peer(
+        Arc::clone(inner),
+        Arc::clone(slot),
+        cancel_rx,
+        recovery_generation,
+        Some(RecoveryRun {
+            policy: inner.config.recovery.policy,
+        }),
+    ));
+    let mut runtime = slot.lock();
+    if runtime.generation == recovery_generation && !runtime.state.is_terminal() {
+        runtime.task = Some(task);
+        true
+    } else {
+        drop(runtime);
+        task.abort();
+        false
+    }
 }

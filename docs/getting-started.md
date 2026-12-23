@@ -58,7 +58,7 @@ loopback-only; pairing is bounded by the punch and transport timeouts, and
 | `ticket_errors` | Typed ticket and policy failures. |
 | `punch_wire` | Punch V2 vs V3 and the mixed pair with no fallback. |
 | `path_migration` | Initiator socket rebind, validated path, stable-id send and acknowledgement. |
-| `peer_manager` | Four concurrent peer sessions on one shared device identity, per-peer state and an aggregate snapshot. |
+| `peer_manager` | Four concurrent peer sessions on one shared device identity, per-peer state, an aggregate snapshot, then a typed recovery request and cancellation. |
 | `bidirectional_race` | Lane-tagged ticket exchange, dial-side selection, accept-side adoption and one message. |
 
 ```powershell
@@ -82,7 +82,11 @@ Connectivity-only examples (no runtime node):
 cargo run -p vecspear-connectivity --example nat_profile
 cargo run -p vecspear-connectivity --example connectivity_snapshot
 cargo run -p vecspear-connectivity --example adaptive_scheduling
+cargo run -p vecspear-connectivity --release --example per_ack_punch
 ```
+
+`per_ack_punch` compares static, Round 16 and per-ACK probe scheduling against a
+delayed-ACK responder on loopback. It is a scheduling model, not a NAT result.
 
 `nat_profile` runs discovery against local STUN responders, prints typed
 mapping/filtering states and a cached second run, classifies a dead server, and

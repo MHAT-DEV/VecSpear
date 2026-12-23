@@ -55,6 +55,7 @@ use vecspear_identity::{DevicePublicKey, SignatureBytes, SIGNATURE_LEN};
 
 use crate::candidate::fit_target_family;
 use crate::is_oversized_datagram_error;
+use crate::schedule::{AttemptScheduler, PairScheduler};
 use crate::ticket::VerifiedTicket;
 
 /// Magic prefix of a punch v2 datagram.
@@ -163,6 +164,8 @@ const ACK_DRAIN_INTERVALS: u32 = 3;
 /// Each entry also records the highest probe sequence this side answered to
 /// that source, so a `DONE` cannot borrow another source's sequence.
 const MAX_PROBE_SOURCES: usize = 8;
+/// Extra probes per round allowed for targets that showed evidence.
+const MAX_EXTRA_PROBES_PER_ROUND: usize = 4;
 /// Upper bound on a punch timeout.
 ///
 /// Bounds `Instant + Duration` and `probe_interval * ACK_DRAIN_INTERVALS` so
@@ -526,12 +529,39 @@ pub async fn punch(
     cookie: [u8; COOKIE_LEN],
     config: &PunchConfig,
 ) -> Result<PunchResult, PunchError> {
+    punch_with_scheduler(socket, peer_candidates, cookie, config, None).await
+}
+
+/// Hole-punch with an optional bounded per-attempt scheduler.
+///
+/// Identical wire protocol and completion evidence as [`punch`]. When a
+/// [`PairScheduler`] is supplied, its prior evidence seeds the target order and
+/// real ACKs, valid probes and unanswered rounds adapt the order and probe
+/// allowance inside this one attempt. Adaptation never adds a target, changes a
+/// packet or authenticates a peer. The scheduler's capacity and TTL bound the
+/// long-lived evidence; this attempt is additionally bounded by
+/// [`crate::schedule::MAX_ATTEMPT_TARGETS`], a per-target probe cap and a fixed
+/// update budget.
+pub async fn punch_with_scheduler(
+    socket: &UdpSocket,
+    peer_candidates: &[SocketAddr],
+    cookie: [u8; COOKIE_LEN],
+    config: &PunchConfig,
+    scheduler: Option<&PairScheduler>,
+) -> Result<PunchResult, PunchError> {
     config.validate()?;
     let local_ip = socket.local_addr().ok().map(|addr| addr.ip());
     let targets = normalize_targets(peer_candidates, local_ip);
     if targets.is_empty() {
         return Err(PunchError::NoCandidates);
     }
+    let adapt = scheduler.map(|scheduler| {
+        scheduler.begin_attempt(
+            &targets,
+            config.max_probes_per_candidate,
+            std::time::Instant::now(),
+        )
+    });
     let run = PunchRun {
         socket,
         config,
@@ -545,6 +575,7 @@ pub async fn punch(
         next_done_at: None,
         completed_at: Instant::now(),
         probe_sources: Vec::new(),
+        adapt,
     };
     run.run().await
 }
@@ -651,6 +682,8 @@ struct PunchRun<'a> {
     /// Sources that sent a valid probe, with the highest sequence answered to
     /// each; `DONE` must match one of them.
     probe_sources: Vec<ProbeSource>,
+    /// Bounded per-attempt evidence view, when adaptive scheduling is enabled.
+    adapt: Option<AttemptScheduler<'a>>,
 }
 
 /// What processing one datagram did.
@@ -677,37 +710,39 @@ impl PunchRun<'_> {
             if self.winner.is_none() {
                 let mut sent_this_round = 0u32;
                 let mut last_send_error = None;
-                for index in 0..self.targets.len() {
-                    if self.sent_per_target[index] >= self.config.max_probes_per_candidate {
+                let order: Vec<usize> = match &self.adapt {
+                    Some(adapt) => adapt.order(),
+                    None => (0..self.targets.len()).collect(),
+                };
+                for index in order {
+                    if self
+                        .adapt
+                        .as_ref()
+                        .is_some_and(|adapt| adapt.remaining(index) == 0)
+                    {
                         continue;
                     }
-                    let Some(seq) = self.counters.probes_sent.checked_add(1) else {
-                        return Err(PunchError::BadConfig);
-                    };
-                    let probe = PunchPacket {
-                        kind: KIND_PROBE,
-                        sender_inv: self.inv,
-                        peer_inv: [0u8; INVOCATION_LEN],
-                        seq,
-                    };
-                    match self
-                        .socket
-                        .send_to(&probe.encode(&self.cookie), self.targets[index])
-                        .await
-                    {
-                        Ok(_) => {
-                            self.sent_per_target[index] =
-                                self.sent_per_target[index].saturating_add(1);
-                            self.counters.probes_sent = seq;
-                            sent_this_round = sent_this_round.saturating_add(1);
+                    match self.send_probe(index).await {
+                        Ok(Some(err)) => last_send_error = Some(err),
+                        Ok(None) => sent_this_round = sent_this_round.saturating_add(1),
+                        Err(error) => return Err(error),
+                    }
+                }
+                if self.adapt.is_some() {
+                    let promising = self
+                        .adapt
+                        .as_ref()
+                        .map(AttemptScheduler::promising)
+                        .unwrap_or_default();
+                    for index in promising.into_iter().take(MAX_EXTRA_PROBES_PER_ROUND) {
+                        match self.send_probe(index).await {
+                            Ok(Some(err)) => last_send_error = Some(err),
+                            Ok(None) => sent_this_round = sent_this_round.saturating_add(1),
+                            Err(error) => return Err(error),
                         }
-                        Err(err) => {
-                            // One unreachable candidate (for example an IPv6
-                            // address on an IPv4-only socket) must not abort
-                            // the punch.
-                            self.counters.send_errors = self.counters.send_errors.saturating_add(1);
-                            last_send_error = Some(err);
-                        }
+                    }
+                    if let Some(adapt) = &mut self.adapt {
+                        adapt.end_round();
                     }
                 }
                 if sent_this_round == 0 {
@@ -728,10 +763,13 @@ impl PunchRun<'_> {
                 break;
             }
             if self.winner.is_none()
-                && self
+                && (self
                     .sent_per_target
                     .iter()
                     .all(|sent| *sent >= self.config.max_probes_per_candidate)
+                    || self.adapt.as_ref().is_some_and(|adapt| {
+                        adapt.len() == self.targets.len() && adapt.exhausted()
+                    }))
             {
                 break;
             }
@@ -832,6 +870,45 @@ impl PunchRun<'_> {
         }
     }
 
+    /// Send one probe to `index`, respecting the static and adaptive caps.
+    ///
+    /// Returns `Ok(None)` when sent, `Ok(Some(error))` when the socket refused
+    /// this destination, and a typed error only for an impossible sequence.
+    async fn send_probe(&mut self, index: usize) -> Result<Option<std::io::Error>, PunchError> {
+        if self.sent_per_target[index] >= self.config.max_probes_per_candidate {
+            return Ok(None);
+        }
+        let Some(seq) = self.counters.probes_sent.checked_add(1) else {
+            return Err(PunchError::BadConfig);
+        };
+        let probe = PunchPacket {
+            kind: KIND_PROBE,
+            sender_inv: self.inv,
+            peer_inv: [0u8; INVOCATION_LEN],
+            seq,
+        };
+        match self
+            .socket
+            .send_to(&probe.encode(&self.cookie), self.targets[index])
+            .await
+        {
+            Ok(_) => {
+                self.sent_per_target[index] = self.sent_per_target[index].saturating_add(1);
+                self.counters.probes_sent = seq;
+                if let Some(adapt) = &mut self.adapt {
+                    adapt.record_probe(index);
+                }
+                Ok(None)
+            }
+            Err(err) => {
+                // One unreachable candidate (for example an IPv6 address on an
+                // IPv4-only socket) must not abort the punch.
+                self.counters.send_errors = self.counters.send_errors.saturating_add(1);
+                Ok(Some(err))
+            }
+        }
+    }
+
     /// Retransmit `DONE` if its interval elapsed and the drain still allows it.
     fn retransmit_done(&mut self, deadline: Instant) -> bool {
         let Some(next) = self.next_done_at else {
@@ -853,6 +930,9 @@ impl PunchRun<'_> {
             KIND_PROBE => {
                 self.counters.probes_received = self.counters.probes_received.saturating_add(1);
                 remember_source(&mut self.probe_sources, source, packet.seq);
+                if let Some(adapt) = &mut self.adapt {
+                    adapt.record_probe_seen(source);
+                }
                 let ack = PunchPacket {
                     kind: KIND_ACK,
                     sender_inv: self.inv,
@@ -875,6 +955,9 @@ impl PunchRun<'_> {
                     return Handled::Ignored;
                 }
                 self.counters.acks_received = self.counters.acks_received.saturating_add(1);
+                if let Some(adapt) = &mut self.adapt {
+                    adapt.record_ack(source);
+                }
                 if self.winner.is_none() {
                     self.winner = Some(Winner {
                         source,
@@ -1855,6 +1938,7 @@ mod tests {
             next_done_at: None,
             completed_at: Instant::now(),
             probe_sources: Vec::new(),
+            adapt: None,
         };
         let probe = |seq| PunchPacket {
             kind: KIND_PROBE,

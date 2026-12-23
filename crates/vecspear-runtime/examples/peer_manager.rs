@@ -117,6 +117,26 @@ async fn main() {
         "aggregate connectivity event ring: {}",
         snapshot.connectivity.events_retained
     );
+
+    // Recovery is explicit and typed: request it, observe the state, then
+    // cancel. A real deployment would let the bounded attempts run or feed a
+    // path event first.
+    manager.recover(peers[0]).await.expect("recover request");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let observed = loop {
+        let state = manager.peer_state(peers[0]).expect("peer state");
+        if !matches!(state, PeerState::Connected { .. }) || tokio::time::Instant::now() > deadline {
+            break state;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    println!("recovery state after request: {observed:?}");
+    manager.cancel(peers[0]).await.expect("cancel recovery");
+    println!(
+        "recovery state after cancel: {:?}",
+        manager.peer_state(peers[0])
+    );
+
     manager.shutdown().await;
     println!("manager shut down; all sessions closed");
 }

@@ -99,12 +99,13 @@ integrity.
 | Live revocation enforcement | IMPLEMENTED, TESTED | In-process registry closes matching sessions; no remote notification |
 | Reconnect with capped backoff | IMPLEMENTED, TESTED | `ReconnectPolicy`, `retry_with_backoff`, `connect_with_retry`; retryable errors only, no relay fallback |
 | Candidate-pair ordering | IMPLEMENTED, TESTED | Bounded ICE-inspired check list; heuristic only; relay disabled |
-| Network path state + validated migration | EXPERIMENTAL | Initiator-only QUIC rebind validated by a peer frame; loopback tests; no Wi-Fi/mobile evidence |
+| Network path state + validated migration | EXPERIMENTAL | Initiator-only QUIC rebind validated by a peer frame; manager recovery on failure; loopback tests; no Wi-Fi/mobile evidence |
 | Multi-peer connection manager | IMPLEMENTED, TESTED (loopback) | `PeerManager`: bounded peers, attempts and commands on one shared `NodeIdentity`; per-peer failure isolation and snapshots |
 | IPv6-first family planning | IMPLEMENTED, TESTED (loopback) | Bounded IPv6 attempt then IPv4 fallback; no claim that IPv6 is always reachable |
 | Candidate-pair racing | IMPLEMENTED, TESTED (loopback) | Opt-in dial-only family lanes, bounded and generation-safe; release loopback p50 8.1 ms vs 318.3 ms sequential with a dead IPv6 path |
 | Bidirectional racing | IMPLEMENTED, TESTED (loopback) | Lane-tagged ticket exchange; dial side selects, accept side follows; one adopted session per generation |
-| Adaptive pair scheduling | PARTIAL | Bounded expiring evidence reorders validated targets and feeds real lane outcomes; no network-time improvement measured yet |
+| Adaptive pair scheduling | IMPLEMENTED, TESTED (loopback model) | Bounded expiring evidence reorders validated targets; per-ACK adaptation cut probes 15 -> 11 and median punch time 156 ms -> 93 ms in 30 loopback trials. Punch V2 only; no NAT claim |
+| Session recovery | IMPLEMENTED, TESTED (loopback) | Typed bounded recovery after transient loss, generation-safe, cancellable, revocation-aware; successful accept-side reconnect still needs a current peer ticket |
 | Adaptive punch cadence | PARTIAL | Fresh NAT profile and bounded metrics change interval, probe cap and family order; no field benefit measured |
 | Shared device identity | IMPLEMENTED, TESTED | `NodeIdentity` shares one signer without cloning or exporting the key |
 | Stable-id resume + bounded dedup | EXPERIMENTAL | `Outbox`, `InboundDedup`; at-least-once, never exactly-once |
@@ -173,7 +174,9 @@ cargo run -p vecspear-runtime --example punch_wire
 cargo run -p vecspear-runtime --example path_migration
 cargo run -p vecspear-runtime --example peer_manager
 cargo run -p vecspear-runtime --example bidirectional_race
+cargo run -p vecspear-runtime --release --example adaptive_punch_benchmark
 cargo run -p vecspear-connectivity --example adaptive_scheduling
+cargo run -p vecspear-connectivity --release --example per_ack_punch
 cargo run -p vecspear-connectivity --example nat_profile
 cargo run -p vecspear-connectivity --example connectivity_snapshot
 cargo run -p vecspear-group --example topology_plan
@@ -219,7 +222,9 @@ and `docs/linux-lab.md`.
   until OpenMLS, and no real-device NAT/CGNAT evidence.
 - Path migration is initiator-only and validated by a peer frame. A rebind
   cannot be rolled back portably, so a failed migration closes the session and
-  requires a fresh direct connection. No Wi-Fi/mobile continuity is claimed.
+  requires a fresh direct connection. Recoveries are bounded and generation-
+  checked, but a reconnect after the peer rebinds needs a current peer ticket.
+  No Wi-Fi/mobile continuity is claimed.
 - Group-topology forwarding is unauthenticated without MLS and disabled by
   default; it is a harness, not a secure delivery path.
 
@@ -231,10 +236,11 @@ Details: `docs/security-model.md`, `docs/architecture.md`, ADRs under
 - **Phase A (Round 13)** adaptive connectivity foundation: NAT behavior
   discovery, bounded observability and a Linux simulation plan are implemented.
 - **Phase B** direct connectivity intelligence: the bounded multi-peer
-  manager, IPv6-first family plan, adaptive cadence, one-way family racing and
-  coordinated bidirectional racing are implemented and loopback/Linux-tested
-  (R2-R4); per-ack tuning remains.
-- **Phase C** network mobility: partial (manual validated migration and resume).
+  manager, IPv6-first family plan, adaptive cadence, family racing,
+  coordinated bidirectional racing and per-ACK attempt scheduling are
+  implemented and loopback/Linux-tested (R2-R4).
+- **Phase C** network mobility: partial (manual validated migration, resume and
+  typed bounded manager recovery; no OS interface watcher).
 - **Phase D** router assistance (PCP/NAT-PMP/UPnP): planned, disabled by
   default.
 - **Phase E** multi-interface and multipath: planned.

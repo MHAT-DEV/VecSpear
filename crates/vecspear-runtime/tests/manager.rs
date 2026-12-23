@@ -16,8 +16,9 @@ use vecspear_connectivity::strategy::{ProfileStatus, StrategyReason};
 use vecspear_connectivity::ticket::{unix_now, Ticket};
 use vecspear_identity::{DeviceId, DeviceKey};
 use vecspear_runtime::{
-    FailureClass, Node, NodeConfig, NodeIdentity, PeerEvent, PeerManager, PeerManagerConfig,
-    PeerManagerError, PeerMode, PeerRegistration, PeerState,
+    FailureClass, Node, NodeConfig, NodeIdentity, PathEvent, PathState, PeerEvent, PeerManager,
+    PeerManagerConfig, PeerManagerError, PeerMode, PeerRegistration, PeerState,
+    REVOCATION_CLOSE_CODE,
 };
 
 fn key(seed: u8) -> DeviceKey {
@@ -119,12 +120,81 @@ async fn wait_failed(manager: &PeerManager, peer: DeviceId) {
     });
 }
 
+async fn wait_recovering(manager: &PeerManager, peer: DeviceId) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(manager.peer_state(peer), Some(PeerState::Recovering { .. })) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "peer {peer} did not start recovering: {:?}",
+            manager.peer_snapshot(peer)
+        )
+    });
+}
+
+async fn wait_closed(manager: &PeerManager, peer: DeviceId) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                manager.peer_state(peer),
+                Some(PeerState::Closed | PeerState::Failed { .. })
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "peer {peer} did not close: {:?}",
+            manager.peer_snapshot(peer)
+        )
+    });
+}
+
 async fn accept_peer(
     manager: &PeerManager,
     seed: u8,
     bind: SocketAddr,
 ) -> (DeviceId, JoinHandle<vecspear_runtime::PeerSession>) {
     accept_peer_with_profile(manager, seed, bind, None).await
+}
+
+/// Register an accept peer whose local-ticket channel stays open after the
+/// first session, so recovery attempts can still publish tickets.
+async fn register_draining_peer(
+    manager: &PeerManager,
+    seed: u8,
+    bind: SocketAddr,
+) -> (
+    DeviceId,
+    tokio::sync::oneshot::Receiver<vecspear_runtime::PeerSession>,
+    JoinHandle<()>,
+) {
+    let remote = Node::bind(remote_config(seed, bind))
+        .await
+        .expect("remote bind");
+    let peer_id = remote.device_id();
+    let remote_ticket = remote.ticket().clone();
+    let (tickets, mut receiver) = mpsc::channel(8);
+    let (session_tx, session_rx) = tokio::sync::oneshot::channel();
+    manager
+        .register(PeerRegistration::accept(peer_id, remote_ticket).with_local_tickets(tickets))
+        .expect("register");
+    let drain = tokio::spawn(async move {
+        let first = receiver.recv().await.expect("first manager ticket");
+        let session = remote.connect(&first).await.expect("remote connect");
+        let _ = session_tx.send(session);
+        while receiver.recv().await.is_some() {}
+    });
+    (peer_id, session_rx, drain)
 }
 
 async fn accept_peer_with_profile(
@@ -1133,4 +1203,261 @@ async fn manager_types_are_send_and_sync() {
     assert_send_sync::<PeerManager>();
     assert_send_sync::<Arc<PeerManager>>();
     assert_send_sync::<PeerMode>();
+}
+
+#[tokio::test]
+async fn manager_migrates_initiator_path_after_address_change() {
+    let mut config = manager_config();
+    config.command_timeout = Duration::from_secs(5);
+    config.recovery.path_validation_timeout = Duration::from_secs(1);
+    let manager = PeerManager::new(NodeIdentity::from_key(key(120)), config).expect("manager");
+    let remote = Node::bind(remote_config(40, loopback()))
+        .await
+        .expect("remote");
+    let peer = remote.device_id();
+    let ticket = remote.ticket().clone();
+    let (sender, mut receiver) = mpsc::channel(8);
+    manager
+        .register(PeerRegistration::dial(peer, ticket).with_local_tickets(sender))
+        .expect("register");
+
+    let remote_task = tokio::spawn(async move {
+        let local = receiver.recv().await.expect("manager ticket");
+        let mut session = remote.accept(&local).await.expect("remote accept");
+        loop {
+            match session.recv_frame().await {
+                Ok(vecspear_protocol::Frame::Ping(ping)) => {
+                    if session
+                        .send_frame(&vecspear_protocol::Frame::Pong(vecspear_protocol::Pong {
+                            nonce: ping.nonce,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(vecspear_protocol::Frame::Message(message)) => {
+                    if session.send_message(&message.payload).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    manager.start(peer).await.expect("start");
+    wait_connected(&manager, peer).await;
+    let diagnostics = manager
+        .note_path_event(peer, PathEvent::LocalAddressChanged { local: loopback() })
+        .await
+        .expect("validated migration");
+    assert_eq!(diagnostics.state, PathState::Migrated);
+    assert!(diagnostics.validated);
+
+    manager.send(peer, b"after-migration").await.expect("send");
+    let frame = timeout(Duration::from_secs(2), manager.recv(peer))
+        .await
+        .expect("recv timeout")
+        .expect("recv");
+    match frame {
+        vecspear_protocol::Frame::Message(message) => {
+            assert_eq!(message.payload, b"after-migration")
+        }
+        other => panic!("unexpected frame {other:?}"),
+    }
+    let snapshot = manager.peer_snapshot(peer).expect("snapshot");
+    assert_eq!(snapshot.counters.path_migrations, 1);
+    assert!(snapshot
+        .recent_events
+        .iter()
+        .any(|record| matches!(record.event, PeerEvent::PathMigrated { .. })));
+    manager.shutdown().await;
+    remote_task.abort();
+}
+
+#[tokio::test]
+async fn forced_recovery_is_typed_and_bounded() {
+    let mut config = manager_config();
+    config.recovery.policy.max_attempts = 2;
+    config.recovery.policy.initial_backoff = Duration::from_millis(20);
+    config.recovery.policy.max_backoff = Duration::from_millis(50);
+    config.punch.timeout = Duration::from_millis(150);
+    config.attempt_timeout = Duration::from_millis(300);
+    let manager = PeerManager::new(NodeIdentity::from_key(key(121)), config).expect("manager");
+    let (peer, session_rx, drain) = register_draining_peer(&manager, 42, loopback()).await;
+    manager.start(peer).await.expect("start");
+    let _remote = timeout(Duration::from_secs(10), session_rx)
+        .await
+        .expect("join")
+        .expect("session");
+    wait_connected(&manager, peer).await;
+
+    manager.recover(peer).await.expect("recover request");
+    wait_recovering(&manager, peer).await;
+    assert!(matches!(
+        manager.recover(peer).await,
+        Err(PeerManagerError::NotConnected { .. })
+    ));
+    wait_failed(&manager, peer).await;
+    let snapshot = manager.peer_snapshot(peer).expect("snapshot");
+    assert_eq!(snapshot.counters.recoveries, 1);
+    assert_eq!(snapshot.counters.recovery_failures, 1);
+    assert!(snapshot
+        .recent_events
+        .iter()
+        .any(|record| matches!(record.event, PeerEvent::RecoveryStarted { .. })));
+    assert!(snapshot
+        .recent_events
+        .iter()
+        .any(|record| matches!(record.event, PeerEvent::RecoveryAbandoned { .. })));
+    manager.shutdown().await;
+    drain.abort();
+}
+
+#[tokio::test]
+async fn recovery_is_cancelled_and_never_overwrites_cancellation() {
+    let mut config = manager_config();
+    config.recovery.policy.max_attempts = 3;
+    config.recovery.policy.initial_backoff = Duration::from_millis(50);
+    config.recovery.policy.max_backoff = Duration::from_millis(100);
+    config.punch.timeout = Duration::from_millis(200);
+    let manager = PeerManager::new(NodeIdentity::from_key(key(122)), config).expect("manager");
+    let (peer, session_rx, drain) = register_draining_peer(&manager, 43, loopback()).await;
+    manager.start(peer).await.expect("start");
+    let _remote = timeout(Duration::from_secs(10), session_rx)
+        .await
+        .expect("join")
+        .expect("session");
+    wait_connected(&manager, peer).await;
+
+    manager.recover(peer).await.expect("recover request");
+    wait_recovering(&manager, peer).await;
+    manager.cancel(peer).await.expect("cancel");
+    assert_eq!(manager.peer_state(peer), Some(PeerState::Cancelled));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(manager.peer_state(peer), Some(PeerState::Cancelled));
+    manager.shutdown().await;
+    drain.abort();
+}
+
+#[tokio::test]
+async fn peer_revocation_close_does_not_start_recovery() {
+    let manager =
+        PeerManager::new(NodeIdentity::from_key(key(123)), manager_config()).expect("manager");
+    let (peer, remote) = accept_peer(&manager, 44, loopback()).await;
+    manager.start(peer).await.expect("start");
+    let remote = timeout(Duration::from_secs(10), remote)
+        .await
+        .expect("join")
+        .expect("task");
+    wait_connected(&manager, peer).await;
+
+    remote.close(REVOCATION_CLOSE_CODE, "peer revoked").await;
+    wait_closed(&manager, peer).await;
+    let snapshot = manager.peer_snapshot(peer).expect("snapshot");
+    assert_eq!(snapshot.counters.recoveries, 0);
+    assert!(!snapshot
+        .recent_events
+        .iter()
+        .any(|record| matches!(record.event, PeerEvent::RecoveryStarted { .. })));
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_peer_recovery_stays_bounded_under_load() {
+    let mut config = manager_config();
+    config.max_peers = 4;
+    config.max_concurrent_attempts = 2;
+    config.recovery.policy.max_attempts = 2;
+    config.recovery.policy.initial_backoff = Duration::from_millis(10);
+    config.recovery.policy.max_backoff = Duration::from_millis(20);
+    config.punch.timeout = Duration::from_millis(100);
+    config.attempt_timeout = Duration::from_millis(400);
+    let manager = PeerManager::new(NodeIdentity::from_key(key(125)), config).expect("manager");
+    let mut peers = Vec::new();
+    let mut sessions = Vec::new();
+    let mut drains = Vec::new();
+    for seed in 46..50u8 {
+        let (peer, session_rx, drain) = register_draining_peer(&manager, seed, loopback()).await;
+        peers.push(peer);
+        sessions.push(session_rx);
+        drains.push(drain);
+    }
+    for peer in &peers {
+        manager.start(*peer).await.expect("start");
+    }
+    let mut live_sessions = Vec::new();
+    for session in sessions {
+        live_sessions.push(
+            timeout(Duration::from_secs(10), session)
+                .await
+                .expect("join")
+                .expect("session"),
+        );
+    }
+    for peer in &peers {
+        wait_connected(&manager, *peer).await;
+    }
+    for peer in &peers {
+        manager.recover(*peer).await.expect("recover");
+    }
+    for peer in &peers {
+        wait_recovering(&manager, *peer).await;
+    }
+    // Half are cancelled while the others exhaust their bounded attempts.
+    for peer in &peers[..2] {
+        manager.cancel(*peer).await.expect("cancel");
+    }
+    for peer in &peers[..2] {
+        assert_eq!(manager.peer_state(*peer), Some(PeerState::Cancelled));
+    }
+    for peer in &peers[2..] {
+        wait_failed(&manager, *peer).await;
+    }
+    let snapshot = manager.snapshot();
+    assert_eq!(snapshot.peers, 4);
+    assert_eq!(snapshot.aggregate.recoveries, 4);
+    assert!(snapshot.aggregate.recovery_failures >= 2);
+    drop(live_sessions);
+    manager.shutdown().await;
+    for drain in drains {
+        drain.abort();
+    }
+}
+
+#[tokio::test]
+async fn send_with_id_preserves_a_caller_chosen_id() {
+    let manager =
+        PeerManager::new(NodeIdentity::from_key(key(124)), manager_config()).expect("manager");
+    let (peer, remote) = accept_peer(&manager, 45, loopback()).await;
+    manager.start(peer).await.expect("start");
+    let mut remote = timeout(Duration::from_secs(10), remote)
+        .await
+        .expect("join")
+        .expect("task");
+    wait_connected(&manager, peer).await;
+
+    let id = [0x42u8; 16];
+    assert_eq!(
+        manager
+            .send_with_id(peer, id, b"stable")
+            .await
+            .expect("send"),
+        id
+    );
+    match timeout(Duration::from_secs(2), remote.recv_frame())
+        .await
+        .expect("recv timeout")
+        .expect("recv")
+    {
+        vecspear_protocol::Frame::Message(message) => {
+            assert_eq!(message.id, id);
+            assert_eq!(message.payload, b"stable");
+        }
+        other => panic!("unexpected frame {other:?}"),
+    }
+    manager.shutdown().await;
 }

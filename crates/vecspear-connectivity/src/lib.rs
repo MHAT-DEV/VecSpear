@@ -50,10 +50,13 @@ pub use pair::{
     DEFAULT_MAX_ATTEMPTS_PER_PAIR, DEFAULT_MAX_IN_PROGRESS, DEFAULT_MAX_PAIRS,
     MAX_ATTEMPTS_PER_PAIR, MAX_IN_PROGRESS, MAX_PAIRS, MAX_PAIR_CANDIDATES,
 };
-pub use punch::{punch, punch_cookie, PunchConfig, PunchError, PunchResult, PunchWire};
+pub use punch::{
+    punch, punch_cookie, punch_with_scheduler, PunchConfig, PunchError, PunchResult, PunchWire,
+};
 pub use schedule::{
-    PairEvidenceState, PairOutcome, PairScheduler, PairSchedulerSnapshot, PairScore, ScheduleError,
-    DEFAULT_PAIR_TTL, FAILURE_COOLDOWN, MAX_TRACKED_PAIRS, NEUTRAL_SCORE,
+    AttemptScheduler, AttemptSchedulerSnapshot, PairEvidenceState, PairOutcome, PairScheduler,
+    PairSchedulerSnapshot, PairScore, ScheduleError, ATTEMPT_STALE_AFTER, DEFAULT_PAIR_TTL,
+    FAILURE_COOLDOWN, MAX_ATTEMPT_TARGETS, MAX_ATTEMPT_UPDATES, MAX_TRACKED_PAIRS, NEUTRAL_SCORE,
 };
 pub use strategy::{
     decide, plan_families, profile_status, AdaptiveStrategyConfig, FamilyPlan, FamilyPreference,

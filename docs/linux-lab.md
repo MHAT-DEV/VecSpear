@@ -1,9 +1,12 @@
 # Linux network lab
 
 Round 16 ran the VecSpear tests and the connectivity scenarios on Linux through
-WSL2 on the Windows development host. This is **Linux namespace simulation**.
-It is not real NAT, carrier CGNAT, Wi-Fi/mobile migration or two-device field
-evidence.
+WSL2 on the Windows development host. Round 17 extended the scenario manifest
+with repeated renumbering, longer and repeated temporary filtering and a
+multi-peer stress row, and ran the connectivity and runtime suites (including
+the new recovery and per-ACK tests) in a fresh namespace. This is **Linux
+namespace simulation**. It is not real NAT, carrier CGNAT, Wi-Fi/mobile
+migration or two-device field evidence.
 
 ## Environment
 
@@ -124,6 +127,28 @@ replay metrics and failure kinds per attempt.
 
 IPv6-failure-then-IPv4-fallback and coordinated dial/accept racing passed in
 the `vecspear-runtime` manager suite, not as separate shell scenarios.
+
+## Round 17 additions
+
+The manifest now includes `address_change_repeated`, `temporary_filter_long`,
+`temporary_filter_repeated` and a `multi_peer_mixed` stress row. `run.sh`
+implements the repeated renumber and filter actions.
+
+Executed in WSL2 during Round 17:
+
+- `vecspear-connectivity` and `vecspear-runtime` test suites in a fresh network
+  namespace: all suites passed, including `punch_adaptation` and the manager
+  recovery/stress tests. The manager suite reported 26 passed, 0 failed.
+- The multi-peer recovery stress test runs four peers with two attempt permits,
+  cancels two recoveries and lets the others fail typed; it passed in the
+  namespace.
+- The per-ACK and full-connect benchmarks ran on the Windows host, not in the
+  namespace. They are loopback models.
+
+Not executed: the extended two-peers scenario rows. The two-peers example still
+has no reconnect loop and cannot recover after renumbering or filtering, so
+running them would only repeat the Round 16 failure. They remain a documented
+harness gap, not evidence of recovery.
 
 ## What this proves
 

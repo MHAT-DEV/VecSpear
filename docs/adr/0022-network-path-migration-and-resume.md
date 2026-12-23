@@ -78,3 +78,14 @@ move; the accept side (server) cannot change the address the client dialed.
   delivered again.
 - Migration evidence is loopback-only in this repository. No Wi-Fi, mobile or
   NAT-rebinding claim is made.
+
+## Round 17 update
+
+`PeerManager` now consumes these path states. An explicit path event can move a
+managed session to `Suspect`, `Suspended` or `ReconnectRequired`. On the
+initiator side a local address change first attempts validated migration; on
+the accept side, or after a failed migration, bounded recovery starts instead.
+A suspended path has a grace period before recovery. Recovery never treats the
+old session as healthy: the peer is `Connected` again only after a fresh
+authenticated session. The endpoint-wide rebind constraint above is unchanged,
+and ADR 0029 records the Round 17 Quinn research on it.

@@ -23,6 +23,12 @@ pub const DEFAULT_PAIR_TTL: Duration = Duration::from_secs(600);
 pub const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 /// Neutral score for an unknown target.
 pub const NEUTRAL_SCORE: i32 = 500;
+/// Maximum targets tracked inside one punch attempt.
+pub const MAX_ATTEMPT_TARGETS: usize = 16;
+/// Consecutive unanswered rounds before a target's remaining probes are cut.
+pub const ATTEMPT_STALE_AFTER: u32 = 3;
+/// Maximum evidence updates applied by one attempt scheduler.
+pub const MAX_ATTEMPT_UPDATES: u32 = 512;
 
 /// One observed outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +244,273 @@ impl PairScheduler {
     }
 }
 
+#[derive(Debug)]
+struct AttemptEntry {
+    target: SocketAddr,
+    seed_score: i32,
+    sent: u32,
+    limit: u32,
+    unanswered_rounds: u32,
+    probe_seen: bool,
+    acked: bool,
+    probed_this_round: bool,
+    evidence_this_round: bool,
+}
+
+/// Address-free summary of one per-attempt scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptSchedulerSnapshot {
+    /// Tracked targets.
+    pub targets: usize,
+    /// Completed probe rounds.
+    pub rounds: u32,
+    /// Probes handed to the socket.
+    pub probes: u32,
+    /// Targets whose remaining probes were reduced after silence.
+    pub reduced: usize,
+    /// Targets that acknowledged this attempt.
+    pub acknowledged: usize,
+    /// Targets that sent us a valid probe.
+    pub heard: usize,
+}
+
+/// Bounded evidence view for one punch attempt.
+///
+/// It is seeded by the long-lived [`PairScheduler`] order and consumes only
+/// in-attempt evidence: ACKs, valid probes seen, and unanswered rounds. It can
+/// reorder targets and shift extra probes toward targets that showed evidence.
+/// It never adds a target, never changes a packet format and never authenticates
+/// a peer.
+#[derive(Debug)]
+pub struct AttemptScheduler<'a> {
+    scheduler: Option<&'a PairScheduler>,
+    entries: Vec<AttemptEntry>,
+    cap: u32,
+    now: Instant,
+    round: u32,
+    updates: u32,
+}
+
+impl PairScheduler {
+    /// Open a bounded per-attempt view over already validated targets.
+    ///
+    /// At most [`MAX_ATTEMPT_TARGETS`] are tracked; later ones are ignored by
+    /// the view and stay available to the caller's static loop.
+    pub fn begin_attempt(
+        &self,
+        targets: &[SocketAddr],
+        per_target_cap: u32,
+        now: Instant,
+    ) -> AttemptScheduler<'_> {
+        let mut entries = Vec::with_capacity(targets.len().min(MAX_ATTEMPT_TARGETS));
+        let mut seen = std::collections::BTreeSet::new();
+        for target in targets.iter().copied().take(MAX_ATTEMPT_TARGETS) {
+            if !seen.insert(target) {
+                continue;
+            }
+            let seed_score = self.score(target, now).score;
+            entries.push(AttemptEntry {
+                target,
+                seed_score,
+                sent: 0,
+                limit: per_target_cap,
+                unanswered_rounds: 0,
+                probe_seen: false,
+                acked: false,
+                probed_this_round: false,
+                evidence_this_round: false,
+            });
+        }
+        AttemptScheduler {
+            scheduler: Some(self),
+            entries,
+            cap: per_target_cap,
+            now,
+            round: 0,
+            updates: 0,
+        }
+    }
+}
+
+impl<'a> AttemptScheduler<'a> {
+    /// View without a long-lived scheduler; useful for tests and callers that
+    /// only want intra-attempt adaptation.
+    pub fn standalone(targets: &[SocketAddr], per_target_cap: u32, now: Instant) -> Self {
+        let mut entries = Vec::with_capacity(targets.len().min(MAX_ATTEMPT_TARGETS));
+        let mut seen = std::collections::BTreeSet::new();
+        for target in targets.iter().copied().take(MAX_ATTEMPT_TARGETS) {
+            if !seen.insert(target) {
+                continue;
+            }
+            entries.push(AttemptEntry {
+                target,
+                seed_score: NEUTRAL_SCORE,
+                sent: 0,
+                limit: per_target_cap,
+                unanswered_rounds: 0,
+                probe_seen: false,
+                acked: false,
+                probed_this_round: false,
+                evidence_this_round: false,
+            });
+        }
+        AttemptScheduler {
+            scheduler: None,
+            entries,
+            cap: per_target_cap,
+            now,
+            round: 0,
+            updates: 0,
+        }
+    }
+
+    /// Tracked target count.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no target is tracked.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Current target order, most promising first.
+    pub fn order(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.entries.len()).collect();
+        indices.sort_by(|a, b| {
+            let left = &self.entries[*a];
+            let right = &self.entries[*b];
+            let (left_class, left_silent) = rank(left);
+            let (right_class, right_silent) = rank(right);
+            right_class
+                .cmp(&left_class)
+                .then_with(|| left_silent.cmp(&right_silent))
+                .then_with(|| right.seed_score.cmp(&left.seed_score))
+                .then_with(|| a.cmp(b))
+        });
+        indices
+    }
+
+    /// Remaining probe allowance for one tracked index.
+    pub fn remaining(&self, index: usize) -> u32 {
+        self.entries
+            .get(index)
+            .map_or(0, |entry| entry.limit.saturating_sub(entry.sent))
+    }
+
+    /// Record that one probe was sent to `index`.
+    pub fn record_probe(&mut self, index: usize) {
+        if self.updates >= MAX_ATTEMPT_UPDATES {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.sent = entry.sent.saturating_add(1);
+            entry.probed_this_round = true;
+            self.updates = self.updates.saturating_add(1);
+        }
+    }
+
+    /// Record a valid probe from `source`.
+    pub fn record_probe_seen(&mut self, source: SocketAddr) {
+        if self.updates >= MAX_ATTEMPT_UPDATES {
+            return;
+        }
+        let cap = self.cap;
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.target == source) {
+            entry.probe_seen = true;
+            entry.evidence_this_round = true;
+            entry.unanswered_rounds = 0;
+            // New evidence revives the full bounded allowance.
+            entry.limit = cap;
+            self.updates = self.updates.saturating_add(1);
+        }
+    }
+
+    /// Record an accepted acknowledgement from `source`.
+    pub fn record_ack(&mut self, source: SocketAddr) {
+        if self.updates >= MAX_ATTEMPT_UPDATES {
+            return;
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.target == source) {
+            entry.acked = true;
+            entry.probe_seen = true;
+            entry.evidence_this_round = true;
+            entry.unanswered_rounds = 0;
+            self.updates = self.updates.saturating_add(1);
+            if let Some(scheduler) = self.scheduler {
+                scheduler.record(source, PairOutcome::Success, self.now);
+            }
+        }
+    }
+
+    /// Close one probe round and reduce the allowance of silent targets.
+    ///
+    /// A target keeps a two-probe tail so it can recover after a temporary
+    /// outage; it is never permanently blacklisted inside the attempt.
+    pub fn end_round(&mut self) {
+        for entry in &mut self.entries {
+            if entry.probed_this_round && !entry.evidence_this_round && !entry.acked {
+                entry.unanswered_rounds = entry.unanswered_rounds.saturating_add(1);
+                if entry.unanswered_rounds >= ATTEMPT_STALE_AFTER && !entry.probe_seen {
+                    entry.limit = entry.limit.min(entry.sent.saturating_add(2));
+                }
+            }
+            entry.probed_this_round = false;
+            entry.evidence_this_round = false;
+        }
+        self.round = self.round.saturating_add(1);
+    }
+
+    /// Indices that deserve an extra probe this round.
+    pub fn promising(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| entry.probe_seen && !entry.acked && self.remaining(*index) > 0)
+            .map(|(index, _)| index)
+            .collect();
+        indices.sort_by_key(|index| self.entries[*index].sent);
+        indices
+    }
+
+    /// Whether every tracked target used its allowance.
+    pub fn exhausted(&self) -> bool {
+        self.entries.iter().all(|entry| entry.sent >= entry.limit)
+    }
+
+    /// Address-free snapshot.
+    pub fn snapshot(&self) -> AttemptSchedulerSnapshot {
+        AttemptSchedulerSnapshot {
+            targets: self.entries.len(),
+            rounds: self.round,
+            probes: self.entries.iter().map(|entry| entry.sent).sum(),
+            reduced: self
+                .entries
+                .iter()
+                .filter(|entry| entry.unanswered_rounds >= ATTEMPT_STALE_AFTER && !entry.probe_seen)
+                .count(),
+            acknowledged: self.entries.iter().filter(|entry| entry.acked).count(),
+            heard: self.entries.iter().filter(|entry| entry.probe_seen).count(),
+        }
+    }
+}
+
+fn rank(entry: &AttemptEntry) -> (u8, u32) {
+    let class = if entry.acked {
+        4
+    } else if entry.probe_seen {
+        3
+    } else if entry.sent == 0 {
+        2
+    } else if entry.unanswered_rounds == 0 {
+        1
+    } else {
+        0
+    };
+    (class, entry.unanswered_rounds)
+}
+
 fn score_entry(entry: &Entry, now: Instant) -> PairScore {
     let recent_failure = entry
         .last_failure
@@ -380,5 +653,77 @@ mod tests {
         scheduler.record(dead, PairOutcome::Failure, now);
         scheduler.order(&mut targets, now);
         assert_eq!(targets, [live, dead]);
+    }
+
+    #[test]
+    fn attempt_prioritizes_heard_targets_and_reduces_silent_ones() {
+        let now = Instant::now();
+        let silent = addr(20);
+        let heard = addr(21);
+        let mut attempt = AttemptScheduler::standalone(&[silent, heard], 20, now);
+        for _ in 0..ATTEMPT_STALE_AFTER {
+            attempt.record_probe(0);
+            attempt.record_probe(1);
+            attempt.record_probe_seen(heard);
+            attempt.end_round();
+        }
+        let order = attempt.order();
+        assert_eq!(order[0], 1, "heard target is tried first");
+        assert!(
+            attempt.remaining(0) <= 2,
+            "silent target keeps only a recovery tail"
+        );
+        assert!(attempt.promising().contains(&1));
+        let snapshot = attempt.snapshot();
+        assert_eq!(snapshot.targets, 2);
+        assert_eq!(snapshot.heard, 1);
+        assert_eq!(snapshot.reduced, 1);
+    }
+
+    #[test]
+    fn attempt_seeds_order_from_long_lived_evidence() {
+        let scheduler = PairScheduler::new();
+        let now = Instant::now();
+        let good = addr(22);
+        let unknown = addr(23);
+        scheduler.record(good, PairOutcome::Success, now);
+        let attempt = scheduler.begin_attempt(&[unknown, good], 5, now);
+        assert_eq!(attempt.order(), vec![1, 0]);
+    }
+
+    #[test]
+    fn attempt_revives_a_reduced_target_when_evidence_arrives() {
+        let now = Instant::now();
+        let target = addr(25);
+        let mut attempt = AttemptScheduler::standalone(&[target], 20, now);
+        for _ in 0..ATTEMPT_STALE_AFTER {
+            attempt.record_probe(0);
+            attempt.end_round();
+        }
+        let reduced = attempt.remaining(0);
+        assert!(reduced <= 2);
+        attempt.record_probe_seen(target);
+        assert!(attempt.remaining(0) > reduced);
+    }
+
+    #[test]
+    fn attempt_updates_are_bounded() {
+        let now = Instant::now();
+        let target = addr(24);
+        let mut attempt = AttemptScheduler::standalone(&[target], 1000, now);
+        for _ in 0..(MAX_ATTEMPT_UPDATES * 2) {
+            attempt.record_probe(0);
+        }
+        assert!(attempt.snapshot().probes <= MAX_ATTEMPT_UPDATES);
+    }
+
+    #[test]
+    fn attempt_tracks_at_most_the_target_bound() {
+        let now = Instant::now();
+        let targets: Vec<SocketAddr> = (0..(MAX_ATTEMPT_TARGETS as u8 + 4))
+            .map(|index| addr(100 + index))
+            .collect();
+        let attempt = AttemptScheduler::standalone(&targets, 5, now);
+        assert_eq!(attempt.len(), MAX_ATTEMPT_TARGETS);
     }
 }

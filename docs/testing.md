@@ -26,7 +26,7 @@ pass.
 
 | Package | Binary | Tests | Result |
 | --- | --- | --- | --- |
-| vecspear-connectivity | lib | 113 (1 ignored bench) | pass |
+| vecspear-connectivity | lib | 119 (1 ignored bench) | pass |
 | vecspear-connectivity | tests/discovery.rs | 19 | pass |
 | vecspear-connectivity | tests/nat.rs | 12 | pass |
 | vecspear-connectivity | tests/no_payload_path.rs | 2 | pass |
@@ -34,7 +34,7 @@ pass.
 | vecspear-connectivity | tests/parser_malformed.rs | 36 | pass |
 | vecspear-connectivity | tests/platform_udp.rs | 7 | pass |
 | vecspear-connectivity | tests/punch_adversarial.rs | 18 | pass |
-| vecspear-connectivity | tests/punch_packet_malformed.rs | 8 | pass |
+| vecspear-connectivity | tests/punch_adaptation.rs | 1 | pass || vecspear-connectivity | tests/punch_packet_malformed.rs | 8 | pass |
 | vecspear-connectivity | tests/punch_paths.rs | 9 | pass |
 | vecspear-connectivity | tests/punch_reliability.rs | 8 | pass |
 | vecspear-connectivity | tests/punch_security_v2.rs | 10 | pass |
@@ -60,7 +60,7 @@ pass.
 | vecspear-runtime | tests/identity_persistence.rs | 2 | pass |
 | vecspear-runtime | tests/identity_session.rs | 18 | pass |
 | vecspear-runtime | tests/lifecycle.rs | 14 | pass |
-| vecspear-runtime | tests/manager.rs | 20 | pass |
+| vecspear-runtime | tests/manager.rs | 26 | pass |
 | vecspear-runtime | tests/paths.rs | 6 | pass |
 | vecspear-runtime | tests/reliability.rs | 7 | pass |
 | vecspear-runtime | tests/resilience.rs | 15 | pass |
@@ -91,7 +91,7 @@ pass.
 | vecspear-example-two-peers | tests/two_process.rs | 1 | pass |
 | doc-tests (all crates) | - | 3 | pass |
 
-Total: **836 automated tests, 0 failed, 1 ignored**.
+Total: **848 automated tests, 0 failed, 1 ignored**.
 
 ## 3. Coverage added or strengthened
 
@@ -203,6 +203,25 @@ Round 16 (bidirectional racing, pair scheduling, Linux lab):
   Unix keystore test fixed), manager suite 20/20, scenario matrix for public
   IPv4/IPv6, LAN, NAT modes, filtering, loss, reordering, latency, address
   change and temporary filtering. Details in `docs/linux-lab.md`.
+
+Round 17 (session recovery, per-ACK scheduling, shared-endpoint research):
+
+- **Attempt scheduling**: seeded order from long-lived evidence, heard-target
+  priority, silent-target two-probe tail after three rounds, four-extra-probe
+  bound, 16-target and 512-update bounds, and a real-UDP delayed-ACK test where
+  per-ACK uses fewer probes than static rounds.
+- **Session recovery**: initiator path migration through `PeerManager` with a
+  validated `Migrated` state and working post-migration exchange; forced
+  recovery reaches a typed bounded failure; repeated recover requests are
+  typed; cancellation is sticky; a revocation close starts no recovery; a
+  caller-chosen message id survives the send API; four peers recover
+  concurrently under two attempt permits with independent cancellation and
+  failure.
+- **Benchmarks**: loopback delayed-ACK punch (30 trials per strategy) and full
+  runtime connect (20 trials per strategy), plus scheduling micro-overhead.
+  Results are loopback models, not NAT evidence.
+- **Linux lab**: the connectivity and runtime suites, including the new
+  recovery and scheduling tests, ran in a fresh WSL2 network namespace.
 
 Connectivity and identity hardening (later sessions):
 
@@ -512,7 +531,7 @@ lines are counted and cause exit code 1.
 
 ### Workspace
 
-`cargo test --workspace`: 836 passed, 0 failed, 1 ignored (Lead-run integration;
+`cargo test --workspace`: 848 passed, 0 failed, 1 ignored (Lead-run integration;
 `--locked` and `--locked --offline` give the same result and the inventory above
 sums to the total).
 
@@ -525,7 +544,7 @@ so every VecSpear run used a fresh network namespace.
 
 - Workspace suite: all suites passed except one pre-existing Unix keystore
   mode assumption. After the test fix, that suite passed 16/16.
-- Manager suite: 20 passed, 0 failed.
+- Manager suite: 26 passed, 0 failed (Round 17).
 - Scenario matrix (`two-peers` through `scripts/net-sim/run.sh`): public IPv4,
   public IPv6, LAN, restricted NAT, symmetric-NAT-like, nested NAT, UDP
   filtering, loss, reordering and latency connected. All-inbound UDP blocking
@@ -615,10 +634,26 @@ throughput: messages=2000 payload=1024B elapsed=39.5ms 49.5 MiB/s 50653 msg/s
 cargo bench -p vecspear-runtime --bench race
 sequential: samples=5 p50=318.3ms p95=323.1ms p99=323.1ms max=323.1ms
 racing: samples=5 p50=8.1ms p95=18.2ms p99=18.2ms max=18.2ms
+
+cargo run -p vecspear-connectivity --release --example per_ack_punch
+static        n=30 success=30 p50=155.6ms p95=157.7ms probes=450 avg=15.0
+round16-order n=30 success=30 p50=156.2ms p95=157.8ms probes=450 avg=15.0
+round17-per-ack n=30 success=30 p50=93.3ms p95=94.6ms probes=330 avg=11.0
+
+cargo run -p vecspear-runtime --release --example adaptive_punch_benchmark
+scheduling overhead: round16_order=112ns/op round17_attempt=629ns/op
+static  n=20 p50=9.58ms p95=10.01ms probes=60 avg=3.0
+round16 n=20 p50=7.43ms p95=9.57ms probes=60 avg=3.0
+round17 n=20 p50=7.52ms p95=9.76ms probes=60 avg=3.0
 ```
 
-The race benchmark uses a dead IPv6 candidate and a live IPv4 peer on
-loopback. It measures the family-lane mechanism, not NAT traversal.
+The per-ACK punch benchmark uses two dead targets and a responder that
+acknowledges only after five probes. It measures scheduling behavior with real
+UDP evidence on loopback, not NAT traversal. The full-connect benchmark includes
+punch, QUIC and authentication; the live path answered the first probe there,
+so all strategies used three probes and no per-ACK improvement is claimed. The
+race benchmark uses a dead IPv6 candidate and a live IPv4 peer on loopback. It
+measures the family-lane mechanism, not NAT traversal.
 
 Establishment is one full bind + punch + QUIC + auth session on loopback.
 Throughput is one direction over one session. These numbers do not describe

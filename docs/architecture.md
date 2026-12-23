@@ -9,8 +9,9 @@ discovery, bounded observability and a Linux simulation plan. Round 14 adds the
 bounded multi-peer manager, IPv6-first family planning, adaptive cadence and
 dual licensing. Round 15 adds bounded family-lane racing and documents the
 shared-socket decision. Round 16 adds coordinated bidirectional racing, bounded
-pair scheduling and Linux namespace validation through WSL2. Last updated:
-2026-12-23.
+pair scheduling and Linux namespace validation through WSL2. Round 17 adds typed
+bounded session recovery and per-ACK scheduling inside one punch attempt. Last
+updated: 2026-12-23.
 
 ## 1. Invariants
 
@@ -44,10 +45,10 @@ review cover that gap.
 | planned.md layer | Phase 1 crate | Status |
 | --- | --- | --- |
 | Public API | `vecspear-runtime` | `Node`, `PeerSession` |
-| Runtime | `vecspear-runtime` | Tokio-based, one session per node, explicit punch wire selection; `PeerManager` bounds several peers, attempts and coordinated bidirectional races on one shared identity |
+| Runtime | `vecspear-runtime` | Tokio-based, one session per node, explicit punch wire selection; `PeerManager` bounds several peers, attempts, coordinated bidirectional races, typed bounded recovery and path-event handling on one shared identity |
 | Identity | `vecspear-identity` | Ed25519 device key/id, `DeviceSigner`, encrypted `KeyStore` (v2 AEAD; DPAPI key on Windows), lifecycle rotation/revocation; `NodeIdentity` shares one signer without cloning the key |
 | Discovery | `vecspear-connectivity` (tickets, peer directory) | Out-of-band signed tickets; bounded discovery records and directory (no mDNS/DHT transport, not yet consumed by the runtime) |
-| Connectivity | `vecspear-connectivity` | candidates, STUN, typed NAT behavior discovery, bounded local observability, adaptive strategy, UDP hole punching (V2 default, authenticated V3 opt-in), ticket replay policy |
+| Connectivity | `vecspear-connectivity` | candidates, STUN, typed NAT behavior discovery, bounded local observability, adaptive strategy, UDP hole punching (V2 default, authenticated V3 opt-in), per-attempt evidence scheduling, ticket replay policy |
 | Transport | `vecspear-transport` | direct QUIC (quinn), framed streams, reliable messaging layer, bounded incoming and established-session resources |
 | Security | `vecspear-transport` + `vecspear-protocol` | session-bound Ed25519 auth through `DeviceSigner`; MLS later |
 | Group engine | `vecspear-group` | Foundation only: identity-bound credentials, epoch state, replay rejection; OpenMLS not integrated |
@@ -289,3 +290,15 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
 30. **Shared-socket punching is still deferred.** Multi-connection QUIC works on
     one endpoint, but punch ownership, immediate handoff and endpoint-wide rebind
     remain unresolved (ADR 0029).
+31. **Recovery is bounded, not guaranteed.** A transient loss enters a typed
+    `Recovering` state with at most five attempts, but a successful reconnect
+    needs a current peer ticket and a reachable peer. Accept-side address
+    changes usually need a fresh inbound connection. No OS interface watcher
+    exists; callers supply path events (ADR 0033).
+32. **Per-ACK scheduling covers Punch V2 only.** V3 keeps its wire format and
+    static order. The measured improvement is a loopback model with a
+    delayed-ACK responder, not a NAT or field result (ADR 0034).
+33. **The Linux lab still lacks a recovery harness.** Round 17 added repeated
+    renumber/filter scenarios and ran the manager stress suite in a WSL2
+    namespace, but the two-peers example has no reconnect loop, so address
+    change and temporary filtering remain unproven end-to-end there.

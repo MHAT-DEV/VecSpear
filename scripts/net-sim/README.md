@@ -16,7 +16,11 @@ the namespaces only carry UDP probes and test traffic between the two peers.
   restricted NAT, symmetric-NAT-like masquerade, nested (CGNAT-like) NAT, UDP
   filtering, loss, reordering and high latency. `udp_block` failed with a typed
   punch timeout as expected. Address renumbering and one second of temporary
-  filtering broke a long exchange; no recovery exists.
+  filtering broke a long exchange; no recovery exists in that example.
+  Round 17 added repeated renumbering, longer/repeated filtering and a
+  multi-peer stress row, but did not execute them through `two-peers` because
+  it still has no reconnect loop. The manager recovery stress ran in the WSL2
+  namespace test suite instead.
 - The portable half is `crates/vecspear-connectivity/tests/simulation_plan.rs`.
   It parses `scenarios.tsv` on every platform and checks the scenario schema,
   bounds and required inventory.
@@ -60,7 +64,9 @@ the client command exits.
 
 `scenarios.tsv` is the single source of truth, shared by the shell runner and
 the portable Rust test. It covers public IPv4, IPv6, LAN, restricted NAT,
-symmetric NAT, nested NAT, UDP filtering, loss/latency and address change.
+symmetric NAT, nested NAT, UDP filtering, loss/latency, address change,
+repeated renumbering, longer/repeated temporary filtering and a multi-peer
+stress row.
 
 ## Address plan
 

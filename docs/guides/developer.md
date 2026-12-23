@@ -65,7 +65,7 @@ cargo run -p vecspear-example-two-peers -- --role dial --dir $dir
 | `vecspear-connectivity` | Candidates, signed tickets, STUN, UDP hole punching (V2/V3), replay policy. |
 | `vecspear-transport` | Direct QUIC endpoint, admission bounds, authenticated peer sessions. |
 | `vecspear-group` | Group/member identity binding, epoch state, replay rejection, topology planning; OpenMLS not integrated. |
-| `vecspear-runtime` | `Node`, `PeerSession` and `PeerManager`: bind, punch, connect/accept, messaging, bounded multi-peer management, path migration and resume helpers. |
+| `vecspear-runtime` | `Node`, `PeerSession` and `PeerManager`: bind, punch, connect/accept, messaging, bounded multi-peer management with typed recovery, path events, path migration and resume helpers. |
 | `vecspear-mailbox` | Optional opaque-ciphertext mailbox storage; never a live relay. |
 | `vecspear-ffi` | C ABI foundation for future language SDKs. |
 | `examples/two-peers` | Two-process demo, JSONL probe output and aggregator. |

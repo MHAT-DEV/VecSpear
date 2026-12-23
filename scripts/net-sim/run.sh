@@ -276,6 +276,39 @@ EOF
             sleep 1
             ip netns exec "$NS_R1" nft delete table ip vstempfilter
             ;;
+        filter_temporary_long)
+            ip netns exec "$NS_R1" nft -f - <<'EOF'
+table ip vstempfilter {
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        ip daddr 10.10.0.2 meta l4proto udp drop
+    }
+}
+EOF
+            sleep 3
+            ip netns exec "$NS_R1" nft delete table ip vstempfilter
+            ;;
+        filter_temporary_repeated)
+            local round
+            for round in 1 2; do
+                ip netns exec "$NS_R1" nft -f - <<'EOF'
+table ip vstempfilter {
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        ip daddr 10.10.0.2 meta l4proto udp drop
+    }
+}
+EOF
+                sleep 1
+                ip netns exec "$NS_R1" nft delete table ip vstempfilter
+                sleep 1
+            done
+            ;;
+        renumber_client_repeated)
+            renumber "$NS_CLIENT" vs-ca 10.10.0.2 10.10.0.3
+            sleep 1
+            renumber "$NS_CLIENT" vs-ca 10.10.0.3 10.10.0.4
+            ;;
         *)
             echo "error: unknown action $action" >&2
             ;;
