@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use quinn::{Connection, RecvStream, SendStream, Side};
+use quinn::{Connection, Endpoint, RecvStream, SendStream, Side};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
@@ -20,6 +20,8 @@ use vecspear_protocol::{
     Frame, Hello, Message, Pong, ACK_CONTROL_PAYLOAD_LEN, IDENTITY_EXPORTER_CONTEXT,
     IDENTITY_EXPORTER_LABEL, MAX_CLOSE_REASON,
 };
+
+use crate::path::{PathDiagnostics, PathError, PathEvent, PathManager};
 
 /// Read side of a framed stream that retains undecoded bytes between frames.
 pub(crate) struct FrameReader {
@@ -629,6 +631,13 @@ pub(crate) async fn authenticate(
     })
 }
 
+/// Socket addresses and endpoint handle bound to one session path.
+pub(crate) struct PeerPath {
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
+    pub endpoint: Endpoint,
+}
+
 /// An authenticated direct peer connection carrying framed messages.
 pub struct PeerConnection {
     connection: Connection,
@@ -641,6 +650,10 @@ pub struct PeerConnection {
     remote_addr: SocketAddr,
     limits: Limits,
     timings: TransportTimings,
+    /// Endpoint handle used for path rebinding and local-address diagnostics.
+    endpoint: Endpoint,
+    /// Bounded path state and transition history.
+    path: PathManager,
     /// Optional shared revocation state, checked before every send/receive.
     revocation: Option<Arc<RevocationRegistry>>,
     /// Established-session capacity, released when this session is dropped or
@@ -663,11 +676,16 @@ impl PeerConnection {
         connection: Connection,
         outcome: AuthOutcome,
         permit: OwnedSemaphorePermit,
-        local_addr: SocketAddr,
-        remote_addr: SocketAddr,
+        path: PeerPath,
         limits: Limits,
         timings: TransportTimings,
     ) -> Self {
+        let PeerPath {
+            local,
+            remote,
+            endpoint,
+        } = path;
+        let path = PathManager::new(local, remote);
         Self {
             connection,
             send: outcome.send,
@@ -675,10 +693,12 @@ impl PeerConnection {
             reader: outcome.reader,
             peer_public_key: outcome.peer_public_key,
             session_id: outcome.session_id,
-            local_addr,
-            remote_addr,
+            local_addr: local,
+            remote_addr: remote,
             limits,
             timings,
+            endpoint,
+            path,
             revocation: None,
             _permit: permit,
         }
@@ -701,13 +721,20 @@ impl PeerConnection {
     }
 
     /// Local socket address of the QUIC endpoint.
+    ///
+    /// Read live from the endpoint, so a successful path rebind is reflected
+    /// immediately. Falls back to the address captured at establishment if the
+    /// endpoint can no longer report one.
     pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.endpoint.local_addr().unwrap_or(self.local_addr)
     }
 
     /// Peer UDP address as seen by QUIC.
+    ///
+    /// Read live: after a peer migrates (when the server permits it) this is
+    /// the peer's current address, not the one captured at establishment.
     pub fn remote_addr(&self) -> SocketAddr {
-        self.remote_addr
+        self.connection.remote_address()
     }
 
     /// Local IP selected for this connection, when the platform reports it.
@@ -726,6 +753,97 @@ impl PeerConnection {
     /// report different values.
     pub fn session_id(&self) -> [u8; 16] {
         self.session_id
+    }
+
+    /// Whether this side initiated the QUIC connection.
+    ///
+    /// Only the initiator can migrate its address: QUIC does not let a server
+    /// change the address the client dialed. The accept side must reconnect.
+    pub fn is_initiator(&self) -> bool {
+        matches!(self.connection.side(), Side::Client)
+    }
+
+    /// Bounded path state and transition history.
+    pub fn path_diagnostics(&self) -> PathDiagnostics {
+        self.path.diagnostics()
+    }
+
+    /// Apply a path event to the bounded state machine.
+    ///
+    /// Used by the runtime to record network changes and validation results.
+    pub fn note_path_event(&mut self, event: PathEvent) -> Result<PathDiagnostics, SessionError> {
+        self.path.apply(event)?;
+        Ok(self.path.diagnostics())
+    }
+
+    /// Re-read the local and peer addresses and record changes.
+    ///
+    /// This is how an externally detected interface or address change enters
+    /// the path state. It never claims the new path is validated.
+    pub fn refresh_path(&mut self) -> Result<PathDiagnostics, SessionError> {
+        let local = self
+            .endpoint
+            .local_addr()
+            .map_err(SessionError::PathRebind)?;
+        if self.path.local() != Some(local) {
+            self.path.apply(PathEvent::LocalAddressChanged { local })?;
+        }
+        let remote = self.connection.remote_address();
+        if self.path.remote() != Some(remote) {
+            self.path
+                .apply(PathEvent::RemoteAddressChanged { remote })?;
+        }
+        self.local_addr = local;
+        self.remote_addr = remote;
+        Ok(self.path.diagnostics())
+    }
+
+    /// Switch this endpoint to a new UDP socket.
+    ///
+    /// The socket must be non-blocking and bound already. The endpoint keeps
+    /// the old socket only for draining; there is no portable rollback after a
+    /// successful rebind. Subsequent QUIC path validation is internal; the
+    /// caller must not treat this call as proof that the new path works.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::PathMigrationUnsupported`] on the QUIC server
+    /// (accept) side, or [`SessionError::PathRebind`] when the endpoint refuses
+    /// the socket. On a rebind error the old socket is retained.
+    pub fn rebind_local(
+        &mut self,
+        socket: std::net::UdpSocket,
+    ) -> Result<PathDiagnostics, SessionError> {
+        if !self.is_initiator() {
+            return Err(SessionError::PathMigrationUnsupported);
+        }
+        let new_local = socket.local_addr().map_err(SessionError::PathRebind)?;
+        self.endpoint
+            .rebind(socket)
+            .map_err(SessionError::PathRebind)?;
+        self.local_addr = self
+            .endpoint
+            .local_addr()
+            .map_err(SessionError::PathRebind)?;
+        self.path
+            .apply(PathEvent::LocalAddressChanged { local: new_local })?;
+        Ok(self.path.diagnostics())
+    }
+
+    /// Send one application message with a caller-chosen stable id.
+    ///
+    /// A stable id lets a receiver deduplicate a resend after a reconnect.
+    /// This is not a delivery acknowledgement.
+    pub async fn send_message_with_id(
+        &mut self,
+        id: [u8; 16],
+        payload: &[u8],
+    ) -> Result<(), SessionError> {
+        self.send_frame(&Frame::Message(Message {
+            id,
+            payload: payload.to_vec(),
+        }))
+        .await
     }
 
     /// A cloneable handle that can close this connection from elsewhere.
@@ -930,6 +1048,20 @@ pub enum SessionError {
         /// Revoked peer device id.
         device_id: DeviceId,
     },
+    /// Path migration was requested on the QUIC server (accept) side.
+    ///
+    /// QUIC does not support a server changing the address the client dialed.
+    /// A fresh direct connection is required instead.
+    #[error("path migration is not supported on the QUIC server side")]
+    PathMigrationUnsupported,
+    /// The endpoint refused to switch to the new UDP socket.
+    ///
+    /// The old socket is retained by the endpoint.
+    #[error("path rebind failed: {0}")]
+    PathRebind(#[source] std::io::Error),
+    /// The path state machine rejected a transition.
+    #[error(transparent)]
+    Path(#[from] PathError),
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,13 @@
+[package]
+name = "vecspear-mailbox"
+description = "Optional encrypted store-and-forward mailbox interfaces for VecSpear"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+vecspear-identity = { workspace = true }
+ciborium = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

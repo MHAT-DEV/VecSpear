@@ -13,10 +13,14 @@ NAT traversal claims are **not** verified. Last updated: 2026-12-22.
 
 ## 2. Candidate model
 
-`Candidate { kind: Host | ServerReflexive, addr: SocketAddr, priority: u8 }`
+`Candidate { kind: Host | ServerReflexive | Relay, addr: SocketAddr, priority: u8 }`
 
 - Host = bound or explicitly advertised address (priority 200).
 - Server-reflexive = observed mapping from STUN (priority 100).
+- Relay = modelled only (priority 0). No relay transport exists. A relay
+  candidate is rejected by default (`CandidatePolicy::allow_relay` is false),
+  and even with the policy enabled it cannot carry payload. It is never emitted
+  by VecSpear.
 - Policy rejects port 0, unspecified, multicast, broadcast, IPv6 link-local
   (needs a scope id the ticket does not carry yet), and loopback unless the
   caller opts in (tests/demos only). Maximum 16 candidates.
@@ -26,8 +30,25 @@ NAT traversal claims are **not** verified. Last updated: 2026-12-22.
   A STUN mapping equal to the host address goes through the same dedupe path,
   but that case has no separate test.
 
+### Candidate pairs
+
+`vecspear_connectivity::pair` turns local and remote candidates into a bounded,
+ICE-inspired check list. It ranks pairs with integer math (type preference,
+address-family match, local priority, remote priority), rewrites remote
+addresses into the local socket family, deduplicates, truncates to a validated
+`max_pairs`, and tracks explicit `PairState` transitions with a bounded
+in-progress count and per-pair attempt limit.
+
+Pair ordering is a heuristic, not reachability proof. The check list sends no
+packets: the runtime uses its order to choose punch targets, and the
+invocation-bound punch V2/V3 handshake remains the success authority. Punch
+wire formats are unchanged.
+
 Tickets are signed and expiring, so a peer cannot inject arbitrary candidates
-without the device key.
+without the device key. An older peer rejects a ticket that advertises a relay
+candidate (unknown kind); since VecSpear never emits one, normal mixed-version
+operation is unaffected.
+
 
 ## 3. STUN
 
@@ -197,6 +218,7 @@ are bounded by `TransportConfig::max_pending_incoming` and
 | --- | --- | --- |
 | Same host loopback IPv4 | PASS | runtime, two-process, platform_udp and punch_paths tests |
 | Same host loopback IPv6 (`::1`) | PASS | runtime test, platform_udp when available, manual two-process run |
+| Socket rebind and path validation | PASS (mechanism only) | runtime `paths` tests: initiator rebind on loopback, ping/pong validation, typed failure; no interface change |
 | Same LAN, IPv4 (same host, LAN interface address) | PASS (limited) | probe run 2026-12-22: direct `192.168.187.1:<port>` session, 90 ms; one device |
 | Same LAN, IPv6 | NOT RUN | no confirmed IPv6 LAN address tested |
 | Different networks, public IPv6 | NOT RUN | environment has one host |

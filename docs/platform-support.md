@@ -22,7 +22,7 @@ platform this workspace has been exercised on.
 
 | Capability | Windows 11 x64 (host) | Linux | macOS | Android | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| Workspace build (`cargo build/check`) | **Tested** | **Not tested** | **Not tested** | **Not supported** (no target/toolchain) | `ci.yml` is prepared for ubuntu/windows/macos but has never run: the workspace is not a git repository. |
+| Workspace build (`cargo build/check`) | **Tested** | **Not tested** | **Not tested** | **Not supported** (no target/toolchain) | `ci.yml` covers ubuntu/windows/macos but its remote runs are not verifiable from this offline workspace. |
 | Unit and integration tests | **Tested** | **Not tested** | **Not tested** | **Not tested** | `cargo test --workspace` on the host. CI for other OSes is unrun. |
 | Direct QUIC loopback session | **Tested** | **Not tested** | **Not tested** | **Not tested** | Runtime loopback tests and the `loopback_direct` example. |
 | Runnable runtime examples (loopback) | **Tested** | **Not tested** | **Not tested** | **Not supported** | Every example under `crates/vecspear-runtime/examples/` is compiled and executed on the host; see `docs/getting-started.md`. |
@@ -34,6 +34,10 @@ platform this workspace has been exercised on.
 | Plaintext development keystore (`FileKeyStore`) | **Implemented, tested on Windows only** | **Not tested** | **Not tested** | **Not tested** | Explicit development adapter. `cfg(unix)` permission code was never compiled here. |
 | Hardware-backed device signer | **Not implemented** | **Not implemented** | **Not implemented** | **Not implemented** | `DeviceSigner` trait and software signer exist; mock hardware signer tests only. No TPM, Secure Enclave or Android Keystore signing adapter. |
 | OpenMLS group encryption | **Blocked** | **Blocked** | **Blocked** | **Blocked** | OpenMLS is not in the offline registry. The `vecspear-group` foundation has no group encryption. |
+| C ABI foundation (`vecspear-ffi`) | **Tested** (Rust-side calls) | **Not tested** | **Not tested** | **Not tested** | No language binding exists; no storage adapter is exposed. |
+| Path migration and resume | **Tested** (loopback only) | **Not tested** | **Not tested** | **Not tested** | Initiator-only QUIC rebind with ping/pong validation; no Wi-Fi/mobile evidence. |
+| Identity update log | **Tested** | **Not tested** | **Not tested** | **Not tested** | Durable chains re-verified on load; no remote revocation transport. |
+| Mailbox storage (file provider) | **Tested** | **Not tested** | **Not tested** | **Not tested** | One-writer-per-mailbox assumption; no platform vault involved. |
 
 ## Notes
 

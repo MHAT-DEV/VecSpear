@@ -411,6 +411,60 @@ impl IdentityUpdate {
         self.nonce
     }
 
+    /// Signature over the canonical update message.
+    ///
+    /// Returned by value because [`SignatureBytes`] is a small `Copy` wrapper.
+    /// It is only useful together with [`Self::from_parts`].
+    pub fn signature(&self) -> SignatureBytes {
+        self.signature
+    }
+
+    /// Rebuild an update from stored fields and verify its signature.
+    ///
+    /// This is the deserialization path for durable stores. It checks the
+    /// structural invariants and the Ed25519 signature against
+    /// `old_public_key`, but deliberately does not check expiry: a stored
+    /// record can age out after it was accepted, and the caller must apply its
+    /// own freshness policy. Use [`Self::verify`] for a fresh network update.
+    pub fn from_parts(
+        old_device_id: DeviceId,
+        new_public_key: DevicePublicKey,
+        new_generation: u64,
+        nonce: u64,
+        expires_at: u64,
+        signature: SignatureBytes,
+        old_public_key: &DevicePublicKey,
+    ) -> Result<Self, LifecycleError> {
+        if old_device_id != old_public_key.device_id() {
+            return Err(LifecycleError::IdentityUpdateSigner {
+                expected: old_public_key.device_id(),
+                actual: old_device_id,
+            });
+        }
+        if new_generation == 0 {
+            return Err(LifecycleError::InvalidIdentityUpdate {
+                detail: "new generation must be at least 1",
+            });
+        }
+        if new_public_key.device_id() == old_device_id {
+            return Err(LifecycleError::InvalidIdentityUpdate {
+                detail: "replacement key must differ from the old key",
+            });
+        }
+        let update = Self {
+            old_device_id,
+            new_public_key,
+            new_generation,
+            nonce,
+            expires_at,
+            signature,
+        };
+        old_public_key
+            .verify(&update.message(), &signature)
+            .map_err(|_| LifecycleError::InvalidIdentityUpdateSignature)?;
+        Ok(update)
+    }
+
     /// Expiry as Unix seconds.
     pub fn expires_at(&self) -> u64 {
         self.expires_at

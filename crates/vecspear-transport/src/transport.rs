@@ -13,7 +13,7 @@ use vecspear_identity::signer::{DeviceSigner, SignerError};
 use vecspear_identity::{DeviceId, DeviceKey};
 
 use crate::session::{
-    authenticate, PeerConnection, RevocationRegistry, SessionError, TransportTimings,
+    authenticate, PeerConnection, PeerPath, RevocationRegistry, SessionError, TransportTimings,
 };
 use crate::tls::{self, TlsError};
 
@@ -590,8 +590,11 @@ impl QuicTransport {
             connection,
             outcome,
             permit,
-            local_addr,
-            remote_addr,
+            PeerPath {
+                local: local_addr,
+                remote: remote_addr,
+                endpoint: self.endpoint.clone(),
+            },
             self.config.limits,
             TransportTimings { quic, auth },
         )

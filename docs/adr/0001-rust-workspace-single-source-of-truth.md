@@ -15,9 +15,11 @@ Keep all protocol, connectivity, identity and group logic in Rust crates in one
 workspace. Other languages will consume a stable C ABI (Phase 5). Crates are
 created only when a real interface and tests exist.
 
-Workspace members for Phase 1: `vecspear-core`, `vecspear-identity`,
+Workspace members at the start were `vecspear-core`, `vecspear-identity`,
 `vecspear-protocol`, `vecspear-connectivity`, `vecspear-transport`,
-`vecspear-runtime`, and the `two-peers` example.
+`vecspear-runtime`, and the `two-peers` example. Later rounds added
+`vecspear-group`, `vecspear-mailbox` and `vecspear-ffi` once each had a real
+interface and tests. The root `Cargo.toml` is the current list.
 
 ## Alternatives considered
 

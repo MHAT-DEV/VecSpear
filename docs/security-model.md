@@ -1,7 +1,7 @@
 # VecSpear Security Model
 
 Status: Phase 1 prototype. Not audited. Not production-ready.
-Last updated: 2026-12-22.
+Last updated: 2026-12-23 (Round 12).
 
 ## 1. Assets
 
@@ -14,6 +14,8 @@ Last updated: 2026-12-22.
 | Peer identity | `DeviceId` = hash of public key | public |
 | Pairing ticket | out-of-band text | signed, expiring, no secrets |
 | Ticket replay cache (optional) | process memory | bounded, TTL-scoped, in-memory only (ADR 0012) |
+| Mailbox ciphertext (optional) | `vecspear-mailbox` provider | opaque bytes; provider sees metadata, never plaintext; caller owns AEAD |
+| Identity update log | `vecspear-identity` file | signed public records; signatures re-verified on load; revocation markers are local |
 | Local addresses | tickets and logs | not confidential by design |
 
 ## 2. Adversaries
@@ -30,6 +32,10 @@ Last updated: 2026-12-22.
 - **A6 Local attacker**: reads logs, files, process memory.
 - **A7 Infrastructure operator** (STUN/discovery): observes metadata or tries to
   become a data path.
+- **A8 Mailbox provider**: stores, withholds, deletes or substitutes opaque
+  ciphertext and observes metadata. It never receives plaintext from VecSpear.
+- **A9 Group forwarder**: a member that forwards a group frame. Without MLS it
+  can read, drop, reorder or tamper with it.
 
 ## 3. Threats and mitigations
 
@@ -52,6 +58,10 @@ Last updated: 2026-12-22.
 | T15 | Replay/duplication of application messages | message ids exist; dedup rules; group foundation rejects replayed/stale-epoch group envelopes | partial; true group layer pending |
 | T16 | Compromised device key | local lifecycle rotation/revocation; in-process registry terminates matching live sessions; runtime rejects revoked peers; encrypted storage | local only: no peer notification, remote revocation or cross-process registry |
 | T17 | Replay of a bearer pairing ticket | optional bounded in-memory replay cache: begin after verification, commit only after an authenticated session, abort/drop on failure, TTL-scoped, capacity fails closed (ADR 0012) | implemented; per-process only, no persistence |
+| T18 | Mailbox request replay or cross-mailbox use | Ed25519 challenge binds owner, action, message id, nonce and expiry; bounded nonce guard records only verified requests | implemented; in-process window, forgotten on restart |
+| T19 | Identity rollback or forged update chain | durable chains with strictly increasing generations; each stored step re-verified against the running chain head on load and merge | implemented; revocation knowledge stays local, no remote notification |
+| T20 | Unauthenticated group forwarding | forwarding disabled by default and harness-only; no claim of end-to-end authentication until MLS; `GroupSession` still rejects forwarded frames | partial; experimental, not a secure delivery path |
+| T21 | Path migration to an unvalidated or attacker-chosen path | initiator-only explicit rebind; success requires an authenticated peer frame; failure closes with a typed error and requires a fresh direct connection | implemented on loopback; no Wi-Fi/mobile/NAT-rebinding evidence |
 
 ## 4. Assumptions
 
@@ -74,10 +84,14 @@ Last updated: 2026-12-22.
 Four independent read-only audits covered socket reuse, identity/ticket
 binding, exporter authentication and direct-only/no-forwarding. Results:
 
-- **Socket identity**: one UDP socket value flows from bind through STUN and
-  punching into `quinn::Endpoint::new`; no rebind or clone. Runtime and
-  transport tests now assert QUIC's local address equals the pre-punch address
-  and the punch-observed address equals the QUIC remote address.
+- **Socket identity**: at session establishment one UDP socket value flows
+  from bind through STUN and punching into `quinn::Endpoint::new`; no rebind or
+  clone during establishment. Runtime and transport tests assert QUIC's local
+  address equals the pre-punch address and the punch-observed address equals
+  the QUIC remote address. Round 12 adds an explicit, opt-in rebind *after*
+  establishment (`PeerSession::migrate_local_addr`, ADR 0022): initiator only,
+  validated by a peer frame, closed as a typed failure otherwise. It is not a
+  silent path change.
 - **Exporter**: called only after the QUIC handshake resolves; label, context,
   output length and role ordering are identical on both sides. Same connection
   yields the same exporter-derived session id on both peers; different

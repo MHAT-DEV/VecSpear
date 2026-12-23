@@ -40,6 +40,8 @@ vecspear-connectivity  candidates, signed tickets, discovery records, STUN subse
 vecspear-transport     direct QUIC endpoint, admission bounds, authenticated sessions, messaging layer
 vecspear-group         group credential/epoch foundation (OpenMLS not integrated)
 vecspear-runtime       Node and PeerSession: bind, punch, connect/accept, messaging, retry helpers
+vecspear-mailbox       optional opaque-ciphertext mailbox storage (not a live relay)
+vecspear-ffi           C ABI foundation for future language SDKs (no binding implemented)
 examples/two-peers     two-process demo, JSONL probe output and aggregator
 ```
 
@@ -68,6 +70,13 @@ This trade-off means some networks (symmetric NAT, restrictive CGNAT, strict
 firewalls) will not connect. That is a documented product limitation, not a bug
 to be papered over with a relay.
 
+An optional, explicitly configured mailbox (`vecspear-mailbox`) can store
+opaque ciphertext for later retrieval. It is not a relay and not a data path:
+it never forwards to a session, a stored message is not a delivery
+acknowledgement, and retrieval still happens over a direct connection. It is
+off by default, self-hostable, and the caller owns end-to-end encryption and
+integrity.
+
 ## Features and maturity
 
 | Capability | Status | Notes |
@@ -83,8 +92,15 @@ to be papered over with a relay.
 | Encrypted identity storage | PARTIAL | AES-256-GCM + Windows DPAPI key provider; other platforms have no provider |
 | `DeviceSigner` | PARTIAL | Software and mock hardware tested; no platform signer adapter |
 | Identity rotation/revocation | PARTIAL | Local lifecycle, journaled rotation; no remote notification |
+| Durable identity-update log | EXPERIMENTAL | Verified signed chains, rollback rejection, offline merge; revocation knowledge is local, no gossip transport |
+| Optional mailbox storage | EXPERIMENTAL | Opaque ciphertext, bounded quota/TTL, authenticated owner access, self-hosted file provider; not a relay |
 | Live revocation enforcement | IMPLEMENTED, TESTED | In-process registry closes matching sessions; no remote notification |
 | Reconnect with capped backoff | IMPLEMENTED, TESTED | `ReconnectPolicy`, `retry_with_backoff`, `connect_with_retry`; retryable errors only, no relay fallback |
+| Candidate-pair ordering | IMPLEMENTED, TESTED | Bounded ICE-inspired check list; heuristic only; relay disabled |
+| Network path state + validated migration | EXPERIMENTAL | Initiator-only QUIC rebind validated by a peer frame; loopback tests; no Wi-Fi/mobile evidence |
+| Stable-id resume + bounded dedup | EXPERIMENTAL | `Outbox`, `InboundDedup`; at-least-once, never exactly-once |
+| Group topology planning | EXPERIMENTAL | Bounded fan-out/pool/tree/hierarchy plans; forwarding unauthenticated and not wired |
+| C ABI foundation | EXPERIMENTAL | `vecspear-ffi`; no Kotlin/C#/Swift SDK and no platform storage adapter |
 | Peer discovery directory | PARTIAL | Bounded records and directory in `vecspear-connectivity`; the runtime does not dial from it yet |
 | Delivery acknowledgement | PARTIAL | Transport messaging layer tracks per-message acknowledgement; not exposed by the runtime |
 | Multi-peer on one node | NOT IMPLEMENTED | One `Node` establishes one session; run one pair of nodes per session |
@@ -145,6 +161,8 @@ cargo run -p vecspear-runtime --example reconnect_retry
 cargo run -p vecspear-runtime --example discovery_directory
 cargo run -p vecspear-runtime --example ticket_errors
 cargo run -p vecspear-runtime --example punch_wire
+cargo run -p vecspear-runtime --example path_migration
+cargo run -p vecspear-group --example topology_plan
 cargo run -p vecspear-example-two-peers -- --help
 ```
 
@@ -183,6 +201,11 @@ See `docs/platform-support.md`.
 - Known gaps include no remote revocation, no live-session termination guarantee
   on all operations, no PKI, no post-quantum protection, no group encryption
   until OpenMLS, and no real-device NAT/CGNAT evidence.
+- Path migration is initiator-only and validated by a peer frame. A rebind
+  cannot be rolled back portably, so a failed migration closes the session and
+  requires a fresh direct connection. No Wi-Fi/mobile continuity is claimed.
+- Group-topology forwarding is unauthenticated without MLS and disabled by
+  default; it is a harness, not a secure delivery path.
 
 Details: `docs/security-model.md`, `docs/architecture.md`, ADRs under
 `docs/adr/`.
@@ -196,7 +219,8 @@ Details: `docs/security-model.md`, `docs/architecture.md`, ADRs under
 - **Phase 3** group messaging: foundation only; OpenMLS integration is BLOCKED
   in the current environment. No group encryption is claimed.
 - **Phase 4** persistence and sync: not started.
-- **Phase 5** FFI and SDKs: not started.
+- **Phase 5** FFI and SDKs: C ABI foundation in `vecspear-ffi`; no language
+  binding or platform secure-storage adapter implemented.
 - **Phase 6** release hardening: not started.
 
 `planned.md` is the authoritative roadmap and progress log.

@@ -68,6 +68,7 @@ cargo run -p vecspear-runtime --example reconnect_retry
 cargo run -p vecspear-runtime --example discovery_directory
 cargo run -p vecspear-runtime --example ticket_errors
 cargo run -p vecspear-runtime --example punch_wire
+cargo run -p vecspear-runtime --example path_migration
 ```
 
 `loopback_direct` establishes one authenticated session between two nodes in
@@ -162,6 +163,7 @@ until OpenMLS integration lands.
 ```powershell
 cargo run -p vecspear-group --example three_member_flow
 cargo run -p vecspear-group --example unavailable_cipher
+cargo run -p vecspear-group --example topology_plan
 ```
 
 `three_member_flow` walks a three-member invite/join/commit flow and direct

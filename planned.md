@@ -1523,3 +1523,58 @@ GitHub topics were retried and are now set on MHAT-DEV/VecSpear.
 Phase 2: acceptance passes locally. Phase 3: group foundation only; OpenMLS
 remains BLOCKED. Phase 1 external field validation, fuzzing and the license
 decision remain outstanding.
+
+### Session 2026-12-23 (seventeenth session) - Path, topology, mailbox and ABI foundations (round 12)
+
+Five streams under strict file ownership; the Lead integrated and ran the final
+gates.
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 760 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 760 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+
+Completed:
+- [x] Candidate pairs (Agent A, ADR 0023): relay candidate kind modelled but
+      disabled by default and unusable; bounded ICE-inspired check list with
+      deterministic integer priority, IPv4/IPv6 family fitting, explicit pair
+      states, in-progress and attempt bounds, and diagnostic failure
+      classification. The runtime now orders punch targets through it; punch
+      V2/V3 wire formats are unchanged.
+- [x] Network path state and migration (Agent B, ADR 0022): bounded
+      `PathManager` state machine, initiator-only QUIC endpoint rebind,
+      ping/pong validation before claiming a path, bounded deferral of frames
+      read during validation, typed failure with `ReconnectRequired` and a
+      dedicated close code. Accept side refuses migration. Stable-id
+      `Outbox`/`InboundDedup` resume keeps ambiguous delivery ambiguous until a
+      real acknowledgement arrives. Loopback evidence only.
+- [x] Group topology planning (Agent C, ADR 0024): bounded plans for direct
+      fan-out, managed pool, tree and hierarchy; routes and metrics; explicit
+      availability handling; harness-only forwarding disabled by default with
+      hop and queue bounds. No group encryption, no MLS, no production
+      forwarding.
+- [x] Mailbox and identity update log (Agent D, ADR 0025): `vecspear-mailbox`
+      stores opaque ciphertext with owner-authenticated requests, quotas,
+      expiry, bounded pages and in-memory/self-hosted file providers. Durable
+      identity-update chains reject rollbacks and re-verify every stored
+      signature on load and merge; revocation knowledge is local
+      `Known`/`Unknown`/`Stale`, never a claim that a device is not revoked.
+- [x] C ABI foundation (Agent E, `docs/sdk-abi.md`): versioned ABI, typed
+      status, thread-local error text, opaque public device-id handle, C
+      header, panic containment and Rust-side tests. No language binding.
+
+Explicitly not done:
+- Real-device LAN/NAT/CGNAT evidence and Wi-Fi/mobile-data continuity. No
+  second physical device or variable network exists in this environment.
+- OS interface-change watcher; path events are accepted from the caller.
+- OpenMLS group encryption, MLS commits/welcomes and epoch secrets.
+- Kotlin/JNI, C#/P/Invoke or Swift bindings; macOS Keychain, Linux Secret
+  Service or Android Keystore adapters.
+- Remote revocation notification, gossip or CRL transport.
+- Automatic mailbox delivery into a session.
+
+Phase 1 field validation, fuzzing and the license decision remain outstanding.
+

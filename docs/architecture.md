@@ -1,14 +1,20 @@
 # VecSpear Architecture
 
 Status: Phase 0 complete; Phase 1 prototype implemented; Phase 1 acceptance open
-pending real-device LAN/NAT/CGNAT evidence (see `planned.md`).
+pending real-device LAN/NAT/CGNAT evidence. Phase 2 identity is locally
+accepted. Phase 3 group foundation and the Round 12 topology, path, mailbox and
+ABI foundations are implemented; group encryption and language SDKs are not.
 Last updated: 2026-12-23.
 
 ## 1. Invariants
 
-1. **Direct-only data plane.** Application payloads travel only over
-   authenticated peer-to-peer connections. No relay, proxy, store-and-forward
-   server or third-party P2P overlay may carry them.
+1. **Direct-first data plane.** Application payloads travel over authenticated
+   peer-to-peer connections. No relay, proxy or third-party P2P overlay may
+   carry them. The one optional store-and-forward facility is an explicitly
+   configured mailbox (`vecspear-mailbox`): it stores opaque ciphertext that
+   the sender produced elsewhere, never plaintext, never forwards it to a
+   session, and is not a data path or a delivery acknowledgement. Retrieval
+   happens over a direct connection.
 2. **Honest failure.** If no direct path works, the API returns a typed error.
    It never silently switches to another path.
 3. **Coordination is not relaying.** Discovery and rendezvous metadata (tickets,
@@ -39,9 +45,9 @@ review cover that gap.
 | Transport | `vecspear-transport` | direct QUIC (quinn), framed streams, reliable messaging layer, bounded incoming and established-session resources |
 | Security | `vecspear-transport` + `vecspear-protocol` | session-bound Ed25519 auth through `DeviceSigner`; MLS later |
 | Group engine | `vecspear-group` | Foundation only: identity-bound credentials, epoch state, replay rejection; OpenMLS not integrated |
-| Sync | not created | Phase 4 |
-| Storage | not created | Phase 4 |
-| FFI | not created | Phase 5 |
+| Sync | `vecspear-identity` (`update_log`) | Durable verified identity-update chains and local revocation knowledge; no gossip or CRL transport |
+| Storage | `vecspear-mailbox` | Optional opaque-ciphertext mailbox (in-memory and self-hosted directory); not a live relay |
+| FFI | `vecspear-ffi` | C ABI foundation (version, typed status, thread-local error text, opaque public device-id handle); no Kotlin/C#/Swift binding and no platform storage adapter |
 
 Crates are created only when they have a real interface and tests, as required by
 `planned.md` section 5.
@@ -55,6 +61,8 @@ Node::bind
   -> host candidate (bound/advertised address)
   -> optional STUN observations: server-reflexive address + mapping behavior
   -> dedupe by address (highest priority wins), sort by priority
+  -> bounded candidate-pair check list orders punch targets
+     (family-fitted, deterministic; ordering is a heuristic)
   -> signed Ticket (device key, nonce, candidates, expiry)
 
 Node::connect(peer_ticket) / Node::accept(peer_ticket)
@@ -83,6 +91,23 @@ Node::connect(peer_ticket) / Node::accept(peer_ticket)
      transcript = SHA-256(domain || version || QUIC exporter ||
                           initiator id+nonce || responder id+nonce)
   -> PeerSession { authenticated peer id, local/remote addr, punch stats }
+```
+
+After the session exists, two optional mechanisms can keep it usable:
+
+```text
+path change notification -> PathManager: Direct -> Suspect -> Migrating
+  -> initiator rebinds the endpoint socket (server side refuses)
+  -> validation ping/pong on the new path
+  -> Migrated (peer frame arrived) | ReconnectRequired (typed close)
+
+session loss -> Outbox marks sent messages Ambiguous
+reconnect    -> resend same message ids -> InboundDedup suppresses duplicates
+             -> acknowledgement (not a resend) clears the outbox entry
+```
+
+Neither mechanism is a relay and neither promises that a Wi-Fi/mobile
+transition survives. See ADR 0022.
 ```
 
 The QUIC client is the *initiator* in the transcript. The exporter is obtained
@@ -114,6 +139,9 @@ Private keys stay inside `DeviceKey`; `Debug` is redacted and the underlying
   packages by a test (a tripwire, not a behavioral proof).
 - Connectivity has no dependency on protocol/transport/runtime and carries no
   frame types, so STUN/punch code cannot forward payload.
+- `vecspear-mailbox` depends on identity only (plus serde/thiserror/ciborium):
+  it has no transport or session handle and cannot forward a stored message to
+  a peer. It stores opaque bytes and never parses them.
 - A spoofed punch ack redirects the QUIC dial, but authentication rejects the
   attacker with a peer-identity mismatch.
 - The two-process test asserts direct addresses, matching exporter-derived
@@ -190,3 +218,21 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
     `max_pending_incoming`, `max_accept_attempts` and `admission` breaks
     exhaustive external struct literals. This is accepted before 1.0; no semver
     compatibility promise is made yet.
+13. **Path migration is asymmetric and loopback-only.** Only the QUIC
+    initiator can rebind, the rebind cannot be rolled back portably, and
+    validation needs the peer to be reading. No Wi-Fi/mobile/NAT-rebinding
+    evidence exists. A failed migration is a typed failure that requires a
+    fresh direct connection (ADR 0022).
+14. **Group topology is a plan, not a transport.** It opens no sockets and its
+    forwarding harness is unauthenticated without MLS; `GroupSession` still
+    rejects forwarded frames. No group encryption claim changes (ADR 0024).
+15. **Candidate pairing is a heuristic.** Higher pair priority does not mean a
+    path exists, and relay candidates remain unusable even when a policy
+    allows them (ADR 0023).
+16. **Mailbox is storage, not encryption.** The provider sees metadata and can
+    withhold, delete or substitute ciphertext; end-to-end confidentiality and
+    integrity are the caller's responsibility. Requests are authenticated, but
+    nonce replay protection is in-process and bounded (ADR 0025).
+17. **Revocation is still local knowledge.** The identity update log records
+    chains durably, but there is no gossip, CRL or peer notification. An
+    offline device can hold stale revocation information until it synchronizes.

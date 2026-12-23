@@ -62,21 +62,24 @@ cargo run -p vecspear-example-two-peers -- --role dial --dir $dir
 | `vecspear-protocol` | Versioned frame codec and identity transcript. |
 | `vecspear-connectivity` | Candidates, signed tickets, STUN, UDP hole punching (V2/V3), replay policy. |
 | `vecspear-transport` | Direct QUIC endpoint, admission bounds, authenticated peer sessions. |
-| `vecspear-group` | Group/member identity binding, epoch state, replay rejection; OpenMLS not integrated. |
-| `vecspear-runtime` | `Node` and `PeerSession`: bind, punch, connect/accept, messaging. |
+| `vecspear-group` | Group/member identity binding, epoch state, replay rejection, topology planning; OpenMLS not integrated. |
+| `vecspear-runtime` | `Node` and `PeerSession`: bind, punch, connect/accept, messaging, path migration and resume helpers. |
+| `vecspear-mailbox` | Optional opaque-ciphertext mailbox storage; never a live relay. |
+| `vecspear-ffi` | C ABI foundation for future language SDKs. |
 | `examples/two-peers` | Two-process demo, JSONL probe output and aggregator. |
 
 A crate is created only when it has a real interface and tests. `vecspear-group`
-is a tested foundation without group encryption; storage, sync and FFI crates
-are later phases.
+is a tested foundation without group encryption; mailbox and FFI are foundations
+without a relay or a language SDK.
 
 ## 4. Invariants you must preserve
 
 From `docs/architecture.md`:
 
-1. **Direct-only data plane.** Payloads only travel over authenticated
-   peer-to-peer connections. No relay, proxy, store-and-forward server or
-   third-party P2P overlay. A failed direct path returns a typed error.
+1. **Direct-first data plane.** Payloads travel over authenticated
+   peer-to-peer connections. No relay, proxy or third-party P2P overlay. The
+   optional mailbox stores opaque ciphertext only and never forwards to a
+   session. A failed direct path returns a typed error.
 2. **Honest failure.** Never silently switch to another path.
 3. **Coordination is not relaying.** Tickets, STUN mappings and discovery
    metadata may use other services; message content and history may not.

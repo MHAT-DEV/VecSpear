@@ -17,6 +17,12 @@ pub enum CandidateKind {
     Host,
     /// Public mapping observed by a STUN server.
     ServerReflexive,
+    /// Address advertised by a relay service.
+    ///
+    /// No relay transport exists in this crate. A relay candidate is rejected
+    /// by [`Candidate::validate`] unless [`CandidatePolicy::allow_relay`] is
+    /// set, and even then it cannot carry payload by itself.
+    Relay,
 }
 
 impl CandidateKind {
@@ -25,6 +31,7 @@ impl CandidateKind {
         match self {
             Self::Host => 1,
             Self::ServerReflexive => 2,
+            Self::Relay => 3,
         }
     }
 
@@ -33,6 +40,7 @@ impl CandidateKind {
         match value {
             1 => Ok(Self::Host),
             2 => Ok(Self::ServerReflexive),
+            3 => Ok(Self::Relay),
             other => Err(CandidateError::UnknownKind(other)),
         }
     }
@@ -68,8 +76,24 @@ impl Candidate {
         }
     }
 
+    /// A relay candidate with the lowest priority.
+    ///
+    /// Relay candidates are unusable by default: no relay transport exists in
+    /// this crate. A policy must explicitly allow them, and a caller must
+    /// supply its own transport before the address can carry traffic.
+    pub fn relay(addr: SocketAddr) -> Self {
+        Self {
+            kind: CandidateKind::Relay,
+            addr,
+            priority: 10,
+        }
+    }
+
     /// Validate this candidate against a policy.
     pub fn validate(&self, policy: &CandidatePolicy) -> Result<(), CandidateError> {
+        if self.kind == CandidateKind::Relay && !policy.allow_relay {
+            return Err(CandidateError::RelayDisabled);
+        }
         validate_address(self.addr, policy)
     }
 }
@@ -157,6 +181,11 @@ pub struct CandidatePolicy {
     pub allow_loopback: bool,
     /// Permit unspecified addresses such as `0.0.0.0`.
     pub allow_unspecified: bool,
+    /// Permit relay candidates.
+    ///
+    /// Off by default because this crate has no relay transport. Enabling it
+    /// only permits the address; it does not make a relay path exist.
+    pub allow_relay: bool,
     /// Maximum candidates accepted from one ticket.
     pub max_candidates: usize,
 }
@@ -166,6 +195,7 @@ impl Default for CandidatePolicy {
         Self {
             allow_loopback: false,
             allow_unspecified: false,
+            allow_relay: false,
             max_candidates: MAX_CANDIDATES,
         }
     }
@@ -296,6 +326,9 @@ pub enum CandidateError {
     /// Unknown candidate kind discriminator.
     #[error("unknown candidate kind {0}")]
     UnknownKind(u8),
+    /// Relay candidate rejected because the policy does not allow it.
+    #[error("relay candidate rejected: relay transport is disabled by policy")]
+    RelayDisabled,
     /// Candidate count policy is invalid or exceeded.
     #[error("invalid or exceeded candidate limit {0}")]
     BadCandidateLimit(usize),

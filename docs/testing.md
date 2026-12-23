@@ -1,7 +1,6 @@
 # VecSpear Testing
 
-Last executed: 2026-12-22 (parallel-agent milestone; earlier recorded runs are
-retained below).
+Last executed: 2026-12-23 (Round 12; earlier recorded runs are retained below).
 Environment: Windows 11 (10.0.26200), Rust 1.99.1 stable, x86_64-pc-windows-msvc,
 single host. `192.168.187.1` is the LAN interface used for the recorded
 same-host LAN-address run; other virtual adapters exist. Commands run from the
@@ -15,11 +14,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-All three pass at integration (Lead-run). `cargo test --workspace`: **666
-passed, 0 failed, 1 ignored** (the ignored test is the punch completion
-benchmark). `cargo test --workspace --locked` gives the same result.
-`cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS=-D warnings`
-also passes.
+All three pass at integration (Lead-run). `cargo test --workspace`:
+**760 passed, 0 failed, 1 ignored** (the ignored test is the punch completion
+benchmark). `cargo test --workspace --locked` and `--locked --offline` give the
+same result. `cargo doc --workspace --no-deps --locked --offline` with
+`RUSTDOCFLAGS=-D warnings` and `cargo audit --no-fetch` also pass.
 
 ## 2. Automated test inventory
 
@@ -28,6 +27,7 @@ also passes.
 | vecspear-connectivity | lib | 77 (1 ignored bench) | pass |
 | vecspear-connectivity | tests/discovery.rs | 19 | pass |
 | vecspear-connectivity | tests/no_payload_path.rs | 2 | pass |
+| vecspear-connectivity | tests/pair.rs | 15 | pass |
 | vecspear-connectivity | tests/parser_malformed.rs | 36 | pass |
 | vecspear-connectivity | tests/platform_udp.rs | 7 | pass |
 | vecspear-connectivity | tests/punch_adversarial.rs | 18 | pass |
@@ -39,21 +39,26 @@ also passes.
 | vecspear-connectivity | tests/replay_and_spoof.rs | 15 | pass |
 | vecspear-connectivity | tests/replay_lifecycle.rs | 18 | pass |
 | vecspear-core | lib | 4 | pass |
-| vecspear-identity | lib | 25 | pass |
+| vecspear-ffi | lib | 2 | pass |
+| vecspear-ffi | tests/abi.rs | 11 | pass |
+| vecspear-identity | lib | 37 | pass |
 | vecspear-identity | tests/keystore.rs | 25 | pass |
-| vecspear-identity | tests/keystore_encrypted.rs | 14 | pass |
+| vecspear-identity | tests/keystore_encrypted.rs | 16 | pass |
 | vecspear-identity | tests/keystore_security.rs | 16 | pass |
 | vecspear-identity | tests/lifecycle.rs | 14 | pass |
 | vecspear-identity | tests/lifecycle_store.rs | 35 | pass |
+| vecspear-mailbox | lib | 0 | pass |
+| vecspear-mailbox | tests/mailbox.rs | 16 | pass |
 | vecspear-protocol | lib | 14 | pass |
 | vecspear-protocol | tests/malformed.rs | 25 | pass |
 | vecspear-runtime | lib | 14 | pass |
 | vecspear-runtime | tests/identity_persistence.rs | 2 | pass |
 | vecspear-runtime | tests/identity_session.rs | 18 | pass |
 | vecspear-runtime | tests/lifecycle.rs | 14 | pass |
+| vecspear-runtime | tests/paths.rs | 6 | pass |
 | vecspear-runtime | tests/reliability.rs | 7 | pass |
 | vecspear-runtime | tests/resilience.rs | 15 | pass |
-| vecspear-transport | lib | 15 | pass |
+| vecspear-transport | lib | 33 | pass |
 | vecspear-transport | tests/messaging.rs | 9 | pass |
 | vecspear-transport | tests/accept_race.rs | 1 | pass |
 | vecspear-transport | tests/accept_resilience.rs | 1 | pass |
@@ -70,6 +75,7 @@ also passes.
 | vecspear-group | tests/group_foundation.rs | 18 | pass |
 | vecspear-group | tests/group_consistency.rs | 9 | pass |
 | vecspear-group | tests/group_session.rs | 10 | pass |
+| vecspear-group | tests/topology.rs | 14 | pass |
 | vecspear-example-two-peers | bin unit tests (two-peers) | 5 | pass |
 | vecspear-example-two-peers | bin unit tests (aggregate) | 24 | pass |
 | vecspear-example-two-peers | tests/aggregate_cli.rs | 3 | pass |
@@ -78,7 +84,7 @@ also passes.
 | vecspear-example-two-peers | tests/two_process.rs | 1 | pass |
 | doc-tests (all crates) | - | 3 | pass |
 
-Total: **666 automated tests, 0 failed, 1 ignored**.
+Total: **760 automated tests, 0 failed, 1 ignored**.
 
 ## 3. Coverage added or strengthened
 
@@ -102,6 +108,28 @@ Core Phase 1 coverage (earlier sessions, retained):
   directory, run 3 attempts, and the test parses JSONL: success, direct loopback
   addresses, matching session ids across processes, timings, summary
   percentiles, and no payload text or relay wording.
+
+Round 12 (path, resume, pairs, topology, mailbox, ABI):
+
+- **Path migration**: initiator rebind on loopback is validated by a peer
+  frame; the accept side refuses; an unusable bind and an unvalidated path
+  produce typed failures and `ReconnectRequired`; network-lost/restored events
+  never claim validation.
+- **Resume**: a lost session marks messages ambiguous; a fresh session resends
+  the same id; the receiver deduplicates; only a real acknowledgement clears
+  the outbox.
+- **Candidate pairs**: deterministic priority, family fitting, dedupe,
+  truncation, in-progress bound, legal/illegal transitions, and relay disabled
+  by default.
+- **Group topology**: four kinds under bounds, no implicit full mesh,
+  50-member scaling, forwarding disabled by default with hop and queue bounds.
+- **Mailbox**: quota, expiry, wrong owner, expired challenge, replayed nonce,
+  substituted id, file persistence, tampered and corrupt records.
+- **Identity update log**: rollback rejection, duplicate suppression, chain
+  break, offline merge, revocation `Known`/`Unknown`/`Stale`, and tampered
+  signature or key failing closed.
+- **C ABI**: valid, null, invalid-length and invalid-key inputs, handle
+  lifecycle, status names, version packing and panic containment.
 
 Connectivity and identity hardening (later sessions):
 
@@ -411,7 +439,7 @@ lines are counted and cause exit code 1.
 
 ### Workspace
 
-`cargo test --workspace`: 666 passed, 0 failed, 1 ignored (Lead-run integration;
+`cargo test --workspace`: 760 passed, 0 failed, 1 ignored (Lead-run integration;
 `--locked` and `--locked --offline` give the same result and the inventory above
 sums to the total).
 

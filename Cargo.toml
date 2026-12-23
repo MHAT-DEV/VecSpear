@@ -8,6 +8,8 @@ members = [
     "crates/vecspear-group",
     "crates/vecspear-transport",
     "crates/vecspear-runtime",
+    "crates/vecspear-mailbox",
+    "crates/vecspear-ffi",
     "examples/two-peers",
 ]
 

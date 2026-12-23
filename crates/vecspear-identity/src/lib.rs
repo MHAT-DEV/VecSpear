@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 pub mod keystore;
 pub mod lifecycle;
 pub mod signer;
+pub mod update_log;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -26,6 +27,7 @@ mod dpapi;
 pub use keystore::{
     load_or_create_identity, FileKeyStore, KeyStore, KeyStoreError, MemoryKeyStore,
 };
+pub use update_log::{IdentityUpdateLog, RevocationKnowledge, SyncReport, UpdateLogError};
 
 /// Domain separator for device identifiers.
 pub const DEVICE_ID_DOMAIN: &[u8] = b"vecspear-device-id-v1";

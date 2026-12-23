@@ -1212,6 +1212,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vecspear-ffi"
+version = "0.1.0"
+dependencies = [
+ "vecspear-core",
+ "vecspear-identity",
+]
+
+[[package]]
 name = "vecspear-group"
 version = "0.1.0"
 dependencies = [
@@ -1232,6 +1240,16 @@ dependencies = [
  "thiserror",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "vecspear-mailbox"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "serde",
+ "thiserror",
+ "vecspear-identity",
 ]
 
 [[package]]

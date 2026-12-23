@@ -5,17 +5,19 @@
 //! One node owns one socket and establishes one session in Phase 1. There is
 //! no relay path: if direct punching or QUIC fails, a typed error is returned.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rand::RngCore;
 use tokio::net::UdpSocket;
 use vecspear_connectivity::candidate::{
     dedupe_candidates, Candidate, CandidateError, CandidatePolicy,
 };
+use vecspear_connectivity::pair::{CheckList, PairPolicy};
 use vecspear_connectivity::punch::{punch, punch_cookie, punch_v3, PunchResult};
 pub use vecspear_connectivity::punch::{PunchConfig, PunchError, PunchWire};
 use vecspear_connectivity::stun::{classify_mapping, discover_mapped_address, MappingBehavior};
@@ -24,7 +26,7 @@ use vecspear_connectivity::ticket::{
 };
 use vecspear_identity::lifecycle::SessionBinding;
 use vecspear_identity::{DeviceId, DeviceKey};
-use vecspear_protocol::{Frame, Message, Pong};
+use vecspear_protocol::{Frame, Message, Ping, Pong};
 use vecspear_transport::{
     PeerConnection, QuicTransport, SessionError, TransportConfig, TransportError,
 };
@@ -54,6 +56,22 @@ pub const IDENTITY_SUPERSEDED_CLOSE_REASON: &str = "identity superseded";
 /// Non-secret close reason sent with [`REVOCATION_CLOSE_CODE`] when the
 /// revocation registry is exhausted.
 pub const REVOCATION_EXHAUSTED_CLOSE_REASON: &str = "revocation registry exhausted";
+
+/// Application close code sent when a path migration fails validation.
+pub const PATH_MIGRATION_CLOSE_CODE: u16 = 3;
+
+/// Non-secret close reason sent with [`PATH_MIGRATION_CLOSE_CODE`].
+pub const PATH_MIGRATION_CLOSE_REASON: &str = "path migration failed";
+
+/// Maximum inbound frames buffered during path validation.
+pub const MAX_DEFERRED_FRAMES: usize = 16;
+
+/// Path and resume types re-exported for runtime users.
+pub use vecspear_transport::{
+    DedupOutcome, InboundDedup, MessageId, OutboundState, Outbox, PathDiagnostics, PathEvent,
+    PathFailureKind, PathPolicy, PathState, PathTransition, ResumeError, MAX_DEDUP_ENTRIES,
+    MAX_OUTBOX_BYTES, MAX_OUTBOX_ENTRIES, MAX_PATH_HISTORY,
+};
 
 /// Lifecycle state and close detail of a [`PeerSession`].
 pub use vecspear_transport::{CloseReason, ConnectionStatus};
@@ -589,6 +607,33 @@ impl Node {
         self.check_generation()
     }
 
+    /// Ordered punch targets for a peer, derived from a bounded check list.
+    ///
+    /// Pairs are ranked by the ICE-inspired heuristic in
+    /// [`vecspear_connectivity::pair`]. A remote candidate that cannot be
+    /// reached from the local socket family is dropped instead of producing a
+    /// send error every round. An empty list is a typed error, never a silent
+    /// fallback to an unvalidated address.
+    fn punch_targets(&self, peer: &VerifiedTicket) -> Result<Vec<SocketAddr>, NodeError> {
+        let checklist =
+            CheckList::build(self.candidates(), peer.candidates(), &PairPolicy::default())
+                .map_err(|error| {
+                    NodeError::BadConfig(format!("candidate pairing failed: {error}"))
+                })?;
+        let targets: Vec<SocketAddr> = checklist
+            .snapshot()
+            .pairs
+            .iter()
+            .map(|pair| pair.target)
+            .collect();
+        if targets.is_empty() {
+            return Err(NodeError::NoCandidates {
+                diagnostics: vec!["no candidate pair fits the local socket".into()],
+            });
+        }
+        Ok(targets)
+    }
+
     /// Hole punch towards the peer and dial a direct authenticated QUIC session.
     ///
     /// # Lifecycle
@@ -631,7 +676,7 @@ impl Node {
         };
         let socket = self.socket.take().ok_or(NodeError::SocketConsumed)?;
         let cookie = punch_cookie(&self.verified, &peer);
-        let targets: Vec<SocketAddr> = peer.candidates().iter().map(|c| c.addr).collect();
+        let targets = self.punch_targets(&peer)?;
         let punch = match self.config.punch_wire {
             PunchWire::V2 => punch(&socket, &targets, cookie, &self.config.punch).await?,
             PunchWire::V3 => {
@@ -718,7 +763,7 @@ impl Node {
         };
         let socket = self.socket.take().ok_or(NodeError::SocketConsumed)?;
         let cookie = punch_cookie(&self.verified, &peer);
-        let targets: Vec<SocketAddr> = peer.candidates().iter().map(|c| c.addr).collect();
+        let targets = self.punch_targets(&peer)?;
         let punch = match self.config.punch_wire {
             PunchWire::V2 => punch(&socket, &targets, cookie, &self.config.punch).await?,
             PunchWire::V3 => {
@@ -818,6 +863,7 @@ fn open_session(
         session_binding,
         metrics,
         registry,
+        deferred: VecDeque::new(),
         _registration: registration,
     })
 }
@@ -838,6 +884,43 @@ pub struct SessionMetrics {
     pub total: Duration,
 }
 
+/// Result of a path migration that produced a validated path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathMigrationReport {
+    /// 1-based attempt that succeeded.
+    pub attempts: u32,
+    /// Bounded path state after validation.
+    pub diagnostics: PathDiagnostics,
+    /// Wall-clock time spent.
+    pub elapsed: Duration,
+}
+
+/// One event returned by [`PeerSession::next_tracked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackedEvent {
+    /// An acknowledgement for one outbound id was processed.
+    Acknowledged {
+        /// Acknowledged message id.
+        id: MessageId,
+    },
+    /// First delivery of this id.
+    Delivered {
+        /// Stable message id.
+        id: MessageId,
+        /// Application payload.
+        payload: Vec<u8>,
+        /// Whether the local acknowledgement frame was written.
+        ///
+        /// This is not proof that the sender received it.
+        ack_sent: bool,
+    },
+    /// The id is inside the bounded dedup window; payload is not returned.
+    Duplicate {
+        /// Stable message id.
+        id: MessageId,
+    },
+}
+
 /// An established authenticated direct peer session.
 ///
 /// Wraps one authenticated QUIC connection carrying a single bidirectional
@@ -850,6 +933,8 @@ pub struct PeerSession {
     session_binding: Option<SessionBinding>,
     metrics: SessionMetrics,
     registry: Arc<RevocationRegistry>,
+    /// Frames consumed while validating a new path, returned before new reads.
+    deferred: VecDeque<Frame>,
     _registration: SessionRegistration,
 }
 
@@ -1071,9 +1156,13 @@ impl PeerSession {
     /// Receive a protocol frame.
     ///
     /// Cancellation-safe: bytes already read are retained, so a later call
-    /// resumes the same frame.
+    /// resumes the same frame. Frames consumed while validating a migrated
+    /// path are returned first.
     pub async fn recv_frame(&mut self) -> Result<Frame, NodeError> {
         self.check_usable()?;
+        if let Some(frame) = self.deferred.pop_front() {
+            return Ok(frame);
+        }
         Ok(self.connection.recv_frame().await?)
     }
 
@@ -1081,6 +1170,284 @@ impl PeerSession {
     pub async fn send_message(&mut self, payload: &[u8]) -> Result<[u8; 16], NodeError> {
         self.check_usable()?;
         Ok(self.connection.send_message(payload).await?)
+    }
+
+    /// Send an application message with a caller-chosen stable id.
+    ///
+    /// A stable id lets a receiver deduplicate a resend after a reconnect. It
+    /// is not a delivery acknowledgement.
+    pub async fn send_message_with_id(
+        &mut self,
+        id: MessageId,
+        payload: &[u8],
+    ) -> Result<(), NodeError> {
+        self.check_usable()?;
+        self.connection.send_message_with_id(id, payload).await?;
+        Ok(())
+    }
+
+    /// Queue and send one message tracked by a bounded [`Outbox`].
+    ///
+    /// The returned id stays in the outbox until an acknowledgement for it is
+    /// processed by [`PeerSession::next_tracked`] or it is explicitly
+    /// removed. A failed write keeps the entry queued.
+    pub async fn send_tracked(
+        &mut self,
+        outbox: &mut Outbox,
+        payload: &[u8],
+    ) -> Result<MessageId, NodeError> {
+        self.check_usable()?;
+        let mut id = [0u8; 16];
+        rand::rng().fill_bytes(&mut id);
+        outbox.queue(id, payload)?;
+        self.connection.send_message_with_id(id, payload).await?;
+        outbox.mark_sent(id)?;
+        Ok(id)
+    }
+
+    /// Resend every tracked message that is not acknowledged yet.
+    ///
+    /// Entries keep their original ids, so a receiver's bounded dedup window
+    /// suppresses duplicates. Entries left over from a lost session stay
+    /// labelled ambiguous until an acknowledgement actually arrives; this
+    /// method never reports them as delivered. Returns how many were written.
+    pub async fn resume_outbox(&mut self, outbox: &mut Outbox) -> Result<usize, NodeError> {
+        self.check_usable()?;
+        let pending: Vec<(MessageId, Vec<u8>)> = outbox
+            .resendable()
+            .map(|entry| (entry.id(), entry.payload().to_vec()))
+            .collect();
+        let mut resent = 0;
+        for (id, payload) in pending {
+            self.connection.send_message_with_id(id, &payload).await?;
+            outbox.mark_resent(id)?;
+            resent += 1;
+        }
+        Ok(resent)
+    }
+
+    /// Receive one tracked event while maintaining acknowledgements and dedup.
+    ///
+    /// Ack-control messages update `outbox` and are returned as
+    /// [`TrackedEvent::Acknowledged`]. A fresh message is acknowledged
+    /// best-effort and returned with `ack_sent` telling whether that
+    /// acknowledgement was written. A duplicate is not returned as new
+    /// payload; the caller sees only its id. Ping frames are answered and
+    /// skipped.
+    pub async fn next_tracked(
+        &mut self,
+        dedup: &mut InboundDedup,
+        outbox: &mut Outbox,
+    ) -> Result<TrackedEvent, NodeError> {
+        loop {
+            match self.recv_frame().await? {
+                Frame::Message(message) => {
+                    if let Some(acked) = vecspear_protocol::parse_ack_control(&message) {
+                        outbox.acknowledge(acked);
+                        return Ok(TrackedEvent::Acknowledged { id: acked });
+                    }
+                    let outcome = dedup.check_and_record(message.id);
+                    let ack_sent = self
+                        .send_frame(&Frame::Message(vecspear_protocol::ack_control(message.id)))
+                        .await
+                        .is_ok();
+                    return match outcome {
+                        DedupOutcome::Fresh => Ok(TrackedEvent::Delivered {
+                            id: message.id,
+                            payload: message.payload,
+                            ack_sent,
+                        }),
+                        DedupOutcome::Duplicate => Ok(TrackedEvent::Duplicate { id: message.id }),
+                    };
+                }
+                Frame::Ping(ping) => {
+                    self.send_frame(&Frame::Pong(Pong { nonce: ping.nonce }))
+                        .await?;
+                }
+                Frame::Pong(_) => {}
+                Frame::Close(close) => {
+                    return Err(NodeError::PeerClosed {
+                        code: close.code,
+                        reason: close.reason,
+                    })
+                }
+                Frame::Error(error) => {
+                    return Err(NodeError::PeerProtocolError {
+                        code: error.code,
+                        message: error.message,
+                    })
+                }
+                other => return Err(NodeError::UnexpectedFrame(format!("{:?}", other.kind()))),
+            }
+        }
+    }
+
+    /// Bounded path state and transition history.
+    pub fn path_diagnostics(&self) -> PathDiagnostics {
+        self.connection.path_diagnostics()
+    }
+
+    /// Feed an externally detected network change into the path state.
+    ///
+    /// The runtime does not watch OS interfaces itself; a platform adapter or
+    /// the application supplies events. Illegal transitions are typed errors
+    /// and change nothing.
+    pub fn note_path_event(&mut self, event: PathEvent) -> Result<PathDiagnostics, NodeError> {
+        Ok(self.connection.note_path_event(event)?)
+    }
+
+    /// Re-read the local and peer addresses and record any change.
+    ///
+    /// This marks the path suspect when an address moved. It never validates
+    /// the new path by itself.
+    pub fn refresh_path(&mut self) -> Result<PathDiagnostics, NodeError> {
+        Ok(self.connection.refresh_path()?)
+    }
+
+    /// Whether this side can attempt QUIC path migration.
+    ///
+    /// Only the connection initiator can. The accept side must reconnect.
+    pub fn can_migrate(&self) -> bool {
+        self.connection.is_initiator()
+    }
+
+    /// Try to move this session to a new local UDP socket and validate it.
+    ///
+    /// Each attempt binds `bind_addr` (port 0 is allowed), rebinds the QUIC
+    /// endpoint, then sends a ping and waits for a peer frame. The path is
+    /// reported as migrated only after the peer's pong or another peer frame
+    /// arrives. On failure the connection is closed with
+    /// [`PATH_MIGRATION_CLOSE_CODE`] because a successful rebind cannot be
+    /// rolled back portably; the error is retryable and the caller must build
+    /// a fresh direct connection with [`connect_with_retry`].
+    ///
+    /// This works only when the new address can reach the peer without a new
+    /// NAT mapping (for example a LAN address change) or when the NAT mapping
+    /// is endpoint-independent. It is not proof that Wi-Fi to mobile-data
+    /// switching works.
+    pub async fn migrate_local_addr(
+        &mut self,
+        bind_addr: SocketAddr,
+        policy: PathPolicy,
+    ) -> Result<PathMigrationReport, NodeError> {
+        self.check_usable()?;
+        policy
+            .validate()
+            .map_err(|error| NodeError::BadConfig(error.to_string()))?;
+        if !self.connection.is_initiator() {
+            return Err(NodeError::PathMigrationUnsupported);
+        }
+        let started = Instant::now();
+        let mut last_reason = PathFailureKind::AttemptsExhausted;
+        for attempt in 1..=policy.max_attempts {
+            let socket = match StdUdpSocket::bind(bind_addr) {
+                Ok(socket) => socket,
+                Err(_) => {
+                    last_reason = PathFailureKind::InvalidAddress;
+                    break;
+                }
+            };
+            if socket.set_nonblocking(true).is_err() {
+                last_reason = PathFailureKind::InvalidAddress;
+                break;
+            }
+            match self.connection.rebind_local(socket) {
+                Ok(_) => {}
+                Err(SessionError::PathMigrationUnsupported) => {
+                    return Err(NodeError::PathMigrationUnsupported)
+                }
+                Err(_) => {
+                    last_reason = PathFailureKind::RebindRejected;
+                    continue;
+                }
+            }
+            self.connection
+                .note_path_event(PathEvent::MigrationStarted { attempt })?;
+            let nonce = rand::rng().next_u64();
+            self.connection
+                .send_frame(&Frame::Ping(Ping { nonce }))
+                .await?;
+            match self
+                .validate_new_path(nonce, policy.validation_timeout)
+                .await
+            {
+                Ok(()) => {
+                    self.connection
+                        .note_path_event(PathEvent::MigrationValidated)?;
+                    return Ok(PathMigrationReport {
+                        attempts: attempt,
+                        diagnostics: self.connection.path_diagnostics(),
+                        elapsed: started.elapsed(),
+                    });
+                }
+                Err(reason) => {
+                    last_reason = reason;
+                    self.connection
+                        .note_path_event(PathEvent::MigrationFailed { reason })?;
+                    if !reason.is_retryable() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = self
+            .connection
+            .note_path_event(PathEvent::ReconnectRequired);
+        self.connection
+            .closer()
+            .close(PATH_MIGRATION_CLOSE_CODE, PATH_MIGRATION_CLOSE_REASON);
+        Err(NodeError::PathMigrationFailed {
+            attempts: policy.max_attempts,
+            reason: last_reason,
+        })
+    }
+
+    /// Wait for evidence that the rebound path works.
+    ///
+    /// A matching pong proves both directions. Other peer frames are kept for
+    /// the next [`PeerSession::recv_frame`] call; the deferral is bounded.
+    async fn validate_new_path(
+        &mut self,
+        nonce: u64,
+        timeout: Duration,
+    ) -> Result<(), PathFailureKind> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(PathFailureKind::ValidationTimeout);
+            }
+            let frame = match tokio::time::timeout(remaining, self.connection.recv_frame()).await {
+                Err(_) => return Err(PathFailureKind::ValidationTimeout),
+                Ok(Err(SessionError::Connection(_))) => return Err(PathFailureKind::PeerClosed),
+                Ok(Err(_)) => return Err(PathFailureKind::PeerProtocolError),
+                Ok(Ok(frame)) => frame,
+            };
+            match frame {
+                Frame::Pong(pong) if pong.nonce == nonce => return Ok(()),
+                Frame::Pong(_) => {}
+                Frame::Ping(ping) => {
+                    self.connection
+                        .send_frame(&Frame::Pong(Pong { nonce: ping.nonce }))
+                        .await
+                        .map_err(|_| PathFailureKind::PeerProtocolError)?;
+                }
+                Frame::Message(message) => {
+                    if self.deferred.len() >= MAX_DEFERRED_FRAMES {
+                        return Err(PathFailureKind::DeferredOverflow);
+                    }
+                    self.deferred.push_back(Frame::Message(message));
+                }
+                Frame::Close(_) => return Err(PathFailureKind::PeerClosed),
+                Frame::Error(_) => return Err(PathFailureKind::PeerProtocolError),
+                other => {
+                    if self.deferred.len() >= MAX_DEFERRED_FRAMES {
+                        return Err(PathFailureKind::DeferredOverflow);
+                    }
+                    self.deferred.push_back(other);
+                }
+            }
+        }
     }
 
     /// Send a message and wait for the next message frame from the peer.
@@ -1456,6 +1823,23 @@ pub enum NodeError {
     /// Frame was not expected in this position.
     #[error("unexpected frame {0}")]
     UnexpectedFrame(String),
+    /// Path migration was requested on the QUIC server (accept) side.
+    #[error("path migration is not supported on the QUIC server side; reconnect directly")]
+    PathMigrationUnsupported,
+    /// Path migration failed validation and the session was closed.
+    ///
+    /// The error is retryable through a fresh direct connection. The caller
+    /// must not assume the old path still works.
+    #[error("path migration failed after {attempts} attempt(s): {reason}")]
+    PathMigrationFailed {
+        /// Attempts made.
+        attempts: u32,
+        /// Classified reason.
+        reason: PathFailureKind,
+    },
+    /// Resume bookkeeping failed.
+    #[error(transparent)]
+    Resume(#[from] vecspear_transport::ResumeError),
 }
 
 impl NodeError {
@@ -1467,6 +1851,7 @@ impl NodeError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Punch(_) => true,
+            Self::PathMigrationUnsupported | Self::PathMigrationFailed { .. } => true,
             Self::Transport(error) => matches!(
                 error,
                 TransportError::ConnectTimeout
@@ -1497,6 +1882,15 @@ impl NodeError {
                 Some(Reachability::TimedOut)
             }
             Self::Transport(TransportError::Endpoint(error)) => Reachability::from_io_error(error),
+            Self::PathMigrationFailed { reason, .. } => match reason {
+                PathFailureKind::ValidationTimeout | PathFailureKind::AttemptsExhausted => {
+                    Some(Reachability::TimedOut)
+                }
+                PathFailureKind::RebindRejected | PathFailureKind::InvalidAddress => {
+                    Some(Reachability::Unreachable)
+                }
+                _ => None,
+            },
             _ => None,
         }
     }

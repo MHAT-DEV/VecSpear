@@ -32,6 +32,9 @@ Maturity is never inferred from portability or from an API existing. A row is
 | Session status and close detail | Implemented, tested | `PeerSession::status`, `close_reason`, `is_closed`, `wait_closed` | Transport connection-status tests; `session_status`. |
 | Path metrics and counters | Implemented | `PeerSession::metrics`, `stats` | `manual_pairing`, `session_status`. |
 | Bounded reconnect with backoff | Implemented, tested | `ReconnectPolicy`, `Jitter`, `retry_with_backoff`, `retry_with_jitter`, `connect_with_retry` | Runtime resilience tests; `reconnect_retry`. Only retryable errors are retried; no relay fallback. |
+| Network path state and validated migration | Experimental | `PeerSession::migrate_local_addr`, `path_diagnostics`, `note_path_event`, `refresh_path`, `PathState`, `PathPolicy`, `PathDiagnostics` | Loopback integration tests (`paths`); initiator only; no OS interface watcher; no Wi-Fi/mobile/NAT-rebinding evidence. ADR 0022. |
+| Stable-id resume and bounded dedup | Experimental | `PeerSession::send_tracked`, `resume_outbox`, `next_tracked`, `Outbox`, `InboundDedup`, `TrackedEvent` | Loopback reconnect test (`paths`); bounded window is at-least-once, not exactly-once; no persistence across processes. |
+| Candidate-pair ordered punch targets | Implemented, tested | Internal `CheckList`; `vecspear_connectivity::pair` | Connectivity pair tests. Ordering is a heuristic, not reachability proof. |
 | Coarse reachability classification | Implemented | `NodeError::reachability`, `Reachability` | Best-effort label from the observed error; not an active probe. |
 | Revocation of peers and local identity | Implemented, tested | `RevocationRegistry`, `NodeConfig::revoked_peers`, `PeerSession::revocation_exhausted` | In-process only: closes matching live sessions on nodes sharing the registry. No remote notification. |
 | Identity generation binding | Implemented, tested | `NodeConfig::session_binding`, `identity_generation`, `identity_generation_source`, `PeerSession::check_binding`, `NodeError::StaleSession` | In-process check only; the runtime does not read the lifecycle directory, and a bump is observed on the next operation. Not a remote revocation. |
@@ -55,7 +58,12 @@ Maturity is never inferred from portability or from an API existing. A row is
 | `DeviceSigner` abstraction | Implemented, partial | Software signer and mock hardware tests only; no TPM, Secure Enclave or Android Keystore adapter. |
 | Identity rotation, backup, restore | Implemented, tested (local) | Journaled and recoverable; no remote notification. |
 | Peer discovery records and directory | Implemented, tested (connectivity) | Bounded records, TTL purge, manual-over-discovered priority. No mDNS socket, no DHT, no runtime wiring. |
+| Candidate pairs and check list | Implemented, tested (connectivity) | Bounded ICE-inspired ordering and state; relay candidates disabled by default and unusable even when allowed. No packets sent. |
+| Group topology planning | Experimental | Bounded plans for fan-out, managed pool, tree and hierarchy; forwarding harness disabled by default and unauthenticated. Not wired to sessions. |
+| C ABI foundation | Experimental | `vecspear-ffi`: version, typed status, error text, opaque public device-id handle. No Kotlin/C#/Swift binding; no platform storage adapter. |
 | Group membership foundation | Implemented, partial | Identity-bound credentials, epochs, replay rejection; no encryption. |
+| Identity update log | Experimental | Signed chain steps are re-verified on load and merge; offline replica sync; revocation knowledge is local only, with no gossip or CRL transport. |
+| Mailbox storage foundation | Experimental | Opaque ciphertext, authenticated owner requests, bounded quota/TTL, in-memory and self-hosted file providers. Not a relay and not a delivery acknowledgement. |
 | OpenMLS group encryption | Blocked | Crate not available in the offline registry. |
 | Platform vaults (Linux/macOS/Android) | Blocked | Specified only. |
 | Hardware-backed signers | Blocked | No adapter and no hardware. |
@@ -79,6 +87,7 @@ the Windows development host.
 | `discovery_directory` | Manual and discovered records, TTL purge, ticket still required. | Discovery is a hint, not authentication. |
 | `ticket_errors` | Typed ticket and candidate-policy failures. | Loopback only. |
 | `punch_wire` | V2, V3 and the mixed pair that times out. | Loopback only. |
+| `path_migration` | Initiator socket rebind, path validation, stable-id send and acknowledgement. | Loopback only; no Wi-Fi/mobile transition. |
 
 ## 4. API friction observed
 
@@ -104,7 +113,8 @@ it is feedback for a later design round.
 
 These are documented product limits, not regressions to "fix" silently:
 
-- No relay, proxy or store-and-forward path, by design.
+- No relay or proxy path. The only store-and-forward facility is the optional
+  mailbox, which stores opaque ciphertext and never delivers to a session.
 - No real-device LAN, NAT, CGNAT or firewall evidence in this repository.
 - No peer discovery transport (mDNS/DHT) and no runtime dialing from discovery
   records.

@@ -1259,6 +1259,7 @@ fn candidate_json(candidate: &Candidate) -> Value {
         "kind": match candidate.kind {
             vecspear_connectivity::CandidateKind::Host => "host",
             vecspear_connectivity::CandidateKind::ServerReflexive => "server_reflexive",
+            vecspear_connectivity::CandidateKind::Relay => "relay",
         },
         "addr": candidate.addr.to_string(),
         "priority": candidate.priority,

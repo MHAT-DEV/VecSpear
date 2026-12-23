@@ -39,6 +39,10 @@
 //!   Runtime QUIC integration is not implemented. An offline member is never
 //!   silently queued: sending to it is a typed transport error and retrying is
 //!   the caller's job.
+//! - Bounded topology planning ([`TopologyPlan`]) with per-kind policies,
+//!   explicit direct-versus-forwarded routes and metrics. Forwarding is an
+//!   experimental in-memory harness policy only: without MLS it has no
+//!   end-to-end authentication and is not secure.
 //!
 //! # What is not implemented
 //!
@@ -56,6 +60,7 @@ pub mod message;
 pub mod policy;
 pub mod session;
 pub mod state;
+pub mod topology;
 pub mod transport;
 
 pub use cipher::{GroupCipher, MessageContext, UnavailableCipher};
@@ -74,6 +79,13 @@ pub use session::{GroupSession, SentMessage};
 pub use state::{
     CommitSummary, GroupError, GroupState, PendingChange, Proposal, ProposalKind,
     MAX_PENDING_CHANGES,
+};
+pub use topology::{
+    classify_delivery, DeliveryClass, ForwardFrame, ForwardingError, ForwardingPolicy,
+    ForwardingQueue, ObservedDelivery, Route, TopologyError, TopologyKind, TopologyMetrics,
+    TopologyPlan, TopologyPolicy, ABSOLUTE_MAX_CHILDREN, ABSOLUTE_MAX_CONNECTIONS,
+    ABSOLUTE_MAX_DEPTH, ABSOLUTE_MAX_DIRECT_PEERS, ABSOLUTE_MAX_FORWARDING_HOPS,
+    ABSOLUTE_MAX_QUEUE,
 };
 pub use transport::{
     GroupTransport, InMemoryDirectTransport, InMemoryTransportError, MAX_TRANSPORT_FRAME_BYTES,
