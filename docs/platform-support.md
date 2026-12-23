@@ -25,6 +25,7 @@ platform this workspace has been exercised on.
 | Workspace build (`cargo build/check`) | **Tested** | **Not tested** | **Not tested** | **Not supported** (no target/toolchain) | `ci.yml` is prepared for ubuntu/windows/macos but has never run: the workspace is not a git repository. |
 | Unit and integration tests | **Tested** | **Not tested** | **Not tested** | **Not tested** | `cargo test --workspace` on the host. CI for other OSes is unrun. |
 | Direct QUIC loopback session | **Tested** | **Not tested** | **Not tested** | **Not tested** | Runtime loopback tests and the `loopback_direct` example. |
+| Runnable runtime examples (loopback) | **Tested** | **Not tested** | **Not tested** | **Not supported** | Every example under `crates/vecspear-runtime/examples/` is compiled and executed on the host; see `docs/getting-started.md`. |
 | UDP hole punching, V2 (default) | **Tested** same-host only | **Not tested** | **Not tested** | **Not tested** | Punch and runtime tests on loopback. |
 | UDP hole punching, V3 (authenticated, opt-in) | **Tested** same-host only | **Not tested** | **Not tested** | **Not tested** | `punch_wire` example and lifecycle tests. |
 | STUN binding client | **Tested** (RFC 5769 vectors, mock server) | **Not tested** | **Not tested** | **Not tested** | Connectivity tests on the host. |

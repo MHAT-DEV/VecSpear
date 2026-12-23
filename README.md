@@ -35,11 +35,11 @@ Language SDKs are planned on top of a future stable C ABI, not implemented today
 ```text
 vecspear-core          shared limits and protocol constants
 vecspear-identity      Ed25519 device identity, DeviceSigner, key stores, lifecycle
-vecspear-protocol      versioned frame codec and identity transcript
-vecspear-connectivity  candidates, signed tickets, STUN subset, hole punching V2/V3
-vecspear-transport     direct QUIC endpoint, admission bounds, authenticated sessions
+vecspear-protocol      versioned frame codec, identity transcript, ack control messages
+vecspear-connectivity  candidates, signed tickets, discovery records, STUN subset, hole punching V2/V3
+vecspear-transport     direct QUIC endpoint, admission bounds, authenticated sessions, messaging layer
 vecspear-group         group credential/epoch foundation (OpenMLS not integrated)
-vecspear-runtime       Node and PeerSession: bind, punch, connect/accept, messaging
+vecspear-runtime       Node and PeerSession: bind, punch, connect/accept, messaging, retry helpers
 examples/two-peers     two-process demo, JSONL probe output and aggregator
 ```
 
@@ -84,13 +84,18 @@ to be papered over with a relay.
 | `DeviceSigner` | PARTIAL | Software and mock hardware tested; no platform signer adapter |
 | Identity rotation/revocation | PARTIAL | Local lifecycle, journaled rotation; no remote notification |
 | Live revocation enforcement | IMPLEMENTED, TESTED | In-process registry closes matching sessions; no remote notification |
+| Reconnect with capped backoff | IMPLEMENTED, TESTED | `ReconnectPolicy`, `retry_with_backoff`, `connect_with_retry`; retryable errors only, no relay fallback |
+| Peer discovery directory | PARTIAL | Bounded records and directory in `vecspear-connectivity`; the runtime does not dial from it yet |
+| Delivery acknowledgement | PARTIAL | Transport messaging layer tracks per-message acknowledgement; not exposed by the runtime |
+| Multi-peer on one node | NOT IMPLEMENTED | One `Node` establishes one session; run one pair of nodes per session |
 | Group messaging foundation | PARTIAL | Identity-bound credentials and epoch state only; no encryption |
 | OpenMLS group encryption | BLOCKED | Not available in the offline environment |
 | Platform vaults (Linux/macOS/Android) | BLOCKED | Specified only, not implemented or tested |
 | FFI and language SDKs | NOT STARTED | Phase 5 |
 | Relay or forwarding | NOT IMPLEMENTED | Deliberately out of scope |
 
-See `docs/platform-support.md` for the platform matrix and
+See `docs/feature-maturity.md` for the detailed capability matrix,
+`docs/platform-support.md` for the platform matrix and
 `docs/security-model.md` for the threat model.
 
 ## Installation and usage
@@ -132,13 +137,22 @@ has not been validated on real devices in this repository.
 
 ```console
 cargo run -p vecspear-runtime --example loopback_direct
+cargo run -p vecspear-runtime --example manual_pairing
+cargo run -p vecspear-runtime --example multi_session_process
+cargo run -p vecspear-runtime --example session_status
+cargo run -p vecspear-runtime --example delivery_ack_manual
+cargo run -p vecspear-runtime --example reconnect_retry
+cargo run -p vecspear-runtime --example discovery_directory
 cargo run -p vecspear-runtime --example ticket_errors
 cargo run -p vecspear-runtime --example punch_wire
 cargo run -p vecspear-example-two-peers -- --help
 ```
 
-The `two-peers` example is a two-process direct demo with JSONL probe output and
-an `aggregate` tool. See `docs/getting-started.md`.
+The runtime examples cover direct pairing, bidirectional messaging, several
+sessions in one process, session status, bounded retry and the discovery
+directory. They are loopback-only and use public APIs. The `two-peers` example
+is a two-process direct demo with JSONL probe output and an `aggregate` tool.
+See `docs/getting-started.md`.
 
 ## Platform support
 

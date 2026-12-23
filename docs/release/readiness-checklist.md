@@ -20,7 +20,7 @@ the Git plan is in `git-baseline.md`; bounded commands are in
 | Locked check | `cargo check --workspace --all-targets --locked --offline` | exit 0 (warm build) |
 | Formatting | `cargo fmt --all -- --check` | exit 0 (round-3 Lead-run on the integrated tree) |
 | Clippy | `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | exit 0 |
-| Tests | `cargo test --workspace --locked --offline --quiet` | exit 0; 617 passed, 0 failed, 1 ignored (final Lead-run count) |
+| Tests | `cargo test --workspace --locked --offline --quiet` | exit 0; 666 passed, 0 failed, 1 ignored (final Lead-run count) |
 | Field-tool suite | `cargo test -p vecspear-example-two-peers --locked --offline` | exit 0; 36 passed, 0 failed (aggregate unit 24, probe unit 5, aggregate CLI 3, failure records 2, punch timeout 1, two-process 1) |
 | Documentation | `cargo doc --workspace --no-deps --locked --offline` with `RUSTDOCFLAGS=-D warnings` | exit 0 |
 | License inventory | `pwsh -NoProfile -File scripts/license-inventory.ps1` | exit 0; wrote 165 packages; output identical to the existing file |

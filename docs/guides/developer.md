@@ -205,6 +205,11 @@ material.
   punch.
 - Doc examples are compiled and run by `cargo test --doc`; keep them
   self-contained and offline.
+- Runnable examples live in `<crate>/examples/`. The runtime examples are part
+  of the developer-facing contract: each one must pass
+  `cargo check -p vecspear-runtime --examples --locked --offline` and actually
+  run, bounded and on loopback, before it is documented. Do not add an example
+  that needs a network service, a second machine or manual interaction.
 - The two-process demo is the only cross-process test. It asserts matching
   session ids and JSONL with no payload text.
 - A flaky test is a bug. Prefer waiting for an observable state over a fixed
@@ -243,6 +248,7 @@ the sample size.
 | --- | --- |
 | `planned.md` | Roadmap, phases, progress log, blockers |
 | `docs/architecture.md` | Layers, data flow, trust boundaries, risks |
+| `docs/feature-maturity.md` | Capability status: implemented, tested, partial, blocked |
 | `docs/protocol.md` | Wire formats, handshake, ticket, punch, error codes |
 | `docs/connectivity.md` | NAT traversal procedure and evidence |
 | `docs/security-model.md` | Threat model and authentication assumptions |

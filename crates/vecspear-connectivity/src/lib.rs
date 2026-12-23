@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod candidate;
+pub mod discovery;
 pub mod punch;
 pub mod stun;
 pub mod ticket;
@@ -16,6 +17,11 @@ pub(crate) fn is_oversized_datagram_error(err: &std::io::Error) -> bool {
 
 pub use candidate::{
     dedupe_candidates, Candidate, CandidateError, CandidateKind, CandidatePolicy, MAX_CANDIDATES,
+};
+pub use discovery::{
+    DiscoveryError, DiscoveryOrigin, DiscoveryRecord, DiscoverySource, MemoryDiscoverySource,
+    PeerDirectory, PeerEvent, UpsertOutcome, EVENT_BUFFER, MAX_DIRECTORY_ENTRIES,
+    MAX_RECORD_ADDRESSES, MAX_RECORD_TTL, MAX_SERVICE_NAME_LEN,
 };
 pub use punch::{punch, punch_cookie, PunchConfig, PunchError, PunchResult, PunchWire};
 pub use stun::{

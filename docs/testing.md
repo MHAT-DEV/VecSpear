@@ -15,7 +15,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-All three pass at integration (Lead-run). `cargo test --workspace`: **617
+All three pass at integration (Lead-run). `cargo test --workspace`: **666
 passed, 0 failed, 1 ignored** (the ignored test is the punch completion
 benchmark). `cargo test --workspace --locked` gives the same result.
 `cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS=-D warnings`
@@ -25,7 +25,8 @@ also passes.
 
 | Package | Binary | Tests | Result |
 | --- | --- | --- | --- |
-| vecspear-connectivity | lib | 74 (1 ignored bench) | pass |
+| vecspear-connectivity | lib | 77 (1 ignored bench) | pass |
+| vecspear-connectivity | tests/discovery.rs | 19 | pass |
 | vecspear-connectivity | tests/no_payload_path.rs | 2 | pass |
 | vecspear-connectivity | tests/parser_malformed.rs | 36 | pass |
 | vecspear-connectivity | tests/platform_udp.rs | 7 | pass |
@@ -44,14 +45,16 @@ also passes.
 | vecspear-identity | tests/keystore_security.rs | 16 | pass |
 | vecspear-identity | tests/lifecycle.rs | 14 | pass |
 | vecspear-identity | tests/lifecycle_store.rs | 35 | pass |
-| vecspear-protocol | lib | 13 | pass |
+| vecspear-protocol | lib | 14 | pass |
 | vecspear-protocol | tests/malformed.rs | 25 | pass |
 | vecspear-runtime | lib | 14 | pass |
 | vecspear-runtime | tests/identity_persistence.rs | 2 | pass |
 | vecspear-runtime | tests/identity_session.rs | 18 | pass |
 | vecspear-runtime | tests/lifecycle.rs | 14 | pass |
 | vecspear-runtime | tests/reliability.rs | 7 | pass |
-| vecspear-transport | lib | 13 | pass |
+| vecspear-runtime | tests/resilience.rs | 15 | pass |
+| vecspear-transport | lib | 15 | pass |
+| vecspear-transport | tests/messaging.rs | 9 | pass |
 | vecspear-transport | tests/accept_race.rs | 1 | pass |
 | vecspear-transport | tests/accept_resilience.rs | 1 | pass |
 | vecspear-transport | tests/admission.rs | 9 | pass |
@@ -75,7 +78,7 @@ also passes.
 | vecspear-example-two-peers | tests/two_process.rs | 1 | pass |
 | doc-tests (all crates) | - | 3 | pass |
 
-Total: **617 automated tests, 0 failed, 1 ignored**.
+Total: **666 automated tests, 0 failed, 1 ignored**.
 
 ## 3. Coverage added or strengthened
 
@@ -341,6 +344,34 @@ Round 10 (security remediation and release preparation):
   `Truncated`; a genuinely corrupt file still fails closed after the bounded
   window.
 
+Round 11 (peer discovery, reliable messaging, network resilience):
+
+- **Peer discovery** (`connectivity` lib 77, `discovery.rs` 19): bounded
+  `DiscoveryRecord` validation (DeviceId must hash from the advertised key,
+  `verified()` is always false), a 128-entry `PeerDirectory` with manual-sticky
+  entries, duplicate suppression, TTL expiry and bounded broadcast events. A
+  dependency-free mDNS querier/parser is feature-gated (`mdns`); no live
+  multicast test or responder is claimed. The `mdns` crate remains unusable
+  offline.
+- **Reliable direct messaging** (`protocol` lib 14, `transport` lib 15,
+  `messaging.rs` 9): explicit `SentLocal` / `AcknowledgedRemote` /
+  `NotDelivered` semantics, application acks encoded inside existing `Message`
+  frames (no new frame kind or version bump), one writer and one reader task,
+  bounded queues with `QueueFull`, send deadlines, cancellation-safe enqueue and
+  typed close reasons. QUIC transmission is never called application delivery.
+- **Network resilience** (`runtime/tests/resilience.rs` 15): registry capacity
+  exhaustion fails closed for admission and live sessions; a shared
+  `AtomicU64` generation source supersedes running sessions; jittered bounded
+  backoff; reachability classification from real errors. Fresh node and socket
+  per retry attempt; no interface-change detection is claimed.
+- **Developer experience**: nine runtime examples executed, including manual
+  pairing, two independent sessions in one process, session status, manual
+  delivery ack, reconnect retry and discovery directory; feature-maturity,
+  troubleshooting, architecture and platform docs updated.
+- **Limits**: no runtime bridge to `MessagingSession`; one `Node` still serves
+  one session; discovery has no runtime ticket bridge; no remote revocation;
+  no group encryption.
+
 ## 4. Machine-readable probe output
 
 `two-peers` emits JSON Lines (schema `vecspear.netprobe/1`) with `--json`, and
@@ -380,7 +411,7 @@ lines are counted and cause exit code 1.
 
 ### Workspace
 
-`cargo test --workspace`: 617 passed, 0 failed, 1 ignored (Lead-run integration;
+`cargo test --workspace`: 666 passed, 0 failed, 1 ignored (Lead-run integration;
 `--locked` and `--locked --offline` give the same result and the inventory above
 sums to the total).
 

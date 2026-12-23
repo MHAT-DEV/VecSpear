@@ -2,7 +2,7 @@
 
 Status: Phase 0 complete; Phase 1 prototype implemented; Phase 1 acceptance open
 pending real-device LAN/NAT/CGNAT evidence (see `planned.md`).
-Last updated: 2026-12-22.
+Last updated: 2026-12-23.
 
 ## 1. Invariants
 
@@ -34,9 +34,9 @@ review cover that gap.
 | Public API | `vecspear-runtime` | `Node`, `PeerSession` |
 | Runtime | `vecspear-runtime` | Tokio-based, one session per node, explicit punch wire selection |
 | Identity | `vecspear-identity` | Ed25519 device key/id, `DeviceSigner`, encrypted `KeyStore` (v2 AEAD; DPAPI key on Windows), lifecycle rotation/revocation |
-| Discovery | `vecspear-connectivity` (tickets) | Out-of-band signed tickets; mDNS/DHT later |
+| Discovery | `vecspear-connectivity` (tickets, peer directory) | Out-of-band signed tickets; bounded discovery records and directory (no mDNS/DHT transport, not yet consumed by the runtime) |
 | Connectivity | `vecspear-connectivity` | candidates, STUN, UDP hole punching (V2 default, authenticated V3 opt-in), ticket replay policy |
-| Transport | `vecspear-transport` | direct QUIC (quinn), framed streams, bounded incoming and established-session resources |
+| Transport | `vecspear-transport` | direct QUIC (quinn), framed streams, reliable messaging layer, bounded incoming and established-session resources |
 | Security | `vecspear-transport` + `vecspear-protocol` | session-bound Ed25519 auth through `DeviceSigner`; MLS later |
 | Group engine | `vecspear-group` | Foundation only: identity-bound credentials, epoch state, replay rejection; OpenMLS not integrated |
 | Sync | not created | Phase 4 |
@@ -161,8 +161,10 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
 2. **Punch races candidates, QUIC does not.** Every round probes all
    candidates and the first ack wins, but QUIC dials only that acknowledged
    address. Parallel QUIC attempts and migration are future work.
-3. **No discovery.** Peers need an out-of-band ticket exchange; mDNS/DHT are not
-   implemented.
+3. **Discovery is not wired to dialing.** The connectivity crate has bounded
+   discovery records and a peer directory, but the runtime does not consume
+   them: peers still need an out-of-band ticket exchange, and a discovery
+   record is a hint, never authentication.
 4. **One session per node.** The socket is consumed by the first session.
 5. **TLS verifier accepts any certificate.** Authentication depends entirely on
    the VecSpear auth exchange; a bug there is a full MITM. This is recorded in

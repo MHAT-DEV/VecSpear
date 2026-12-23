@@ -120,11 +120,87 @@ pub struct Pong {
 #[serde(deny_unknown_fields)]
 pub struct Message {
     /// Message identifier used for deduplication.
+    ///
+    /// Acknowledgement control messages derive this id from the acknowledged
+    /// message; see [`ack_control`].
     #[serde(with = "serde_bytes")]
     pub id: [u8; 16],
     /// Opaque application payload.
+    ///
+    /// Payloads beginning with [`CONTROL_MESSAGE_PREFIX`] are reserved for
+    /// protocol control messages and must not be produced by applications.
     #[serde(with = "serde_bytes")]
     pub payload: Vec<u8>,
+}
+
+/// Reserved prefix of an application-level control message carried inside a
+/// [`Message`] frame.
+///
+/// Control messages reuse the ordinary message frame on purpose: protocol v1
+/// peers that do not know about them still decode a valid [`Message`] and can
+/// treat the payload as opaque application data. No frame kind is added, so
+/// the protocol version does not change. Applications must not send payloads
+/// beginning with this prefix.
+pub const CONTROL_MESSAGE_PREFIX: &[u8] = b"VecSpear control v1\0";
+
+/// Length of an acknowledgement control payload: the reserved prefix plus the
+/// 16-byte acknowledged message id.
+pub const ACK_CONTROL_PAYLOAD_LEN: usize = CONTROL_MESSAGE_PREFIX.len() + 16;
+
+/// Domain separator for the id of an acknowledgement control message.
+const ACK_CONTROL_ID_DOMAIN: &[u8] = b"VecSpear ack id v1";
+
+/// Message id used by the acknowledgement control message for `acknowledged`.
+///
+/// The id is derived from the acknowledged id so that a control message is
+/// self-consistent: [`ack_control`] produces it and [`parse_ack_control`]
+/// requires it. An application payload that merely begins with the reserved
+/// prefix is therefore not mistaken for an acknowledgement.
+pub fn ack_control_id(acknowledged: [u8; 16]) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(ACK_CONTROL_ID_DOMAIN);
+    hasher.update(acknowledged);
+    let digest = hasher.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id
+}
+
+/// Build the acknowledgement control message for `acknowledged`.
+///
+/// The result is an ordinary [`Message`], so it travels in the same frame as
+/// application data and needs no protocol change.
+pub fn ack_control(acknowledged: [u8; 16]) -> Message {
+    let mut payload = Vec::with_capacity(ACK_CONTROL_PAYLOAD_LEN);
+    payload.extend_from_slice(CONTROL_MESSAGE_PREFIX);
+    payload.extend_from_slice(&acknowledged);
+    Message {
+        id: ack_control_id(acknowledged),
+        payload,
+    }
+}
+
+/// Parse an acknowledgement control message.
+///
+/// Returns `Some(acknowledged)` only when the payload is exactly the reserved
+/// prefix followed by one id and the message id equals
+/// [`ack_control_id`] of that id. Every other message, including an
+/// application payload that starts with the prefix but has a different length
+/// or id, returns `None` and stays an application message.
+pub fn parse_ack_control(message: &Message) -> Option<[u8; 16]> {
+    if message.payload.len() != ACK_CONTROL_PAYLOAD_LEN {
+        return None;
+    }
+    let (prefix, rest) = message.payload.split_at(CONTROL_MESSAGE_PREFIX.len());
+    if prefix != CONTROL_MESSAGE_PREFIX {
+        return None;
+    }
+    let mut acknowledged = [0u8; 16];
+    acknowledged.copy_from_slice(rest);
+    if message.id != ack_control_id(acknowledged) {
+        return None;
+    }
+    Some(acknowledged)
 }
 
 /// Graceful close.
@@ -681,6 +757,32 @@ mod tests {
             encode(&frame, &mut buf, &limits),
             Err(CodecError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn ack_control_is_a_plain_message_and_roundtrips() {
+        let acknowledged = [42u8; 16];
+        let ack = ack_control(acknowledged);
+        assert_eq!(parse_ack_control(&ack), Some(acknowledged));
+        roundtrip(Frame::Message(ack.clone()));
+
+        let mut truncated = ack.clone();
+        truncated.payload.truncate(ACK_CONTROL_PAYLOAD_LEN - 1);
+        assert_eq!(parse_ack_control(&truncated), None);
+
+        let mut extended = ack.clone();
+        extended.payload.extend_from_slice(b"tail");
+        assert_eq!(parse_ack_control(&extended), None);
+
+        let mut wrong_id = ack.clone();
+        wrong_id.id = [0u8; 16];
+        assert_eq!(parse_ack_control(&wrong_id), None);
+
+        let plain = Message {
+            id: ack.id,
+            payload: b"normal payload".to_vec(),
+        };
+        assert_eq!(parse_ack_control(&plain), None);
     }
 
     #[test]

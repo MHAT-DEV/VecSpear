@@ -1483,3 +1483,43 @@ remains pending owner approval.
 Remaining BLOCKED: OpenMLS group encryption, non-Windows secure storage and
 hardware signers, remote revocation/peer notification, real-device
 LAN/NAT/CGNAT evidence, fuzz smoke and the license decision.
+
+### Session 2026-12-23 (sixteenth session) - Discovery, reliable messaging and resilience (round 11)
+
+Four streams under strict file ownership; the Lead integrated and ran the final
+gates.
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 666 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 666 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+
+Completed:
+- [x] Peer discovery and directory (`docs/proposals/discovery-round11.md`):
+      bounded, validated discovery records that are explicitly not
+      authentication; a 128-entry manual-sticky peer directory with duplicate
+      suppression, TTL expiry and bounded event subscriptions; a
+      dependency-free mDNS querier/parser behind an `mdns` feature. The `mdns`
+      crate remains unusable offline and no live multicast test is claimed.
+- [x] Reliable direct messaging (`docs/proposals/messaging-round11.md`):
+      explicit SentLocal / AcknowledgedRemote / NotDelivered semantics,
+      application acknowledgements inside existing Message frames (no wire
+      version bump), bounded writer/reader queues, send deadlines,
+      cancellation-safe operations and typed close reasons. Runtime
+      integration of `MessagingSession` remains a documented gap.
+- [x] Network resilience (`docs/proposals/resilience-round11.md`): registry
+      capacity exhaustion fails closed, a shared generation source supersedes
+      live sessions, jittered bounded backoff, and reachability
+      classification. In-process only; no remote revocation.
+- [x] Developer experience: nine runnable runtime examples, feature-maturity
+      matrix, troubleshooting guide, updated architecture/getting-started/
+      platform docs and README.
+
+GitHub topics were retried and are now set on MHAT-DEV/VecSpear.
+
+Phase 2: acceptance passes locally. Phase 3: group foundation only; OpenMLS
+remains BLOCKED. Phase 1 external field validation, fuzzing and the license
+decision remain outstanding.

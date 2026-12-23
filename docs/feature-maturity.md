@@ -1,0 +1,115 @@
+# Feature maturity
+
+One row per capability, with the evidence that exists today. This is the
+detailed matrix: `README.md` carries the short version and
+`docs/platform-support.md` carries the per-platform view.
+
+Status vocabulary:
+
+| Status | Meaning |
+| --- | --- |
+| **Implemented, tested** | Code exists and automated tests pass on the host. |
+| **Implemented, partial** | Code exists but a documented part is missing, not wired end to end, or only covered by mock tests. |
+| **Experimental** | Public surface exists but is not wired end to end and may change without notice. |
+| **Specified only** | A design document exists; no code. |
+| **Blocked** | Cannot proceed under the current constraints (offline registry, no hardware, no second device). |
+| **Not started** | No code. |
+| **Out of scope** | Deliberately not planned. |
+
+Maturity is never inferred from portability or from an API existing. A row is
+"tested" only with a command or test that ran.
+
+## 1. Runtime API (developer surface)
+
+| Capability | Status | Public API | Evidence or gap |
+| --- | --- | --- | --- |
+| Bind a node and issue a signed ticket | Implemented, tested | `Node::bind`, `Node::ticket`, `Node::candidates` | Runtime unit tests; `loopback_direct`, `manual_pairing`. |
+| Verify a peer ticket before dialing | Implemented, tested | `Node::verify_ticket` | `ticket_errors`. |
+| Establish one direct session (punch + QUIC + identity auth) | Implemented, tested | `Node::connect`, `Node::accept` | Runtime tests; every pairing example. Loopback only; no NAT evidence. |
+| Bidirectional framed messaging | Implemented, tested | `PeerSession::send_frame`, `recv_frame`, `send_message`, `exchange` | `loopback_direct`, `manual_pairing`. One QUIC stream, `&mut self` serializes access. |
+| Message identity | Implemented | `send_message` returns `[u8; 16]` | The id is local and carried in the frame. It is not a delivery acknowledgement. |
+| Application delivery acknowledgement | Experimental (transport only) | `vecspear_transport::{MessagingSession, DeliveryStatus, DeliveryReport}` | The transport messaging layer tracks per-message acknowledgement and bounded pending tables; the types are exported at the crate root. The runtime does not yet expose the messaging layer. Applications can build a manual convention with `ack_control` / `parse_ack_control` (`delivery_ack_manual`). Do not claim runtime delivery acks. |
+| Session status and close detail | Implemented, tested | `PeerSession::status`, `close_reason`, `is_closed`, `wait_closed` | Transport connection-status tests; `session_status`. |
+| Path metrics and counters | Implemented | `PeerSession::metrics`, `stats` | `manual_pairing`, `session_status`. |
+| Bounded reconnect with backoff | Implemented, tested | `ReconnectPolicy`, `Jitter`, `retry_with_backoff`, `retry_with_jitter`, `connect_with_retry` | Runtime resilience tests; `reconnect_retry`. Only retryable errors are retried; no relay fallback. |
+| Coarse reachability classification | Implemented | `NodeError::reachability`, `Reachability` | Best-effort label from the observed error; not an active probe. |
+| Revocation of peers and local identity | Implemented, tested | `RevocationRegistry`, `NodeConfig::revoked_peers`, `PeerSession::revocation_exhausted` | In-process only: closes matching live sessions on nodes sharing the registry. No remote notification. |
+| Identity generation binding | Implemented, tested | `NodeConfig::session_binding`, `identity_generation`, `identity_generation_source`, `PeerSession::check_binding`, `NodeError::StaleSession` | In-process check only; the runtime does not read the lifecycle directory, and a bump is observed on the next operation. Not a remote revocation. |
+| Multi-peer on one node | Not implemented | - | One `Node` owns one socket and establishes one session. Run one pair of nodes per session; see `multi_session_process`. |
+| Peer discovery in the runtime | Not implemented | - | `Node::connect` takes a `Ticket`. Discovery records exist in connectivity but are not consumed by the runtime; see `discovery_directory`. |
+
+## 2. Crates and the data plane
+
+| Capability | Status | Notes |
+| --- | --- | --- |
+| Ed25519 device identity | Implemented, tested | Domain-separated `DeviceId`. |
+| Signed, expiring pairing tickets | Implemented, tested | Out-of-band bearer documents. |
+| Optional ticket replay cache | Implemented, tested | In-memory and per process; not across restarts. |
+| STUN binding client | Implemented, tested | RFC 5389 subset against a mock server and recorded vectors. No NAT traversal evidence. |
+| UDP hole punching V2 (default) | Implemented, tested | Invocation-bound `DONE`/`DONE_ACK`. |
+| Authenticated punch V3 (opt-in) | Implemented, tested | Per-datagram Ed25519; both peers must opt in; no downgrade. |
+| Direct QUIC transport | Implemented, tested | `quinn` over the punched socket. |
+| Session identity authentication | Implemented, tested | Ed25519 transcript bound to the TLS exporter. |
+| Bounded admission and resources | Implemented, tested | Per source, per node, established-session cap. |
+| Encrypted identity storage | Implemented, partial | AES-256-GCM record with a Windows DPAPI key provider. Linux/macOS/Android providers are specified only. |
+| `DeviceSigner` abstraction | Implemented, partial | Software signer and mock hardware tests only; no TPM, Secure Enclave or Android Keystore adapter. |
+| Identity rotation, backup, restore | Implemented, tested (local) | Journaled and recoverable; no remote notification. |
+| Peer discovery records and directory | Implemented, tested (connectivity) | Bounded records, TTL purge, manual-over-discovered priority. No mDNS socket, no DHT, no runtime wiring. |
+| Group membership foundation | Implemented, partial | Identity-bound credentials, epochs, replay rejection; no encryption. |
+| OpenMLS group encryption | Blocked | Crate not available in the offline registry. |
+| Platform vaults (Linux/macOS/Android) | Blocked | Specified only. |
+| Hardware-backed signers | Blocked | No adapter and no hardware. |
+| FFI and language SDKs | Not started | Phase 5. |
+| Relay or forwarding | Out of scope | Deliberate product invariant. |
+
+## 3. Examples
+
+Every example under `crates/vecspear-runtime/examples/` compiles with
+`cargo check -p vecspear-runtime --examples --locked --offline` and was run on
+the Windows development host.
+
+| Example | Shows | Limit |
+| --- | --- | --- |
+| `loopback_direct` | Two nodes, one session, both directions. | Loopback only. |
+| `manual_pairing` | Ticket text exchange, verification, outer timeout, simultaneous exchange, metrics. | Loopback only. |
+| `multi_session_process` | Two independent sessions in one process. | One pair of nodes per session; no multiplexing on one node. |
+| `session_status` | Message id, status, close reason, `wait_closed`, counters. | Status is not a delivery acknowledgement. |
+| `delivery_ack_manual` | Application-level ack convention over the reserved control message. | Manual convention; the runtime has no built-in ack. |
+| `reconnect_retry` | Retry after a punch timeout, then a new session after close. | Loopback only. |
+| `discovery_directory` | Manual and discovered records, TTL purge, ticket still required. | Discovery is a hint, not authentication. |
+| `ticket_errors` | Typed ticket and candidate-policy failures. | Loopback only. |
+| `punch_wire` | V2, V3 and the mixed pair that times out. | Loopback only. |
+
+## 4. API friction observed
+
+Recorded while writing the runtime examples. Nothing here renames a public API;
+it is feedback for a later design round.
+
+- `Node` is consumed by `connect`/`accept`, so a bound node cannot serve a
+  second peer or a retry. Every retry must rebind.
+- `connect_with_retry` takes one fixed peer ticket and rebuilds only the local
+  node. It fits transient loss against an already-listening peer; a peer that
+  starts later needs a self-contained attempt (see `reconnect_retry`, which uses
+  `retry_with_backoff`).
+- Discovery records carry addresses, but `Node::connect` accepts only a
+  `Ticket`; there is no runtime bridge between them.
+- The transport messaging layer tracks delivery acknowledgement, but
+  `PeerSession` exposes no conversion to it, so runtime users cannot reach it.
+- `send_message` returns a message id, which is easy to mistake for an
+  acknowledgement.
+- There is no single end-to-end deadline on `connect`/`accept`; callers must add
+  one with a timeout.
+
+## 5. Known gaps that are not bugs
+
+These are documented product limits, not regressions to "fix" silently:
+
+- No relay, proxy or store-and-forward path, by design.
+- No real-device LAN, NAT, CGNAT or firewall evidence in this repository.
+- No peer discovery transport (mDNS/DHT) and no runtime dialing from discovery
+  records.
+- No runtime application delivery acknowledgement.
+- No multiplexing several peers on one node.
+- No remote revocation or peer notification.
+- No group encryption until OpenMLS is integrated.
+- No post-quantum protection and no independent security audit.

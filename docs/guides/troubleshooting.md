@@ -110,7 +110,31 @@ Never pool network classes or roles, and never quote `punch_only` or `conn_ok`
 as an end-to-end success rate. The end-to-end rate is `successes / attempts`
 with its Wilson 95% interval.
 
-## 6. Quick checks
+## 6. Runtime examples
+
+The examples under `crates/vecspear-runtime/examples/` are loopback-only and
+use the public API. Common failures:
+
+- **`NoCandidates` or `Candidate(Loopback)`**: loopback candidates are rejected
+  by default. The examples opt in with
+  `CandidatePolicy { allow_loopback: true, ..CandidatePolicy::default() }`.
+  Keep that for same-host demos only.
+- **`SocketConsumed`**: one `Node` owns one socket and establishes one session.
+  `connect`/`accept` consume it. Bind a second node for a second peer; see the
+  `multi_session_process` example.
+- **No reply to a message**: there is no application delivery acknowledgement.
+  `send_message` returns a local message id, not an ack. Use `exchange` when you
+  need the peer's next message, and `status` / `close_reason` / `wait_closed` for
+  connection state.
+- **Reconnect does not happen**: reconnection is explicit. `ReconnectPolicy`
+  bounds attempts and backoff, and only retryable errors (punch failures and
+  transient transport errors) are retried. Ticket, replay, revocation and
+  binding errors are permanent. `reconnect_retry` shows a punch timeout
+  followed by a successful retry.
+- **The example hangs**: an attempt has no single built-in deadline. Wrap the
+  pairing in `tokio::time::timeout`; `manual_pairing` shows the pattern.
+
+## 7. Quick checks
 
 - Is the JSONL complete? A missing attempt record makes `aggregate` say
   `not_run`; every failure path now writes one.

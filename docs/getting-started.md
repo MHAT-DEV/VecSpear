@@ -42,10 +42,30 @@ cargo test -p vecspear-connectivity
 ## Your first direct session
 
 The runnable examples live in `crates/vecspear-runtime/examples/`. They use
-only public APIs and the crate's ordinary dependencies.
+only public APIs and the crate's ordinary dependencies. Every example is
+loopback-only; pairing is bounded by the punch and transport timeouts, and
+`manual_pairing` adds an outer end-to-end timeout.
+
+| Example | What it shows |
+| --- | --- |
+| `loopback_direct` | Two nodes, one session, one message each way. |
+| `manual_pairing` | Ticket text encode/decode, verification, an outer timeout and simultaneous bidirectional exchange. |
+| `multi_session_process` | Two independent sessions in one process; one pair of nodes per session. |
+| `session_status` | Message id, connection status, close reason, `wait_closed` and path counters. |
+| `delivery_ack_manual` | An application-level acknowledgement built from the reserved control message. |
+| `reconnect_retry` | A punch timeout is retried with capped backoff, then a new session after close. |
+| `discovery_directory` | Discovery records and directory, and why a ticket is still required to dial. |
+| `ticket_errors` | Typed ticket and policy failures. |
+| `punch_wire` | Punch V2 vs V3 and the mixed pair with no fallback. |
 
 ```powershell
 cargo run -p vecspear-runtime --example loopback_direct
+cargo run -p vecspear-runtime --example manual_pairing
+cargo run -p vecspear-runtime --example multi_session_process
+cargo run -p vecspear-runtime --example session_status
+cargo run -p vecspear-runtime --example delivery_ack_manual
+cargo run -p vecspear-runtime --example reconnect_retry
+cargo run -p vecspear-runtime --example discovery_directory
 cargo run -p vecspear-runtime --example ticket_errors
 cargo run -p vecspear-runtime --example punch_wire
 ```
@@ -148,9 +168,25 @@ cargo run -p vecspear-group --example unavailable_cipher
 delivery over in-memory links. `unavailable_cipher` shows the fail-closed cipher
 boundary.
 
+## Runtime limits you will meet
+
+- **One session per node.** `connect`/`accept` consume the `Node` and its
+  socket. For several peers, bind one pair of nodes per session
+  (`multi_session_process`).
+- **No peer discovery in the runtime.** The connectivity crate has discovery
+  records and a directory, but `Node::connect` takes a `Ticket`. Exchange it
+  out of band (`discovery_directory`).
+- **No application delivery acknowledgement.** `send_message` returns a local
+  message id, not an ack. `status`, `close_reason` and `wait_closed` report
+  connection state; QUIC's ordered stream is the delivery mechanism.
+- **Reconnection is explicit.** `ReconnectPolicy` plus `retry_with_backoff` or
+  `connect_with_retry` bound attempts and backoff. Only punch failures and
+  transient transport errors are retried.
+
 ## Where to read next
 
 - `docs/architecture.md` - crate boundaries and data flow.
+- `docs/feature-maturity.md` - what is implemented, tested, partial or missing.
 - `docs/protocol.md` - frame format, handshake transcript, wire versions.
 - `docs/security-model.md` - assets, adversaries, mitigations and known gaps.
 - `docs/connectivity.md` - candidates, tickets, STUN and hole punching.

@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,17 @@ pub use vecspear_transport::{
     RevocationError, RevocationRegistry, SessionRegistration, DEFAULT_REVOCATION_CAPACITY,
     REVOCATION_CLOSE_CODE, REVOCATION_CLOSE_REASON,
 };
+
+/// Application close code sent when a live session is superseded by an
+/// identity-generation change.
+pub const IDENTITY_SUPERSEDED_CLOSE_CODE: u16 = 2;
+
+/// Non-secret close reason sent with [`IDENTITY_SUPERSEDED_CLOSE_CODE`].
+pub const IDENTITY_SUPERSEDED_CLOSE_REASON: &str = "identity superseded";
+
+/// Non-secret close reason sent with [`REVOCATION_CLOSE_CODE`] when the
+/// revocation registry is exhausted.
+pub const REVOCATION_EXHAUSTED_CLOSE_REASON: &str = "revocation registry exhausted";
 
 /// Lifecycle state and close detail of a [`PeerSession`].
 pub use vecspear_transport::{CloseReason, ConnectionStatus};
@@ -93,6 +105,12 @@ pub struct NodeConfig {
     /// terminate live sessions on every side that uses it. When `None`, the
     /// node creates a private registry; live revocation is then only possible
     /// through the registry returned by [`Node::revocation`].
+    ///
+    /// A full registry fails closed: once it remembers
+    /// [`RevocationRegistry::capacity`] device ids, every new session is
+    /// refused with [`NodeError::RevocationRegistryExhausted`] and every live
+    /// session becomes unusable with the same error. Nothing is evicted. A
+    /// capacity of zero is therefore always exhausted.
     pub revocation: Option<Arc<RevocationRegistry>>,
     /// Optional session binding checked by [`Node::bind`].
     ///
@@ -107,7 +125,27 @@ pub struct NodeConfig {
     /// Defaults to 0. Reported by [`PeerSession::identity_generation`]. When
     /// [`NodeConfig::session_binding`] is set, `bind` requires the binding to
     /// carry this same generation.
+    ///
+    /// This is a static snapshot. To supersede a running session when the
+    /// generation changes elsewhere in the process, also set
+    /// [`NodeConfig::identity_generation_source`].
     pub identity_generation: u64,
+    /// Optional shared identity generation observed by live sessions.
+    ///
+    /// When set, every [`PeerSession`] operation compares the current value
+    /// with the generation captured when the session was established. On a
+    /// mismatch the connection is closed with
+    /// [`IDENTITY_SUPERSEDED_CLOSE_CODE`] and the operation returns
+    /// [`NodeError::StaleSession`]. New sessions are refused the same way if
+    /// the source already differs from [`NodeConfig::identity_generation`].
+    ///
+    /// This is an in-process signal only: it is not a remote revocation, not a
+    /// durable lifecycle record, and the peer cannot observe it except through
+    /// the resulting QUIC close. A bump does not wake a receive that is already
+    /// blocked; the mismatch is observed on the next operation. `None` by
+    /// default, which keeps the static [`NodeConfig::identity_generation`]
+    /// snapshot behavior unchanged.
+    pub identity_generation_source: Option<Arc<AtomicU64>>,
 }
 
 impl NodeConfig {
@@ -142,6 +180,7 @@ impl NodeConfig {
             revocation: None,
             session_binding: None,
             identity_generation: 0,
+            identity_generation_source: None,
         }
     }
 
@@ -261,6 +300,16 @@ pub struct StunObservation {
     pub mapped: SocketAddr,
 }
 
+/// Whether a registry has no room left for another revoked device id.
+///
+/// The transport registry has a fixed capacity and never evicts, so a
+/// saturated registry is exactly the exhausted state: a further revocation
+/// could not be remembered. Runtime admission and session usability checks
+/// treat that state as fail-closed.
+fn registry_exhausted(registry: &RevocationRegistry) -> bool {
+    registry.revoked_len() >= registry.capacity()
+}
+
 /// A bound node holding an unconnected UDP socket and a signed ticket.
 pub struct Node {
     config: NodeConfig,
@@ -311,7 +360,9 @@ impl Node {
         for device_id in &config.revoked_peers {
             registry
                 .revoke(*device_id)
-                .map_err(|err| NodeError::BadConfig(err.to_string()))?;
+                .map_err(|RevocationError::Full { capacity }| {
+                    NodeError::RevocationRegistryExhausted { capacity }
+                })?;
         }
         if registry.is_revoked(config.identity.device_id()) {
             return Err(NodeError::LocalIdentityRevoked);
@@ -421,6 +472,16 @@ impl Node {
         &self.registry
     }
 
+    /// Whether the revocation registry is exhausted.
+    ///
+    /// When true, the registry cannot remember another revoked device id, so
+    /// [`Node::connect`] and [`Node::accept`] refuse new sessions with
+    /// [`NodeError::RevocationRegistryExhausted`] and live sessions fail the
+    /// same way on their next operation. Nothing is evicted.
+    pub fn revocation_exhausted(&self) -> bool {
+        registry_exhausted(&self.registry)
+    }
+
     /// This node's signed pairing ticket.
     pub fn ticket(&self) -> &Ticket {
         &self.ticket
@@ -496,6 +557,38 @@ impl Node {
         Ok(())
     }
 
+    /// Fail closed when the registry cannot remember another revocation.
+    fn check_registry_capacity(&self) -> Result<(), NodeError> {
+        if registry_exhausted(&self.registry) {
+            return Err(NodeError::RevocationRegistryExhausted {
+                capacity: self.registry.capacity(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fail closed when the live identity generation moved past this node.
+    fn check_generation(&self) -> Result<(), NodeError> {
+        let Some(source) = &self.config.identity_generation_source else {
+            return Ok(());
+        };
+        let current = source.load(Ordering::Acquire);
+        if current != self.config.identity_generation {
+            return Err(NodeError::StaleSession {
+                session_generation: self.config.identity_generation,
+                current_generation: current,
+            });
+        }
+        Ok(())
+    }
+
+    /// Policy checks that must pass before any network work.
+    fn check_admission(&self, peer: &VerifiedTicket) -> Result<(), NodeError> {
+        self.check_peer_revoked(peer)?;
+        self.check_registry_capacity()?;
+        self.check_generation()
+    }
+
     /// Hole punch towards the peer and dial a direct authenticated QUIC session.
     ///
     /// # Lifecycle
@@ -524,11 +617,12 @@ impl Node {
         let started = Instant::now();
         let local_device_id = self.device_id();
         let identity_generation = self.config.identity_generation;
+        let identity_generation_source = self.config.identity_generation_source.clone();
         let session_binding = self.config.session_binding;
         let registry = Arc::clone(&self.registry);
         let verify_started = Instant::now();
         let peer = self.verify_ticket(peer_ticket)?;
-        self.check_peer_revoked(&peer)?;
+        self.check_admission(&peer)?;
         let ticket_verify = verify_started.elapsed();
         let replay = self.config.replay.clone();
         let attempt = match &replay {
@@ -569,6 +663,7 @@ impl Node {
             connection,
             local_device_id,
             identity_generation,
+            identity_generation_source,
             session_binding,
             SessionMetrics {
                 ticket_verify,
@@ -609,11 +704,12 @@ impl Node {
         let started = Instant::now();
         let local_device_id = self.device_id();
         let identity_generation = self.config.identity_generation;
+        let identity_generation_source = self.config.identity_generation_source.clone();
         let session_binding = self.config.session_binding;
         let registry = Arc::clone(&self.registry);
         let verify_started = Instant::now();
         let peer = self.verify_ticket(peer_ticket)?;
-        self.check_peer_revoked(&peer)?;
+        self.check_admission(&peer)?;
         let ticket_verify = verify_started.elapsed();
         let replay = self.config.replay.clone();
         let attempt = match &replay {
@@ -654,6 +750,7 @@ impl Node {
             connection,
             local_device_id,
             identity_generation,
+            identity_generation_source,
             session_binding,
             SessionMetrics {
                 ticket_verify,
@@ -671,12 +768,15 @@ impl Node {
 ///
 /// Registration happens before the revocation race check: if a revocation
 /// lands between the transport check and this call, the registration closes
-/// the connection and the session is refused instead of handed out.
+/// the connection and the session is refused instead of handed out. The same
+/// fail-closed checks run again after registration for an exhausted registry
+/// and a superseded identity generation.
 #[allow(clippy::too_many_arguments)]
 fn open_session(
     connection: PeerConnection,
     local_device_id: DeviceId,
     identity_generation: u64,
+    identity_generation_source: Option<Arc<AtomicU64>>,
     session_binding: Option<SessionBinding>,
     metrics: SessionMetrics,
     registry: Arc<RevocationRegistry>,
@@ -689,10 +789,32 @@ fn open_session(
     if registry.is_revoked(local_device_id) {
         return Err(NodeError::LocalIdentityRevoked);
     }
+    if registry_exhausted(&registry) {
+        connection
+            .closer()
+            .close(REVOCATION_CLOSE_CODE, REVOCATION_EXHAUSTED_CLOSE_REASON);
+        return Err(NodeError::RevocationRegistryExhausted {
+            capacity: registry.capacity(),
+        });
+    }
+    if let Some(source) = &identity_generation_source {
+        let current = source.load(Ordering::Acquire);
+        if current != identity_generation {
+            connection.closer().close(
+                IDENTITY_SUPERSEDED_CLOSE_CODE,
+                IDENTITY_SUPERSEDED_CLOSE_REASON,
+            );
+            return Err(NodeError::StaleSession {
+                session_generation: identity_generation,
+                current_generation: current,
+            });
+        }
+    }
     Ok(PeerSession {
         connection,
         local_device_id,
         identity_generation,
+        identity_generation_source,
         session_binding,
         metrics,
         registry,
@@ -724,6 +846,7 @@ pub struct PeerSession {
     connection: PeerConnection,
     local_device_id: DeviceId,
     identity_generation: u64,
+    identity_generation_source: Option<Arc<AtomicU64>>,
     session_binding: Option<SessionBinding>,
     metrics: SessionMetrics,
     registry: Arc<RevocationRegistry>,
@@ -736,6 +859,10 @@ impl std::fmt::Debug for PeerSession {
             .field("peer_id", &self.peer_device_id())
             .field("local_device_id", &self.local_device_id)
             .field("identity_generation", &self.identity_generation)
+            .field(
+                "identity_generation_source",
+                &self.identity_generation_source,
+            )
             .field("session_binding", &self.session_binding)
             .field("local_addr", &self.local_addr())
             .field("remote_addr", &self.remote_addr())
@@ -767,11 +894,22 @@ impl PeerSession {
 
     /// Identity generation the local node was bound with.
     ///
-    /// Snapshot of [`NodeConfig::identity_generation`] at bind time. A
-    /// rotation after the node was bound is not observed by this session;
-    /// rebuild the node to pick up a new generation.
+    /// Snapshot of [`NodeConfig::identity_generation`] at bind time. When
+    /// [`NodeConfig::identity_generation_source`] is configured, a later
+    /// rotation in that shared source supersedes this session: the next
+    /// operation closes the connection and returns [`NodeError::StaleSession`].
+    /// Without a source, rebuild the node to pick up a new generation.
     pub fn identity_generation(&self) -> u64 {
         self.identity_generation
+    }
+
+    /// Whether the shared revocation registry is exhausted.
+    ///
+    /// When true, the next send, receive or exchange fails with
+    /// [`NodeError::RevocationRegistryExhausted`] after closing the
+    /// connection. Nothing is evicted from the registry.
+    pub fn revocation_exhausted(&self) -> bool {
+        registry_exhausted(&self.registry)
     }
 
     /// Session binding this session was opened under, when one was configured.
@@ -789,8 +927,11 @@ impl PeerSession {
     /// The caller supplies the binding it considers current (for example from
     /// `IdentityLifecycle::session_binding`). A device or generation mismatch
     /// means the session was superseded by a rotation or restore and must be
-    /// closed and rebuilt from a fresh node. The runtime cannot perform this
-    /// check on its own because it does not own the lifecycle directory.
+    /// closed and rebuilt from a fresh node. The runtime cannot read the
+    /// lifecycle directory, but a configured
+    /// [`NodeConfig::identity_generation_source`] is also checked by session
+    /// operations, so a stale caller-supplied binding is not the only line of
+    /// defense.
     pub fn check_binding(&self, current: &SessionBinding) -> Result<(), NodeError> {
         if current.device_id() != self.local_device_id
             || current.generation() != self.identity_generation
@@ -805,8 +946,29 @@ impl PeerSession {
         Ok(())
     }
 
+    /// Fail with [`NodeError::StaleSession`] when the shared identity
+    /// generation moved past this session, closing the connection.
+    fn check_generation(&self) -> Result<(), NodeError> {
+        let Some(source) = &self.identity_generation_source else {
+            return Ok(());
+        };
+        let current = source.load(Ordering::Acquire);
+        if current != self.identity_generation {
+            self.connection.closer().close(
+                IDENTITY_SUPERSEDED_CLOSE_CODE,
+                IDENTITY_SUPERSEDED_CLOSE_REASON,
+            );
+            return Err(NodeError::StaleSession {
+                session_generation: self.identity_generation,
+                current_generation: current,
+            });
+        }
+        Ok(())
+    }
+
     /// Fail with [`NodeError::PeerRevoked`] when this session's device ids are
-    /// revoked.
+    /// revoked, or with [`NodeError::RevocationRegistryExhausted`] when the
+    /// registry can no longer remember a revocation.
     fn check_revoked(&self) -> Result<(), NodeError> {
         if self.registry.is_revoked(self.peer_device_id()) {
             return Err(NodeError::PeerRevoked {
@@ -816,7 +978,21 @@ impl PeerSession {
         if self.registry.is_revoked(self.local_device_id) {
             return Err(NodeError::LocalIdentityRevoked);
         }
+        if registry_exhausted(&self.registry) {
+            self.connection
+                .closer()
+                .close(REVOCATION_CLOSE_CODE, REVOCATION_EXHAUSTED_CLOSE_REASON);
+            return Err(NodeError::RevocationRegistryExhausted {
+                capacity: self.registry.capacity(),
+            });
+        }
         Ok(())
+    }
+
+    /// Policy checks run before every session operation.
+    fn check_usable(&self) -> Result<(), NodeError> {
+        self.check_generation()?;
+        self.check_revoked()
     }
 
     /// Current lifecycle state of the underlying QUIC connection.
@@ -887,7 +1063,7 @@ impl PeerSession {
     /// leave a partial frame on the stream. Close the session after cancelling
     /// a send.
     pub async fn send_frame(&mut self, frame: &Frame) -> Result<(), NodeError> {
-        self.check_revoked()?;
+        self.check_usable()?;
         self.connection.send_frame(frame).await?;
         Ok(())
     }
@@ -897,13 +1073,13 @@ impl PeerSession {
     /// Cancellation-safe: bytes already read are retained, so a later call
     /// resumes the same frame.
     pub async fn recv_frame(&mut self) -> Result<Frame, NodeError> {
-        self.check_revoked()?;
+        self.check_usable()?;
         Ok(self.connection.recv_frame().await?)
     }
 
     /// Send an application message and return its id.
     pub async fn send_message(&mut self, payload: &[u8]) -> Result<[u8; 16], NodeError> {
-        self.check_revoked()?;
+        self.check_usable()?;
         Ok(self.connection.send_message(payload).await?)
     }
 
@@ -1020,6 +1196,65 @@ impl ReconnectPolicy {
         let capped = seconds.min(self.max_backoff.as_secs_f64()).max(0.0);
         Duration::try_from_secs_f64(capped).unwrap_or(self.max_backoff)
     }
+
+    /// Delay before retrying after failed attempt `attempt` (0-based), with
+    /// bounded jitter.
+    ///
+    /// `sample` is a value in `[0, 1]`; values outside that range (including
+    /// NaN) are clamped to `[0, 1]`. The result is at least
+    /// [`ReconnectPolicy::backoff`] and never above
+    /// [`ReconnectPolicy::max_backoff`], so jitter only adds delay and cannot
+    /// extend the configured bound. The same inputs always produce the same
+    /// delay.
+    pub fn jittered_backoff(&self, attempt: u32, jitter: Jitter, sample: f64) -> Duration {
+        jitter.apply(self.backoff(attempt), self.max_backoff, sample)
+    }
+}
+
+/// Bounded additive jitter for reconnect backoff.
+///
+/// The jittered delay is `base * (1 + ratio * sample)` capped at the policy's
+/// `max_backoff`, where `sample` is drawn from `[0, 1]`. A ratio of zero (the
+/// [`Jitter::NONE`] default) reproduces the plain backoff exactly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Jitter {
+    ratio: f64,
+}
+
+impl Jitter {
+    /// No jitter: delays equal the plain exponential backoff.
+    pub const NONE: Self = Self { ratio: 0.0 };
+
+    /// Jitter adding up to `ratio` times the base delay.
+    ///
+    /// `ratio` must be finite and in `0..=1`; anything else is rejected as
+    /// [`NodeError::BadConfig`]. At ratio 1.0 a sampled delay can be up to
+    /// twice the base delay, still capped at `max_backoff`.
+    pub fn new(ratio: f64) -> Result<Self, NodeError> {
+        if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+            return Err(NodeError::BadConfig(format!(
+                "jitter ratio must be finite and in 0..=1, got {ratio}"
+            )));
+        }
+        Ok(Self { ratio })
+    }
+
+    /// Configured maximum added fraction of the base delay.
+    pub fn ratio(&self) -> f64 {
+        self.ratio
+    }
+
+    /// Apply this jitter to `base`, never exceeding `max`.
+    fn apply(&self, base: Duration, max: Duration, sample: f64) -> Duration {
+        let sample = if sample.is_finite() {
+            sample.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let seconds = base.as_secs_f64() * (1.0 + self.ratio * sample);
+        let capped = seconds.min(max.as_secs_f64()).max(0.0);
+        Duration::try_from_secs_f64(capped).unwrap_or(max)
+    }
 }
 
 /// Run `attempt` with bounded exponential backoff between retryable failures.
@@ -1033,6 +1268,35 @@ impl ReconnectPolicy {
 /// plain sleep, so dropping the future stops immediately.
 pub async fn retry_with_backoff<T, E, F, Fut, R>(
     policy: &ReconnectPolicy,
+    is_retryable: R,
+    attempt: F,
+) -> Result<T, E>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    R: FnMut(&E) -> bool,
+{
+    retry_with_jitter(policy, Jitter::NONE, || 0.0, is_retryable, attempt).await
+}
+
+/// Run `attempt` with bounded, jittered exponential backoff.
+///
+/// Same attempt and retry rules as [`retry_with_backoff`], but each delay is
+/// produced by [`ReconnectPolicy::jittered_backoff`] with `jitter` and one
+/// value from `sample`. `sample` is called once per retry, never before the
+/// first attempt or after the last one, and is expected to return a value in
+/// `[0, 1]` (out-of-range and NaN samples are clamped).
+///
+/// Bounds: at most `policy.max_attempts` attempts run and every delay is at
+/// most `policy.max_backoff`. Jitter only spreads the delay; it cannot extend
+/// the configured maximum.
+///
+/// Cancellation-safe: no state is kept between attempts and the backoff is a
+/// plain sleep, so dropping the future stops immediately.
+pub async fn retry_with_jitter<T, E, F, Fut, R, J>(
+    policy: &ReconnectPolicy,
+    jitter: Jitter,
+    mut sample: J,
     mut is_retryable: R,
     mut attempt: F,
 ) -> Result<T, E>
@@ -1040,6 +1304,7 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, E>>,
     R: FnMut(&E) -> bool,
+    J: FnMut() -> f64,
 {
     let max_attempts = policy.max_attempts.max(1);
     for index in 0..max_attempts {
@@ -1049,7 +1314,7 @@ where
                 if index + 1 >= max_attempts || !is_retryable(&error) {
                     return Err(error);
                 }
-                let backoff = policy.backoff(index);
+                let backoff = policy.jittered_backoff(index, jitter, sample());
                 if !backoff.is_zero() {
                     tokio::time::sleep(backoff).await;
                 }
@@ -1061,8 +1326,11 @@ where
 
 /// Bind a fresh node per attempt and connect, retrying retryable errors.
 ///
-/// `make_config` is called for every attempt, so each try gets a fresh socket
-/// and node. Only [`NodeError::is_retryable`] errors are retried; a revocation,
+/// `make_config` is called for every attempt, and `Node::bind` runs inside the
+/// attempt, so each try gets a fresh UDP socket, a fresh local address and a
+/// fresh NAT mapping. A changed local address is therefore recovered simply by
+/// retrying; the runtime does not detect interface changes and never retries by
+/// itself. Only [`NodeError::is_retryable`] errors are retried; a revocation,
 /// ticket rejection or binding mismatch fails immediately. The policy is
 /// validated first and there is no relay fallback.
 pub async fn connect_with_retry<F>(
@@ -1141,6 +1409,31 @@ pub enum NodeError {
         /// Generation supplied in [`NodeConfig::identity_generation`].
         local_generation: u64,
     },
+    /// The revocation registry cannot remember another device id.
+    ///
+    /// Admission and session usability fail closed instead of forgetting a
+    /// revocation: nothing is evicted from the registry.
+    #[error("revocation registry is exhausted ({capacity} device ids); refusing session")]
+    RevocationRegistryExhausted {
+        /// Configured capacity of the exhausted registry.
+        capacity: usize,
+    },
+    /// The live identity generation moved past this session's snapshot.
+    ///
+    /// Raised when [`NodeConfig::identity_generation_source`] no longer
+    /// matches the generation the node or session was created with. The
+    /// connection has been (or is being) closed with
+    /// [`IDENTITY_SUPERSEDED_CLOSE_CODE`].
+    #[error(
+        "stale session: opened at identity generation {session_generation}, \
+         current generation is {current_generation}"
+    )]
+    StaleSession {
+        /// Generation captured when the node or session was created.
+        session_generation: u64,
+        /// Generation observed from the live source.
+        current_generation: u64,
+    },
     /// The node's socket was already handed to a session.
     #[error("node socket already consumed")]
     SocketConsumed,
@@ -1183,6 +1476,68 @@ impl NodeError {
                     | TransportError::Session(SessionError::Connection(_))
             ),
             _ => false,
+        }
+    }
+
+    /// Coarse reachability classification of this error, when the error
+    /// honestly identifies one.
+    ///
+    /// This is a best-effort label derived from the actual I/O, punch or
+    /// transport error. It is not an active reachability probe and it does not
+    /// detect interface changes; `None` means the error does not identify a
+    /// reachability cause.
+    pub fn reachability(&self) -> Option<Reachability> {
+        match self {
+            Self::Io(error) => Reachability::from_io_error(error),
+            Self::Punch(PunchError::Io(error)) => Reachability::from_io_error(error),
+            Self::Punch(PunchError::TimedOut { .. } | PunchError::V3TimedOut { .. }) => {
+                Some(Reachability::TimedOut)
+            }
+            Self::Transport(TransportError::ConnectTimeout | TransportError::HandshakeTimeout) => {
+                Some(Reachability::TimedOut)
+            }
+            Self::Transport(TransportError::Endpoint(error)) => Reachability::from_io_error(error),
+            _ => None,
+        }
+    }
+}
+
+/// Coarse reachability class derived from a session-establishment error.
+///
+/// Produced by [`NodeError::reachability`]. It summarizes the observed failure
+/// only: no interface-change detection, no active probing and no promise that
+/// a retry will succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reachability {
+    /// The local network stack reports that the network is down.
+    Offline,
+    /// A route, host or local address is not reachable or not available.
+    Unreachable,
+    /// The peer or path actively refused the traffic.
+    Refused,
+    /// The attempt expired without an answer.
+    TimedOut,
+}
+
+impl Reachability {
+    /// Best-effort classification of an I/O error, or `None` when the error
+    /// does not identify a reachability cause.
+    ///
+    /// `ConnectionReset` is classified as [`Reachability::Refused`] because a
+    /// closed UDP port is commonly reported as a reset (ICMP port
+    /// unreachable) on Windows; it can also come from a real peer, so the
+    /// label stays coarse.
+    pub fn from_io_error(error: &std::io::Error) -> Option<Self> {
+        match error.kind() {
+            std::io::ErrorKind::NetworkDown => Some(Self::Offline),
+            std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::AddrNotAvailable => Some(Self::Unreachable),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset => {
+                Some(Self::Refused)
+            }
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Some(Self::TimedOut),
+            _ => None,
         }
     }
 }

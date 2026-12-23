@@ -1,21 +1,24 @@
 //! Authenticated peer sessions over direct QUIC connections.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use quinn::{Connection, RecvStream, SendStream, Side};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
-use tokio::sync::OwnedSemaphorePermit;
-use vecspear_core::{Limits, PROTOCOL_NAME};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
+use tokio::task::JoinHandle;
+use vecspear_core::{Limits, DEFAULT_MAX_PAYLOAD_BYTES, PROTOCOL_NAME};
 use vecspear_identity::signer::{DeviceSigner, SignerError};
 use vecspear_identity::{DeviceId, DevicePublicKey};
 use vecspear_protocol::{
-    decode, encode, identity_transcript, Auth, CodecError, Frame, Hello, Message,
-    IDENTITY_EXPORTER_CONTEXT, IDENTITY_EXPORTER_LABEL, MAX_CLOSE_REASON,
+    ack_control, decode, encode, identity_transcript, parse_ack_control, Auth, Close, CodecError,
+    Frame, Hello, Message, Pong, ACK_CONTROL_PAYLOAD_LEN, IDENTITY_EXPORTER_CONTEXT,
+    IDENTITY_EXPORTER_LABEL, MAX_CLOSE_REASON,
 };
 
 /// Read side of a framed stream that retains undecoded bytes between frames.
@@ -839,7 +842,7 @@ impl PeerConnection {
     /// cannot hang on an unresponsive peer. Consumes the connection.
     pub async fn close(mut self, code: u16, reason: &str) {
         let reason = bounded_close_reason(reason);
-        let frame = Frame::Close(vecspear_protocol::Close {
+        let frame = Frame::Close(Close {
             code,
             reason: reason.clone(),
         });
@@ -929,6 +932,1115 @@ pub enum SessionError {
     },
 }
 
+// ---------------------------------------------------------------------------
+// Reliable messaging over one authenticated bidirectional stream
+// ---------------------------------------------------------------------------
+
+/// Default bound on queued outbound frames in a messaging session.
+pub const DEFAULT_MESSAGING_OUTBOUND_CAPACITY: usize = 32;
+/// Default bound on queued inbound messages in a messaging session.
+pub const DEFAULT_MESSAGING_INBOUND_CAPACITY: usize = 32;
+/// Default bound on outbound messages tracked for acknowledgement.
+pub const DEFAULT_MAX_PENDING_ACKS: usize = 256;
+/// Default bound on remembered inbound message ids.
+pub const DEFAULT_MAX_TRACKED_INBOUND: usize = 256;
+
+/// Tunables for the reliable messaging layer.
+///
+/// Every queue and table created from this configuration has a fixed
+/// capacity; nothing grows past it.
+#[derive(Debug, Clone)]
+pub struct MessagingConfig {
+    /// Maximum application payload accepted by [`MessagingSession::send_message`].
+    ///
+    /// Must be in `1..=Limits::max_payload_bytes` of the connection. It is
+    /// checked before the payload is copied.
+    pub max_message_bytes: usize,
+    /// Capacity of the outbound command queue.
+    pub outbound_capacity: usize,
+    /// Capacity of the inbound message queue.
+    pub inbound_capacity: usize,
+    /// Maximum outbound messages tracked while awaiting acknowledgement.
+    pub max_pending_acks: usize,
+    /// Maximum inbound message ids remembered for acknowledgement
+    /// idempotence. Must be at least [`MessagingConfig::inbound_capacity`].
+    pub max_tracked_inbound: usize,
+    /// Deadline for a default send or acknowledgement write.
+    pub send_timeout: Duration,
+    /// Deadline for writing the close frame and closing the connection.
+    pub close_timeout: Duration,
+}
+
+impl Default for MessagingConfig {
+    fn default() -> Self {
+        Self {
+            max_message_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+            outbound_capacity: DEFAULT_MESSAGING_OUTBOUND_CAPACITY,
+            inbound_capacity: DEFAULT_MESSAGING_INBOUND_CAPACITY,
+            max_pending_acks: DEFAULT_MAX_PENDING_ACKS,
+            max_tracked_inbound: DEFAULT_MAX_TRACKED_INBOUND,
+            send_timeout: Duration::from_secs(10),
+            close_timeout: Duration::from_millis(500),
+        }
+    }
+}
+
+impl MessagingConfig {
+    /// Reject settings that cannot work with `limits`.
+    ///
+    /// `limits` is the connection's protocol limit set
+    /// ([`vecspear_core::Limits`]).
+    pub fn validate(&self, limits: &Limits) -> Result<(), MessagingError> {
+        limits.validate()?;
+        if limits.max_payload_bytes < ACK_CONTROL_PAYLOAD_LEN {
+            return Err(MessagingError::BadConfig(
+                "max_payload_bytes leaves no room for acknowledgement control messages",
+            ));
+        }
+        if self.max_message_bytes == 0 || self.max_message_bytes > limits.max_payload_bytes {
+            return Err(MessagingError::BadConfig(
+                "max_message_bytes must be in 1..=max_payload_bytes",
+            ));
+        }
+        if self.outbound_capacity == 0 {
+            return Err(MessagingError::BadConfig(
+                "outbound_capacity must be non-zero",
+            ));
+        }
+        if self.inbound_capacity == 0 {
+            return Err(MessagingError::BadConfig(
+                "inbound_capacity must be non-zero",
+            ));
+        }
+        if self.max_pending_acks == 0 {
+            return Err(MessagingError::BadConfig(
+                "max_pending_acks must be non-zero",
+            ));
+        }
+        if self.max_tracked_inbound < self.inbound_capacity {
+            return Err(MessagingError::BadConfig(
+                "max_tracked_inbound must be at least inbound_capacity",
+            ));
+        }
+        if self.send_timeout.is_zero() || self.close_timeout.is_zero() {
+            return Err(MessagingError::BadConfig(
+                "send_timeout and close_timeout must be non-zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Why a delivery ended without a remote acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotDeliveredReason {
+    /// The acknowledgement deadline passed first.
+    Timeout,
+    /// The session closed (peer close, transport failure or local close).
+    SessionClosed,
+    /// The frame could not be written to the QUIC stream.
+    WriteFailed,
+}
+
+/// Exact delivery state of one outbound message.
+///
+/// The three states are deliberately limited to facts this process can prove:
+///
+/// - [`DeliveryStatus::SentLocal`]: the complete frame was written to the
+///   local QUIC send stream.
+/// - [`DeliveryStatus::AcknowledgedRemote`]: the remote *application*
+///   explicitly acknowledged the message id.
+/// - [`DeliveryStatus::NotDelivered`]: the attempt failed, timed out or the
+///   session closed before an acknowledgement.
+///
+/// There is no `AcceptedRemote` state. QUIC transmission only proves the
+/// transport moved bytes; it cannot prove the remote application accepted or
+/// processed them. Only an application-level acknowledgement can.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryStatus {
+    /// Written to the local QUIC stream, not yet acknowledged.
+    SentLocal,
+    /// The remote application acknowledged the message id.
+    AcknowledgedRemote,
+    /// No acknowledgement was received; see the reason.
+    NotDelivered(NotDeliveredReason),
+}
+
+impl DeliveryStatus {
+    /// Whether the remote application acknowledged this message.
+    pub fn is_acknowledged(&self) -> bool {
+        matches!(self, Self::AcknowledgedRemote)
+    }
+}
+
+/// Snapshot of one message's delivery state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryReport {
+    /// Message id.
+    pub id: [u8; 16],
+    /// Current or final state.
+    pub status: DeliveryStatus,
+}
+
+/// Why a messaging session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessagingCloseReason {
+    /// Closed by this side through [`MessagingSession::close`].
+    Local {
+        /// Application close code.
+        code: u16,
+        /// Bounded reason text.
+        reason: String,
+    },
+    /// The peer sent a close frame or closed the QUIC connection.
+    Peer {
+        /// Application close code (saturated to `u16`).
+        code: u16,
+        /// Bounded reason text.
+        reason: String,
+    },
+    /// The peer or transport violated framing rules.
+    ProtocolViolation(String),
+    /// The peer was revoked while the session was live.
+    Revoked {
+        /// Revoked device id.
+        device_id: DeviceId,
+    },
+    /// The QUIC connection ended without an application close.
+    Transport,
+}
+
+impl std::fmt::Display for MessagingCloseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local { code, reason } => write!(f, "closed locally ({code}): {reason}"),
+            Self::Peer { code, reason } => write!(f, "closed by peer ({code}): {reason}"),
+            Self::ProtocolViolation(detail) => write!(f, "protocol violation: {detail}"),
+            Self::Revoked { device_id } => write!(f, "peer {device_id} revoked"),
+            Self::Transport => f.write_str("transport closed"),
+        }
+    }
+}
+
+/// Failures of the reliable messaging layer.
+#[derive(Debug, thiserror::Error)]
+pub enum MessagingError {
+    /// Configured limits were invalid.
+    #[error(transparent)]
+    Limits(#[from] vecspear_core::LimitError),
+    /// Invalid messaging configuration.
+    #[error("invalid messaging configuration: {0}")]
+    BadConfig(&'static str),
+    /// Outbound queue is full; back off and retry.
+    #[error("outbound queue is full (capacity {capacity})")]
+    QueueFull {
+        /// Configured queue capacity.
+        capacity: usize,
+    },
+    /// The pending acknowledgement table is full.
+    #[error("pending acknowledgement table is full ({limit} entries)")]
+    AckTableFull {
+        /// Configured table limit.
+        limit: usize,
+    },
+    /// Payload exceeds the configured message limit.
+    #[error("message payload length {len} exceeds limit {limit}")]
+    MessageTooLarge {
+        /// Actual length.
+        len: usize,
+        /// Configured limit.
+        limit: usize,
+    },
+    /// The send did not complete before its deadline.
+    ///
+    /// The frame may still be written later: a timeout is not proof of
+    /// non-delivery. Use the carried id to wait for or deduplicate it.
+    #[error("send of message {id:?} did not complete before its deadline")]
+    SendTimeout {
+        /// Message id.
+        id: [u8; 16],
+    },
+    /// The id is not tracked (never received, or already evicted).
+    #[error("message id {0:?} is not tracked by this session")]
+    UnknownMessageId([u8; 16]),
+    /// The session closed.
+    #[error("messaging session closed: {0}")]
+    Closed(String),
+    /// The stream write failed.
+    #[error("stream write failed: {0}")]
+    WriteFailed(String),
+    /// The stream read failed.
+    #[error("stream read failed: {0}")]
+    ReadFailed(String),
+    /// The peer broke the frame protocol.
+    #[error("protocol violation: {0}")]
+    ProtocolViolation(String),
+}
+
+/// Counters of one messaging session. Monotonic for the session's life.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MessagingStats {
+    /// Application messages written to the stream.
+    pub messages_sent: u64,
+    /// Application messages queued for the local application.
+    pub messages_received: u64,
+    /// Acknowledgement control messages written to the stream.
+    pub acks_sent: u64,
+    /// Acknowledgement control messages read from the stream.
+    pub acks_received: u64,
+    /// Acknowledgements for unknown or already-completed ids.
+    pub unknown_acks_ignored: u64,
+    /// Inbound messages with an id already seen.
+    pub duplicate_messages_ignored: u64,
+    /// Pings answered with a pong.
+    pub pings_answered: u64,
+    /// Pongs dropped because the outbound queue was full.
+    pub pongs_dropped: u64,
+    /// Sends that found the outbound queue full.
+    pub outbound_queue_full: u64,
+}
+
+#[derive(Debug, Default)]
+struct MessagingCounters {
+    messages_sent: AtomicU64,
+    messages_received: AtomicU64,
+    acks_sent: AtomicU64,
+    acks_received: AtomicU64,
+    unknown_acks_ignored: AtomicU64,
+    duplicate_messages_ignored: AtomicU64,
+    pings_answered: AtomicU64,
+    pongs_dropped: AtomicU64,
+    outbound_queue_full: AtomicU64,
+}
+
+impl MessagingCounters {
+    fn snapshot(&self) -> MessagingStats {
+        MessagingStats {
+            messages_sent: self.messages_sent.load(Ordering::Relaxed),
+            messages_received: self.messages_received.load(Ordering::Relaxed),
+            acks_sent: self.acks_sent.load(Ordering::Relaxed),
+            acks_received: self.acks_received.load(Ordering::Relaxed),
+            unknown_acks_ignored: self.unknown_acks_ignored.load(Ordering::Relaxed),
+            duplicate_messages_ignored: self.duplicate_messages_ignored.load(Ordering::Relaxed),
+            pings_answered: self.pings_answered.load(Ordering::Relaxed),
+            pongs_dropped: self.pongs_dropped.load(Ordering::Relaxed),
+            outbound_queue_full: self.outbound_queue_full.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AckState {
+    Pending,
+    Done,
+}
+
+struct AckEntry {
+    state: AckState,
+    status: DeliveryStatus,
+    changed: watch::Sender<DeliveryStatus>,
+}
+
+/// Bounded table of outbound messages and their acknowledgement state.
+struct AckTable {
+    entries: HashMap<[u8; 16], AckEntry>,
+    order: VecDeque<[u8; 16]>,
+    limit: usize,
+}
+
+impl AckTable {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            limit,
+        }
+    }
+
+    fn make_room(&mut self) {
+        if self.entries.len() < self.limit {
+            return;
+        }
+        let victim = self.order.iter().find_map(|id| {
+            self.entries
+                .get(id)
+                .filter(|entry| entry.state == AckState::Done)
+                .map(|_| *id)
+        });
+        if let Some(victim) = victim {
+            self.entries.remove(&victim);
+            self.order.retain(|id| *id != victim);
+        }
+    }
+
+    fn insert_pending(&mut self, id: [u8; 16]) -> Result<(), MessagingError> {
+        if self.entries.contains_key(&id) {
+            // A 16-byte collision with a live id: never lose a waiter silently.
+            return Err(MessagingError::AckTableFull { limit: self.limit });
+        }
+        self.make_room();
+        if self.entries.len() >= self.limit {
+            return Err(MessagingError::AckTableFull { limit: self.limit });
+        }
+        let (changed, _) = watch::channel(DeliveryStatus::SentLocal);
+        self.entries.insert(
+            id,
+            AckEntry {
+                state: AckState::Pending,
+                status: DeliveryStatus::SentLocal,
+                changed,
+            },
+        );
+        self.order.push_back(id);
+        Ok(())
+    }
+
+    /// Forget a pending entry that was never written (queue rejection).
+    fn remove_pending(&mut self, id: [u8; 16]) {
+        if self
+            .entries
+            .get(&id)
+            .is_some_and(|entry| entry.state == AckState::Pending)
+        {
+            self.entries.remove(&id);
+            self.order.retain(|tracked| *tracked != id);
+        }
+    }
+
+    /// Record an acknowledgement. Returns `false` for duplicate or unknown ids.
+    fn complete(&mut self, id: [u8; 16], status: DeliveryStatus) -> bool {
+        match self.entries.get_mut(&id) {
+            Some(entry) if entry.state == AckState::Pending => {
+                entry.state = AckState::Done;
+                entry.status = status.clone();
+                entry.changed.send_replace(status);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Mark every pending entry as not delivered.
+    fn fail_all(&mut self, reason: NotDeliveredReason) {
+        for entry in self.entries.values_mut() {
+            if entry.state == AckState::Pending {
+                let status = DeliveryStatus::NotDelivered(reason);
+                entry.state = AckState::Done;
+                entry.status = status.clone();
+                entry.changed.send_replace(status);
+            }
+        }
+    }
+
+    fn status(&self, id: [u8; 16]) -> Option<DeliveryStatus> {
+        self.entries.get(&id).map(|entry| entry.status.clone())
+    }
+
+    fn subscribe(&self, id: [u8; 16]) -> Option<watch::Receiver<DeliveryStatus>> {
+        self.entries.get(&id).map(|entry| entry.changed.subscribe())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundState {
+    Received,
+    Acknowledged,
+}
+
+struct InboundTable {
+    entries: HashMap<[u8; 16], InboundState>,
+    order: VecDeque<[u8; 16]>,
+    limit: usize,
+}
+
+impl InboundTable {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            limit,
+        }
+    }
+
+    /// Remember a received id. Returns `false` when it was already known.
+    fn record(&mut self, id: [u8; 16]) -> bool {
+        if self.entries.contains_key(&id) {
+            return false;
+        }
+        if self.entries.len() >= self.limit {
+            let victim = self
+                .order
+                .iter()
+                .find(|tracked| self.entries.get(*tracked) == Some(&InboundState::Acknowledged))
+                .copied()
+                .or_else(|| self.order.front().copied());
+            if let Some(victim) = victim {
+                self.entries.remove(&victim);
+                self.order.retain(|tracked| *tracked != victim);
+            }
+        }
+        self.entries.insert(id, InboundState::Received);
+        self.order.push_back(id);
+        true
+    }
+
+    /// Mark an id acknowledged. `Ok(true)` means an ack must be sent,
+    /// `Ok(false)` means it was already acknowledged (idempotent), and
+    /// [`MessagingError::UnknownMessageId`] means it was never received.
+    fn acknowledge(&mut self, id: [u8; 16]) -> Result<bool, MessagingError> {
+        match self.entries.get_mut(&id) {
+            None => Err(MessagingError::UnknownMessageId(id)),
+            Some(InboundState::Acknowledged) => Ok(false),
+            Some(state @ InboundState::Received) => {
+                *state = InboundState::Acknowledged;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Undo a mark whose acknowledgement could not be written, so a retry
+    /// sends it again. A duplicate ack is harmless: the peer ignores it.
+    fn revert(&mut self, id: [u8; 16]) {
+        if let Some(state) = self.entries.get_mut(&id) {
+            if *state == InboundState::Acknowledged {
+                *state = InboundState::Received;
+            }
+        }
+    }
+}
+
+struct InboundMessage {
+    id: [u8; 16],
+    payload: Vec<u8>,
+}
+
+type WriteResult = Result<(), MessagingError>;
+
+enum OutboundCommand {
+    Frame {
+        // Boxed: the frame is the large variant and the queue moves commands.
+        frame: Box<Frame>,
+        done: Option<oneshot::Sender<WriteResult>>,
+    },
+    Close {
+        code: u16,
+        reason: String,
+        done: oneshot::Sender<()>,
+    },
+}
+
+struct MessagingShared {
+    connection: Connection,
+    limits: Limits,
+    config: MessagingConfig,
+    peer_id: DeviceId,
+    revocation: Option<Arc<RevocationRegistry>>,
+    outbound: mpsc::Sender<OutboundCommand>,
+    pending: Mutex<AckTable>,
+    inbound: Mutex<InboundTable>,
+    close_tx: watch::Sender<Option<MessagingCloseReason>>,
+    closed: AtomicBool,
+    counters: MessagingCounters,
+}
+
+impl MessagingShared {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn close_reason(&self) -> Option<MessagingCloseReason> {
+        self.close_tx.borrow().clone()
+    }
+
+    fn close_text(&self) -> String {
+        self.close_reason()
+            .map_or_else(|| "session closed".to_string(), |reason| reason.to_string())
+    }
+
+    /// Record the first close reason and fail every pending acknowledgement.
+    fn finish(&self, reason: MessagingCloseReason) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.close_tx.send_replace(Some(reason));
+        lock(&self.pending).fail_all(NotDeliveredReason::SessionClosed);
+    }
+
+    fn revoked(&self) -> bool {
+        self.revocation
+            .as_ref()
+            .is_some_and(|registry| registry.is_revoked(self.peer_id))
+    }
+
+    fn close_revoked(&self) {
+        self.connection.close(
+            REVOCATION_CLOSE_CODE.into(),
+            REVOCATION_CLOSE_REASON.as_bytes(),
+        );
+        self.finish(MessagingCloseReason::Revoked {
+            device_id: self.peer_id,
+        });
+    }
+
+    /// Best available typed reason from the QUIC close state.
+    fn transport_close_reason(&self) -> MessagingCloseReason {
+        if let Some(existing) = self.close_reason() {
+            return existing;
+        }
+        match self.connection.close_reason() {
+            Some(error) => match CloseReason::from_quinn(error) {
+                CloseReason::Peer { code, reason } => MessagingCloseReason::Peer {
+                    code: u16::try_from(code).unwrap_or(u16::MAX),
+                    reason,
+                },
+                _ => MessagingCloseReason::Transport,
+            },
+            None => MessagingCloseReason::Transport,
+        }
+    }
+}
+
+/// Aborts the messaging tasks and closes the connection when the last
+/// session handle is dropped, so no task outlives its owner.
+struct SessionGuard {
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    connection: Connection,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.connection
+            .close(0u32.into(), b"messaging session dropped");
+        for task in lock(&self.tasks).drain(..) {
+            task.abort();
+        }
+    }
+}
+
+/// Cloneable handle to a reliable messaging session.
+///
+/// The QUIC stream is split internally: a writer task owns the send half and a
+/// reader task owns the receive half, so `send_message` and `recv_message` can
+/// run concurrently from different tasks. All state is bounded by
+/// [`MessagingConfig`].
+///
+/// The last dropped clone aborts both tasks, closes the connection and marks
+/// pending acknowledgements as [`NotDeliveredReason::SessionClosed`].
+#[derive(Clone)]
+pub struct MessagingSession {
+    shared: Arc<MessagingShared>,
+    _guard: Arc<SessionGuard>,
+    inbound: Arc<tokio::sync::Mutex<mpsc::Receiver<InboundMessage>>>,
+}
+
+impl std::fmt::Debug for MessagingSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessagingSession")
+            .field("peer_id", &self.shared.peer_id)
+            .field("closed", &self.shared.is_closed())
+            .field("stats", &self.shared.counters.snapshot())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PeerConnection {
+    /// Start the reliable messaging layer on this connection.
+    ///
+    /// Consumes the raw framed connection: the messaging layer owns the
+    /// bidirectional stream from now on. Requires a running tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessagingError::BadConfig`] when `config` is invalid for this
+    /// connection's [`Limits`] or when no runtime is running.
+    pub fn into_messaging(
+        self,
+        config: MessagingConfig,
+    ) -> Result<MessagingSession, MessagingError> {
+        config.validate(&self.limits)?;
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| MessagingError::BadConfig("messaging requires a running tokio runtime"))?;
+
+        let Self {
+            connection,
+            send,
+            recv,
+            reader,
+            limits,
+            peer_public_key,
+            revocation,
+            _permit,
+            ..
+        } = self;
+        let peer_id = peer_public_key.device_id();
+        let (outbound, outbound_rx) = mpsc::channel(config.outbound_capacity);
+        let (inbound, inbound_rx) = mpsc::channel(config.inbound_capacity);
+        let (close_tx, _) = watch::channel(None);
+        let shared = Arc::new(MessagingShared {
+            connection: connection.clone(),
+            limits,
+            config: config.clone(),
+            peer_id,
+            revocation,
+            outbound,
+            pending: Mutex::new(AckTable::new(config.max_pending_acks)),
+            inbound: Mutex::new(InboundTable::new(config.max_tracked_inbound)),
+            close_tx,
+            closed: AtomicBool::new(false),
+            counters: MessagingCounters::default(),
+        });
+
+        let writer = runtime.spawn(write_loop(Arc::clone(&shared), send, outbound_rx));
+        let reader = runtime.spawn(read_loop(Arc::clone(&shared), recv, reader, inbound));
+        let guard = Arc::new(SessionGuard {
+            tasks: Mutex::new(vec![writer, reader]),
+            connection,
+            _permit,
+        });
+        Ok(MessagingSession {
+            shared,
+            _guard: guard,
+            inbound: Arc::new(tokio::sync::Mutex::new(inbound_rx)),
+        })
+    }
+}
+
+impl MessagingSession {
+    /// Authenticated peer device id.
+    pub fn peer_id(&self) -> DeviceId {
+        self.shared.peer_id
+    }
+
+    /// Counter snapshot for this session.
+    pub fn stats(&self) -> MessagingStats {
+        self.shared.counters.snapshot()
+    }
+
+    /// Whether the session has ended.
+    pub fn is_closed(&self) -> bool {
+        self.shared.is_closed()
+    }
+
+    /// Why the session ended, once it has.
+    pub fn close_reason(&self) -> Option<MessagingCloseReason> {
+        self.shared.close_reason()
+    }
+
+    /// Coarse QUIC lifecycle state.
+    pub fn status(&self) -> ConnectionStatus {
+        self.shared
+            .connection
+            .close_reason()
+            .map_or(ConnectionStatus::Open, |error| {
+                CloseReason::from_quinn(error).status()
+            })
+    }
+
+    /// Wait until the session ends. Returns immediately when it already has.
+    ///
+    /// Cancel-safe: the notification is a watch channel, so a later call still
+    /// observes the close.
+    pub async fn closed(&self) {
+        let mut receiver = self.shared.close_tx.subscribe();
+        if receiver.borrow().is_some() {
+            return;
+        }
+        let _ = receiver.changed().await;
+    }
+
+    /// Send one message, waiting for a queue slot and for the frame write.
+    ///
+    /// Fails immediately with [`MessagingError::QueueFull`] when the outbound
+    /// queue is full: this call does not wait for queue space. The write
+    /// itself is bounded by [`MessagingConfig::send_timeout`].
+    ///
+    /// On success the message is [`DeliveryStatus::SentLocal`] and the
+    /// returned id can be passed to [`Self::wait_for_ack`].
+    pub async fn send_message(&self, payload: &[u8]) -> Result<[u8; 16], MessagingError> {
+        let deadline = Instant::now() + self.shared.config.send_timeout;
+        self.send_message_inner(payload, deadline, false).await
+    }
+
+    /// Send one message, waiting for queue space until `deadline`.
+    ///
+    /// Same delivery state as [`Self::send_message`], but instead of failing
+    /// with [`MessagingError::QueueFull`] it waits for the bounded queue to
+    /// drain. Cancellation while waiting enqueues nothing.
+    pub async fn send_message_until(
+        &self,
+        payload: &[u8],
+        deadline: Instant,
+    ) -> Result<[u8; 16], MessagingError> {
+        self.send_message_inner(payload, deadline, true).await
+    }
+
+    async fn send_message_inner(
+        &self,
+        payload: &[u8],
+        deadline: Instant,
+        wait_for_queue: bool,
+    ) -> Result<[u8; 16], MessagingError> {
+        if self.shared.is_closed() {
+            return Err(MessagingError::Closed(self.shared.close_text()));
+        }
+        let limit = self.shared.config.max_message_bytes;
+        // Checked before the payload is copied into the frame.
+        if payload.len() > limit {
+            return Err(MessagingError::MessageTooLarge {
+                len: payload.len(),
+                limit,
+            });
+        }
+        let mut id = [0u8; 16];
+        rand::rng().fill_bytes(&mut id);
+        lock(&self.shared.pending).insert_pending(id)?;
+
+        let frame = Frame::Message(Message {
+            id,
+            payload: payload.to_vec(),
+        });
+        let (done_tx, done_rx) = oneshot::channel();
+        let command = OutboundCommand::Frame {
+            frame: Box::new(frame),
+            done: Some(done_tx),
+        };
+        let enqueued = if wait_for_queue {
+            match tokio::time::timeout_at(deadline.into(), self.shared.outbound.send(command)).await
+            {
+                Ok(result) => result.map_err(|_| MessagingError::Closed(self.shared.close_text())),
+                Err(_) => Err(MessagingError::SendTimeout { id }),
+            }
+        } else {
+            self.shared
+                .outbound
+                .try_send(command)
+                .map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => {
+                        self.shared
+                            .counters
+                            .outbound_queue_full
+                            .fetch_add(1, Ordering::Relaxed);
+                        MessagingError::QueueFull {
+                            capacity: self.shared.config.outbound_capacity,
+                        }
+                    }
+                    mpsc::error::TrySendError::Closed(_) => {
+                        MessagingError::Closed(self.shared.close_text())
+                    }
+                })
+        };
+        if let Err(error) = enqueued {
+            lock(&self.shared.pending).remove_pending(id);
+            return Err(error);
+        }
+
+        match tokio::time::timeout_at(deadline.into(), done_rx).await {
+            Ok(Ok(Ok(()))) => {
+                self.shared
+                    .counters
+                    .messages_sent
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(id)
+            }
+            Ok(Ok(Err(error))) => {
+                let reason = match error {
+                    MessagingError::WriteFailed(_) => NotDeliveredReason::WriteFailed,
+                    _ => NotDeliveredReason::SessionClosed,
+                };
+                lock(&self.shared.pending).complete(id, DeliveryStatus::NotDelivered(reason));
+                Err(error)
+            }
+            Ok(Err(_)) => {
+                lock(&self.shared.pending).complete(
+                    id,
+                    DeliveryStatus::NotDelivered(NotDeliveredReason::SessionClosed),
+                );
+                Err(MessagingError::Closed(self.shared.close_text()))
+            }
+            // The frame is already queued; the writer may still complete it.
+            Err(_) => Err(MessagingError::SendTimeout { id }),
+        }
+    }
+
+    /// Acknowledge one received message.
+    ///
+    /// Idempotent: a second acknowledgement of the same id succeeds without
+    /// sending another control frame. An id this session never received is
+    /// rejected with [`MessagingError::UnknownMessageId`].
+    pub async fn acknowledge(&self, id: [u8; 16]) -> Result<(), MessagingError> {
+        let should_send = lock(&self.shared.inbound).acknowledge(id)?;
+        if !should_send {
+            return Ok(());
+        }
+        let deadline = Instant::now() + self.shared.config.send_timeout;
+        let (done_tx, done_rx) = oneshot::channel();
+        let command = OutboundCommand::Frame {
+            frame: Box::new(Frame::Message(ack_control(id))),
+            done: Some(done_tx),
+        };
+        let result = match tokio::time::timeout_at(
+            deadline.into(),
+            self.shared.outbound.send(command),
+        )
+        .await
+        {
+            Ok(Ok(())) => match tokio::time::timeout_at(deadline.into(), done_rx).await {
+                Ok(Ok(Ok(()))) => {
+                    self.shared
+                        .counters
+                        .acks_sent
+                        .fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+                Ok(Ok(Err(error))) => Err(error),
+                Ok(Err(_)) => Err(MessagingError::Closed(self.shared.close_text())),
+                Err(_) => Err(MessagingError::SendTimeout { id }),
+            },
+            Ok(Err(_)) => Err(MessagingError::Closed(self.shared.close_text())),
+            Err(_) => Err(MessagingError::SendTimeout { id }),
+        };
+        if result.is_err() {
+            // Allow a retry; a duplicated ack is ignored by the peer.
+            lock(&self.shared.inbound).revert(id);
+        }
+        result
+    }
+
+    /// Wait for the remote application's acknowledgement of `id`.
+    ///
+    /// Returns [`DeliveryStatus::AcknowledgedRemote`] as soon as an ack for a
+    /// tracked id arrives, or [`DeliveryStatus::NotDelivered`] with
+    /// [`NotDeliveredReason::Timeout`] at `deadline` or
+    /// [`NotDeliveredReason::SessionClosed`] when the session ends first.
+    /// A timeout is not final: a later call can still observe an ack.
+    ///
+    /// # Errors
+    ///
+    /// [`MessagingError::UnknownMessageId`] when `id` is not tracked (never
+    /// sent here, or its entry was evicted).
+    pub async fn wait_for_ack(
+        &self,
+        id: [u8; 16],
+        deadline: Instant,
+    ) -> Result<DeliveryReport, MessagingError> {
+        let mut changed = lock(&self.shared.pending)
+            .subscribe(id)
+            .ok_or(MessagingError::UnknownMessageId(id))?;
+        let current = changed.borrow().clone();
+        if current != DeliveryStatus::SentLocal {
+            return Ok(DeliveryReport {
+                id,
+                status: current,
+            });
+        }
+        let status = match tokio::time::timeout_at(deadline.into(), changed.changed()).await {
+            Ok(Ok(())) => changed.borrow().clone(),
+            Ok(Err(_)) => DeliveryStatus::NotDelivered(NotDeliveredReason::SessionClosed),
+            Err(_) => DeliveryStatus::NotDelivered(NotDeliveredReason::Timeout),
+        };
+        Ok(DeliveryReport { id, status })
+    }
+
+    /// Current delivery state of `id`, or `None` when it is not tracked.
+    pub fn delivery(&self, id: [u8; 16]) -> Option<DeliveryReport> {
+        lock(&self.shared.pending)
+            .status(id)
+            .map(|status| DeliveryReport { id, status })
+    }
+
+    /// Receive one application message.
+    ///
+    /// Control messages (including acknowledgements) are consumed by the
+    /// session and never returned here. Fails with
+    /// [`MessagingError::Closed`] once the session ended and the inbound queue
+    /// is drained.
+    pub async fn recv_message(&self) -> Result<([u8; 16], Vec<u8>), MessagingError> {
+        let mut inbound = self.inbound.lock().await;
+        match inbound.recv().await {
+            Some(message) => Ok((message.id, message.payload)),
+            None => Err(MessagingError::Closed(self.shared.close_text())),
+        }
+    }
+
+    /// Close the session with a typed application code and reason.
+    ///
+    /// Best effort like [`PeerConnection::close`]: it tries to write a close
+    /// frame within [`MessagingConfig::close_timeout`] and always closes the
+    /// QUIC connection. Pending acknowledgements resolve as
+    /// [`NotDeliveredReason::SessionClosed`] and [`Self::closed`] resolves.
+    pub async fn close(&self, code: u16, reason: &str) {
+        if self.shared.is_closed() {
+            return;
+        }
+        let reason = bounded_close_reason(reason);
+        let (done_tx, done_rx) = oneshot::channel();
+        let command = OutboundCommand::Close {
+            code,
+            reason: reason.clone(),
+            done: done_tx,
+        };
+        let deadline = Instant::now() + self.shared.config.close_timeout;
+        if matches!(
+            tokio::time::timeout_at(deadline.into(), self.shared.outbound.send(command)).await,
+            Ok(Ok(()))
+        ) {
+            let _ = tokio::time::timeout_at(deadline.into(), done_rx).await;
+        }
+        self.shared.connection.close(code.into(), reason.as_bytes());
+        self.shared
+            .finish(MessagingCloseReason::Local { code, reason });
+    }
+}
+
+async fn write_loop(
+    shared: Arc<MessagingShared>,
+    mut send: SendStream,
+    mut outbound: mpsc::Receiver<OutboundCommand>,
+) {
+    while let Some(command) = outbound.recv().await {
+        if shared.revoked() {
+            shared.close_revoked();
+            break;
+        }
+        match command {
+            OutboundCommand::Frame { frame, done } => {
+                let mut buf = BytesMut::new();
+                if let Err(error) = encode(&frame, &mut buf, &shared.limits) {
+                    if let Some(done) = done {
+                        let _ =
+                            done.send(Err(MessagingError::ProtocolViolation(error.to_string())));
+                    }
+                    continue;
+                }
+                match send.write_all(&buf).await {
+                    Ok(()) => {
+                        if let Some(done) = done {
+                            let _ = done.send(Ok(()));
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(done) = done {
+                            let _ = done.send(Err(MessagingError::WriteFailed(error.to_string())));
+                        }
+                        shared.finish(MessagingCloseReason::Transport);
+                        shared.connection.close(0u32.into(), b"stream write failed");
+                        break;
+                    }
+                }
+            }
+            OutboundCommand::Close { code, reason, done } => {
+                let frame = Frame::Close(Close {
+                    code,
+                    reason: reason.clone(),
+                });
+                let _ = write_frame(&mut send, &frame, &shared.limits).await;
+                let _ = done.send(());
+                shared.connection.close(code.into(), reason.as_bytes());
+                shared.finish(MessagingCloseReason::Local { code, reason });
+                break;
+            }
+        }
+    }
+    shared.finish(shared.transport_close_reason());
+}
+
+async fn read_loop(
+    shared: Arc<MessagingShared>,
+    mut recv: RecvStream,
+    mut reader: FrameReader,
+    inbound: mpsc::Sender<InboundMessage>,
+) {
+    loop {
+        if shared.revoked() {
+            shared.close_revoked();
+            break;
+        }
+        let frame = match reader.read(&mut recv).await {
+            Ok(frame) => frame,
+            Err(_) => {
+                shared.finish(shared.transport_close_reason());
+                break;
+            }
+        };
+        match frame {
+            Frame::Message(message) => {
+                if let Some(acknowledged) = parse_ack_control(&message) {
+                    shared
+                        .counters
+                        .acks_received
+                        .fetch_add(1, Ordering::Relaxed);
+                    let completed = lock(&shared.pending)
+                        .complete(acknowledged, DeliveryStatus::AcknowledgedRemote);
+                    if !completed {
+                        shared
+                            .counters
+                            .unknown_acks_ignored
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                if !lock(&shared.inbound).record(message.id) {
+                    shared
+                        .counters
+                        .duplicate_messages_ignored
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let message = InboundMessage {
+                    id: message.id,
+                    payload: message.payload,
+                };
+                if inbound.send(message).await.is_err() {
+                    break;
+                }
+                shared
+                    .counters
+                    .messages_received
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Frame::Ping(ping) => {
+                shared
+                    .counters
+                    .pings_answered
+                    .fetch_add(1, Ordering::Relaxed);
+                let pong = OutboundCommand::Frame {
+                    frame: Box::new(Frame::Pong(Pong { nonce: ping.nonce })),
+                    done: None,
+                };
+                if shared.outbound.try_send(pong).is_err() {
+                    shared
+                        .counters
+                        .pongs_dropped
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Frame::Pong(_) => {}
+            Frame::Close(close) => {
+                shared.finish(MessagingCloseReason::Peer {
+                    code: close.code,
+                    reason: close.reason,
+                });
+                shared.connection.close(close.code.into(), b"peer closed");
+                break;
+            }
+            other => {
+                let detail = format!("unexpected {:?} frame after handshake", other.kind());
+                shared.finish(MessagingCloseReason::ProtocolViolation(detail));
+                shared.connection.close(0u32.into(), b"protocol violation");
+                break;
+            }
+        }
+    }
+    shared.finish(shared.transport_close_reason());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -944,6 +2056,49 @@ mod tests {
             TransportConfig::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ack_table_is_bounded_and_completes_once() {
+        let mut table = AckTable::new(1);
+        table.insert_pending([1u8; 16]).unwrap();
+        assert!(
+            matches!(
+                table.insert_pending([2u8; 16]),
+                Err(MessagingError::AckTableFull { .. })
+            ),
+            "a pending entry must never be evicted for a new one"
+        );
+        assert!(table.complete([1u8; 16], DeliveryStatus::AcknowledgedRemote));
+        assert!(
+            !table.complete([1u8; 16], DeliveryStatus::AcknowledgedRemote),
+            "a duplicate acknowledgement is ignored"
+        );
+        assert_eq!(
+            table.status([1u8; 16]),
+            Some(DeliveryStatus::AcknowledgedRemote)
+        );
+        table.insert_pending([2u8; 16]).unwrap();
+        assert_eq!(table.status([1u8; 16]), None, "done entries are evicted");
+    }
+
+    #[test]
+    fn inbound_acknowledgement_is_idempotent_and_rejects_unknown_ids() {
+        let mut table = InboundTable::new(2);
+        assert!(table.record([1u8; 16]));
+        assert!(
+            !table.record([1u8; 16]),
+            "duplicate message ids are not queued"
+        );
+        assert!(table.acknowledge([1u8; 16]).unwrap());
+        assert!(
+            !table.acknowledge([1u8; 16]).unwrap(),
+            "a second acknowledgement sends nothing"
+        );
+        assert!(matches!(
+            table.acknowledge([2u8; 16]),
+            Err(MessagingError::UnknownMessageId(_))
+        ));
     }
 
     #[test]
