@@ -22,3 +22,4 @@ recovery_renumber_both	ipv4	none	0	5	0	0	renumber_both	Two-peers recovery rounds
 recovery_temporary_filter	ipv4	none	0	5	0	0	filter_temporary_long	Two-peers recovery rounds; inbound UDP is dropped for three seconds mid-run.
 recovery_filter_repeated	ipv4	none	0	5	0	0	filter_temporary_repeated	Two-peers recovery rounds under two separate inbound UDP filters.
 recovery_lossy_path	ipv4	none	10	30	5	0	none	Two-peers recovery rounds over loss, delay and jitter.
+recovery_renumber_client_slow	ipv4	none	0	300	20	0	renumber_client	Two-peers recovery rounds; high latency, client renumbered mid-run.

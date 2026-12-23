@@ -4188,10 +4188,31 @@ fn recovery_allowed(class: FailureClass) -> bool {
 /// matches a healthy peer. Later attempts resolve a simultaneous recovery by
 /// device-id order: the lower id dials, the higher id accepts.
 fn recovery_mode(inner: &PeerManagerInner, slot: &PeerSlot, attempt: u8) -> PeerMode {
-    if !inner.config.recovery.resolve_simultaneous || attempt <= 1 {
-        return slot.mode;
+    recovery_role(
+        inner.identity.device_id(),
+        slot.peer_id,
+        slot.mode,
+        attempt,
+        inner.config.recovery.resolve_simultaneous,
+    )
+}
+
+/// Resolve simultaneous recovery by device-id order after the first attempt.
+///
+/// The first attempt keeps the registered mode, so a one-sided recovery
+/// against a healthy peer does not flip roles. Later attempts make the lower
+/// device id dial and the higher one accept.
+fn recovery_role(
+    local: DeviceId,
+    peer: DeviceId,
+    base: PeerMode,
+    attempt: u8,
+    resolve: bool,
+) -> PeerMode {
+    if !resolve || attempt <= 1 {
+        return base;
     }
-    if inner.identity.device_id() < slot.peer_id {
+    if local < peer {
         PeerMode::Dial
     } else {
         PeerMode::Accept
@@ -4256,5 +4277,131 @@ fn begin_recovery(
         drop(runtime);
         task.abort();
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use vecspear_connectivity::candidate::CandidatePolicy;
+
+    use crate::{Node, NodeConfig, NodeIdentity};
+
+    fn id(seed: u8) -> DeviceId {
+        NodeIdentity::from_key(vecspear_identity::DeviceKey::from_seed(&[seed; 32])).device_id()
+    }
+
+    #[test]
+    fn simultaneous_recovery_is_resolved_by_device_id_order() {
+        let first = id(1);
+        let second = id(2);
+        let (low, high) = if first < second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        // The first attempt keeps the registered role.
+        assert_eq!(
+            recovery_role(low, high, PeerMode::Accept, 1, true),
+            PeerMode::Accept
+        );
+        assert_eq!(
+            recovery_role(high, low, PeerMode::Dial, 1, true),
+            PeerMode::Dial
+        );
+        // Later attempts converge: lower dials, higher accepts.
+        assert_eq!(
+            recovery_role(low, high, PeerMode::Accept, 2, true),
+            PeerMode::Dial
+        );
+        assert_eq!(
+            recovery_role(high, low, PeerMode::Dial, 2, true),
+            PeerMode::Accept
+        );
+        // With resolution disabled the registered role is kept.
+        assert_eq!(
+            recovery_role(low, high, PeerMode::Accept, 2, false),
+            PeerMode::Accept
+        );
+    }
+
+    fn loop_config(seed: u8) -> NodeConfig {
+        let mut config = NodeConfig::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            vecspear_identity::DeviceKey::from_seed(&[seed; 32]),
+        );
+        config.candidate_policy = CandidatePolicy::loopback_for_tests();
+        config
+    }
+
+    #[tokio::test]
+    async fn stale_session_cannot_replace_newer_recovery_generation() {
+        let config = PeerManagerConfig {
+            candidate_policy: CandidatePolicy::loopback_for_tests(),
+            ipv4_bind_ip: Some(Ipv4Addr::LOCALHOST),
+            max_peers: 2,
+            max_concurrent_attempts: 2,
+            attempt_timeout: Duration::from_secs(2),
+            command_timeout: Duration::from_secs(2),
+            punch: PunchConfig {
+                timeout: Duration::from_secs(1),
+                probe_interval: Duration::from_millis(25),
+                max_probes_per_candidate: 20,
+            },
+            ..PeerManagerConfig::default()
+        };
+        let manager = PeerManager::new(
+            NodeIdentity::from_key(vecspear_identity::DeviceKey::from_seed(&[9; 32])),
+            config,
+        )
+        .expect("manager");
+        let remote = Node::bind(loop_config(10)).await.expect("remote");
+        let peer_id = remote.device_id();
+        manager
+            .register(PeerRegistration::accept(peer_id, remote.ticket().clone()))
+            .expect("register");
+        let slot = manager.slot(peer_id).expect("slot");
+
+        // A completed session from an older recovery generation must be
+        // closed, never adopted over the newer generation. Repeat so the
+        // check is not a single scheduling accident.
+        for round in 0..30u64 {
+            let dialer = Node::bind(loop_config(11)).await.expect("dialer");
+            let listener = Node::bind(loop_config(12)).await.expect("listener");
+            let dialer_ticket = dialer.ticket().clone();
+            let listener_ticket = listener.ticket().clone();
+            let accept = tokio::spawn(async move { listener.accept(&dialer_ticket).await });
+            let session = dialer.connect(&listener_ticket).await.expect("session");
+            let _accepted = accept.await.expect("join").expect("accept");
+
+            let old_generation = {
+                let mut runtime = slot.lock();
+                runtime.state = PeerState::Recovering { attempt: 1 };
+                let old = runtime.generation;
+                runtime.generation = runtime.generation.wrapping_add(1);
+                old
+            };
+            assert!(
+                !establish_session(
+                    &manager.inner,
+                    &slot,
+                    session,
+                    AddressFamily::Ipv4,
+                    old_generation
+                ),
+                "stale session adopted in round {round}"
+            );
+            let runtime = slot.lock();
+            assert!(
+                runtime.counters.stale_recoveries > round,
+                "stale counter missing in round {round}"
+            );
+            assert!(
+                !matches!(runtime.state, PeerState::Connected { .. }),
+                "stale session replaced the newer state in round {round}"
+            );
+        }
+        manager.shutdown().await;
     }
 }

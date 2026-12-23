@@ -2792,4 +2792,157 @@ Local verification (clean worktree at `351ad78` plus these fixes):
   0 failed, 3 ignored; Clippy, fmt and rustdoc pass.
 - VMware Ubuntu and macOS: not re-run. macOS is not claimed; the VMware VM is
   used for the separate Round 21 recovery work.
-- GitHub Actions results for the repaired commit: recorded after push.
+- GitHub Actions run `51382140161` on `207ee25`: all 10 jobs succeeded
+  (fmt, build x2, Clippy x2, test x2, docs, audit, licenses).
+
+### Session 2026-12-23 (twenty-sixth session) --- Cross-environment recovery and failure analysis (round 21)
+
+Dependency: Round 20 commit
+`351ad78870952d8892bb657f05f0f3f7d918db4e` on local `main`.
+
+Objectives:
+- Synchronize local and remote history without rewriting it.
+- Find the cause of the Round 20 VMware failures (one `quic_connect_timeout`,
+  two `punch_timeout`) from evidence, not by raising timeouts.
+- Extend WSL2 <-> VMware recovery coverage in both directions if the VM is
+  reachable.
+- Stress stale-generation arbitration and 8/16/32-peer recovery repeatedly.
+- Harden the Windows adapter tests without changing real host networking.
+- Decide Punch V3 from measured evidence; keep it static unless the evidence
+  justifies a bounded change.
+
+Acceptance criteria:
+- No force-push, reset or lost commit. A failed fetch leaves local history
+  intact and is reported.
+- Each VMware failure class is classified as cause found, or as blocked by a
+  named infrastructure limit with the missing evidence listed.
+- Every confirmed cause gets a regression test.
+- Race and peer-count claims carry repetition counts, not one successful run.
+- All protocol, replay, revocation, generation and direct-only invariants hold.
+- Format, Clippy, locked offline tests, rustdoc, audit and license checks pass.
+
+Implementation plan:
+1. Record git state, push or preserve the Round 20 commit.
+2. Re-read Round 20 counters and the recovery, punch and QUIC paths.
+3. Reproduce the failure classes with the existing topology and JSONL
+   instrumentation; correlate ticket, lane, punch, ACK, QUIC and retry events.
+4. Add deterministic regression tests for confirmed causes.
+5. Run cross-environment recovery, stale-generation and multi-peer stress.
+6. Run the full verification gates and record exact counts per environment.
+
+Round 21 results:
+
+Git synchronization:
+- Round 20 was ahead of `origin/main`; it was pushed as
+  `af7f629..351ad78` without rewriting history.
+- The CI repair commit `207ee25` was later pushed. GitHub Actions run
+  `51382140161`: all 10 jobs succeeded (fmt, build x2, Clippy x2, test x2,
+  docs, audit, licenses).
+- No force-push, reset or discarded commit.
+
+VMware failure root cause:
+- The Round 20 session record was recovered from the local OpenCode database.
+  It held the matrix summaries but no per-attempt JSONL
+  (`/tmp/vs-json-vm` was already gone).
+- `quic_connect_timeout`: an address renumber landed after punch succeeded
+  but before the QUIC handshake finished, so the 5 s connect deadline expired.
+  Reproduced in WSL2 with `recovery_renumber_client_slow` (300 ms delay):
+  19/20, failed attempt 5609 ms, `punch: succeeded`, next attempt recovered.
+  The Round 20 VMware record shows the same phase after a connected attempt.
+- `punch_timeout`: the path was blackholed or the punched address became
+  invalid while an attempt was in flight, so the 3 s punch deadline expired.
+  Reproduced in WSL2 by holding an inbound UDP filter past one deadline:
+  17/20, 3 `punch_timeout`, `acks 0`, later attempts recovered after removal.
+  The Round 20 VMware record for `recovery_renumber_both` shows
+  `probes sent 0, acks 0, send errors 31`, consistent with the pre-renumber
+  address. A 3 s filter attempt also recorded punch `2950 ms` of a `3000 ms`
+  deadline, showing the margin race directly.
+- Classification: in-flight path impairment, not ticket arbitration or stale
+  session adoption. No timeout or retry count was raised.
+
+WSL2 recovery samples (two-peers, fresh tickets each round):
+- `recovery_renumber_client`: 100/100, p50 87 ms, p95 103 ms.
+- `recovery_renumber_both`: 60/60, p50 87 ms, p95 100 ms.
+- `recovery_temporary_filter`: 30/30, p50 86 ms, p95 135 ms (one attempt
+  3032 ms).
+- `recovery_renumber_client_slow`: 19/20, p50 989 ms, p95 2276 ms.
+- Held UDP blackhole: 17/20, dial p50/p95 324/1226 ms, listen 382/1286 ms.
+
+Cross-environment recovery (WSL2 <-> VMware Ubuntu, independent processes,
+file-based ticket exchange; no application payload through the orchestrator):
+- WSL2 dial -> VM listen: 30 attempts, 22 successes, 21 reconnects,
+  p50/p95 70/129 ms (dial) and 577/675 ms (listen).
+- VM dial -> WSL2 listen: 30 attempts, 30 successes, 29 reconnects,
+  p50/p95 60/74 ms (dial) and 578/630 ms (listen).
+- VM dial -> WSL2 listen with one-sided VM UDP filtering: 30 attempts,
+  28 successes, 28 reconnects, p50/p95 67/94 ms and 591/708 ms.
+- Both directions passed a 3-attempt smoke run. The WSL-dial 30-attempt run
+  had 7 `punch_timeout` plus 1 `ticket_exchange`; the latter is the
+  orchestrator's file copy and the former coincide with WSL inbound mapping
+  resets after rebinding. Later rounds recovered and both processes exited 0.
+- Stable ids held: `unique_inbound_ids=2`, 42-58 duplicates suppressed per
+  side. This is at-least-once with a bounded window, not exactly once.
+
+Stale-generation and arbitration:
+- New deterministic test `simultaneous_recovery_is_resolved_by_device_id_order`
+  covers role arbitration (first attempt keeps the registered role; later
+  attempts make the lower id dial and the higher id accept).
+- New stress test `stale_session_cannot_replace_newer_recovery_generation`
+  runs 30 rounds: each completed session belongs to an older generation and
+  must be closed, increment `stale_recoveries`, and never become `Connected`.
+- Thirty repetitions each in WSL2, all 30/30: fresh-ticket recovery,
+  cancellation, forced recovery, bidirectional racing adoption, revocation
+  close, removal plus re-registration, and multi-peer recovery under load.
+- The ticket-book unit tests already cover older-generation replacement,
+  duplicate nonces, capacity, expiry and generation-matched discard.
+
+Multi-peer:
+- WSL2 30 repetitions each, all 30/30: 8 peers, 16 peers (ignored by default)
+  and 32 peers (maximum, ignored by default).
+- Windows and VMware ran the full suites once; 16/32 were not repeated there.
+- The tests assert bounded state and completion. Memory and CPU were not
+  separately instrumented, and no carrier-scale capacity is claimed.
+
+Windows adapter:
+- Added `interface_and_address_events_reconcile_in_order`: interface up,
+  address add, address remove, interface down produce ordered events and a
+  reconciled table.
+- The 10 netwatch tests pass, including dedup, overflow, concurrent storm,
+  callback lifetime, repeated open/drop and live registration/resync.
+- A real Windows interface change was still not induced.
+
+Punch V3:
+- **DEFERRED**. ADR 0040 stands. No adaptive V3 scheduler or repeated
+  delayed/lossy/reordered V3 benchmark exists, so there is no measured
+  improvement to justify the extra authenticated path. V3 stays static; its
+  packet format, signature domain and wire behavior are unchanged.
+
+Verification (exact local counts):
+
+| Environment | Suites | Passed | Failed | Ignored |
+| --- | --- | --- | --- | --- |
+| Windows 11 host | 73 | 879 | 0 | 3 |
+| WSL2 Ubuntu 26.04 (serial, netns) | 74 | 863 | 0 | 3 |
+| VMware Ubuntu 26.04 (serial) | 73 | 863 | 0 | 3 |
+
+- `cargo fmt --all -- --check`: pass.
+- Clippy all targets with `-D warnings`: pass on Windows and WSL2.
+- Rustdoc with `-D warnings`: pass on Windows and WSL2.
+- `cargo audit --no-fetch`: pass. License check: pass
+  (`MIT OR Apache-2.0`).
+- macOS was not run and is not claimed.
+
+Workstream status:
+- Git synchronization: **IMPLEMENTED**.
+- VMware failure root cause: **PARTIAL** (both mechanisms reproduced; the
+  individual Round 20 30-round failures cannot be phase-matched without
+  per-attempt logs).
+- Cross-environment recovery: **PARTIAL** (30 attempts each direction; the
+  one-sided filter was applied in one direction; WSL mapping resets remain).
+- Stale-generation and arbitration stress: **PARTIAL** (new 30-round adoption
+  test plus repeated core races; not every listed race at 30 repetitions).
+- Multi-peer 8/16/32 stress: **IMPLEMENTED** for WSL2 30x; single runs only on
+  Windows and VMware.
+- Windows adapter hardening: **IMPLEMENTED** (injected notifications; no real
+  interface-change induction).
+- Punch V3 adaptation: **DEFERRED** (static, ADR 0040).

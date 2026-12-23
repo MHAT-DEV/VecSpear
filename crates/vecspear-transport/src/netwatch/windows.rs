@@ -498,6 +498,30 @@ mod tests {
     }
 
     #[test]
+    fn interface_and_address_events_reconcile_in_order() {
+        let watcher = watcher_for_tests();
+        let shared = Arc::clone(&watcher.shared);
+        let address: IpAddr = "10.0.0.7".parse().unwrap();
+        shared.on_interface(7, true, false);
+        shared.on_address(7, address, true, false);
+        shared.on_address(7, address, false, false);
+        shared.on_interface(7, false, false);
+        let mut state = shared.lock();
+        assert_eq!(state.interfaces.get(&7), Some(&false));
+        assert!(!state.addresses.contains(&(7, address)));
+        let events: Vec<_> = state.queue.drain(..).collect();
+        assert_eq!(
+            events,
+            vec![
+                NetworkEvent::InterfaceUp { index: 7 },
+                NetworkEvent::AddressAdded { index: 7, address },
+                NetworkEvent::AddressRemoved { index: 7, address },
+                NetworkEvent::InterfaceDown { index: 7 },
+            ]
+        );
+    }
+
+    #[test]
     fn overflow_is_bounded_and_requires_resync() {
         let watcher = watcher_for_tests();
         let shared = Arc::clone(&watcher.shared);

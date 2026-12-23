@@ -1098,6 +1098,7 @@ async fn run_attempt(
                 reporter.emit(json!({
                     "schema": SCHEMA,
                     "event": "attempt",
+                    "ts_unix_ms": unix_ms(),
                     "role": args.role.as_str(),
                     "network_class": args.network_class.as_str(),
                     "attempt": attempt,
@@ -1135,6 +1136,7 @@ async fn run_attempt(
             reporter.emit(json!({
                 "schema": SCHEMA,
                 "event": "attempt",
+                "ts_unix_ms": unix_ms(),
                 "role": args.role.as_str(),
                 "network_class": args.network_class.as_str(),
                 "attempt": attempt,
@@ -1166,6 +1168,7 @@ async fn run_attempt(
             reporter.emit(json!({
                 "schema": SCHEMA,
                 "event": "attempt",
+                "ts_unix_ms": unix_ms(),
                 "role": args.role.as_str(),
                 "network_class": args.network_class.as_str(),
                 "attempt": attempt,
@@ -1200,6 +1203,7 @@ fn emit_attempt_failure(reporter: &mut Reporter, args: &Args, attempt: u32, fail
     reporter.emit(json!({
         "schema": SCHEMA,
         "event": "attempt",
+        "ts_unix_ms": unix_ms(),
         "role": args.role.as_str(),
         "network_class": args.network_class.as_str(),
         "attempt": attempt,

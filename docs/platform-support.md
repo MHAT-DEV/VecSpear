@@ -22,7 +22,7 @@ platform this workspace has been exercised on.
 
 | Capability | Windows 11 x64 (host) | Linux | macOS | Android | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| Workspace build (`cargo build/check`) | **Tested** | **Tested** (WSL2 netns) | **Not tested** | **Not supported** (no target/toolchain) | `ci.yml` covers ubuntu/windows/macos but its remote runs are not verifiable from this offline workspace. |
+| Workspace build (`cargo build/check`) | **Tested** | **Tested** (WSL2 netns) | **Not tested** | **Not supported** (no target/toolchain) | `ci.yml` runs Windows and Ubuntu only; macOS is not a CI target because it is unsupported. |
 | Unit and integration tests | **Tested** | **Tested** (WSL2 netns) | **Not tested** | **Not tested** | `cargo test --workspace` on the host. CI for other OSes is unrun. |
 | Direct QUIC loopback session | **Tested** | **Tested** (WSL2 netns) | **Not tested** | **Not tested** | Runtime loopback tests and the `loopback_direct` example. |
 | Runnable runtime examples (loopback) | **Tested** | **Tested** (WSL2 netns) | **Not tested** | **Not supported** | Every example under `crates/vecspear-runtime/examples/` is compiled and executed on the host; see `docs/getting-started.md`. |

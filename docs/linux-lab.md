@@ -402,3 +402,114 @@ This proves protocol and authentication interoperability across independent
 kernels. It is not carrier NAT evidence. Windows host <-> VM was already tested
 in Round 18. A cross-environment *recovery* run was not executed: the ticket
 exchange is manual and each attempt would need orchestrated file copies.
+
+## Round 21: failure analysis and recovery evidence
+
+### Environment access
+
+The VMware Ubuntu VM answered ICMP at `192.168.187.131`. A direct SSH attempt
+initially failed because the lab key was not in the default location; the
+Round 20 session record identified it at `G:\vm\ubuntu-test\id_ed25519`, and
+that existing key was then used. No host route, firewall or VMware setting was
+changed.
+
+The same Round 20 session record in the local OpenCode database still held the
+30-round matrix summaries and two detailed failure lines. The per-attempt
+JSONL did not survive: the Round 20 session itself recorded
+`ls: cannot access '/tmp/vs-json-vm': No such file or directory`. Recovered
+VMware summaries:
+
+| Scenario | Result | Failure |
+| --- | --- | --- |
+| `recovery_renumber_client` | 29/30 | `quic_connect_timeout` |
+| `recovery_renumber_both` | 29/30 | `punch_timeout` |
+| `recovery_temporary_filter` | 30/30 | none |
+| `recovery_filter_repeated` | 29/30 | `punch_timeout` |
+| `recovery_lossy_path` | 30/30 | none |
+
+Two earlier VMware runs preserved the failure detail:
+
+- `recovery_renumber_both`, attempt 1: `quic_connect_timeout` after attempt 0
+  connected (64 ms / 122 ms on the two sides). Punch had succeeded; the QUIC
+  handshake did not finish after the address change.
+- `recovery_renumber_both`, attempt 2: `punch_timeout` with
+  `probes sent 0, probes received 0, acks 0, send errors 31`. The socket kept
+  reporting UDP send errors, consistent with punching the pre-renumber address.
+
+Both classes were also reproduced in WSL2 below. The individual 30-round
+failures cannot be matched to a phase from the surviving evidence.
+
+### `quic_connect_timeout` reproduced
+
+New scenario `recovery_renumber_client_slow` is the existing client-renumber
+scenario with 300 ms delay and 20 ms jitter. High latency widens the QUIC phase
+so the mid-run renumber lands inside it.
+
+Command (inside a fresh namespace):
+
+```bash
+VS_TWO_PEERS_BIN=/root/vs-target/debug/two-peers \
+  bash scripts/net-sim/run-recovery.sh recovery_renumber_client_slow 20 300
+```
+
+Result: 19/20 attempts succeeded, 1 `quic_connect_timeout`. The failed attempt
+took 5609 ms, recorded `punch: succeeded`, then expired the 5 s QUIC connect
+deadline. The next attempt used a fresh ticket and succeeded. This is the same
+class and phase as the Round 20 VMware failure.
+
+### `punch_timeout` reproduced
+
+The lossy-path recovery scenario ran 20 attempts with 300 ms between them. Two
+seconds in, an nftables rule dropped inbound UDP to the dialer for 10 s, longer
+than one 3 s punch deadline. The rule was then removed and the run continued.
+
+Result: 17/20 attempts succeeded, 3 `punch_timeout`. Example counters from the
+failed attempts: dial `probes_sent=41 probes_received=23 acks_received=0`;
+listen `probes_sent=31 probes_received=0 acks_received=0`. Attempts after the
+rule was removed succeeded. This is the same class as the Round 20 VMware
+failures: the path was blackholed while an attempt was in flight.
+
+The unmodified 3 s temporary-filter scenario shows the margin directly. One
+attempt recorded `punch elapsed_ms=2950` against a 3000 ms deadline and only
+succeeded when the filter was removed. On a slower VM the same race can lose.
+
+### Classification
+
+Both failure classes come from an impairment that overlaps an in-flight
+attempt, not from ticket arbitration or session adoption. The phase deadline
+(3 s punch, 5 s QUIC) is of the same order as the disturbance. Recovery then
+rebinds, re-exchanges a fresh ticket and succeeds. No timeout or retry count was
+raised; the bounded retry already provides recovery.
+
+### Cross-environment recovery
+
+Using that existing key, no new credential or host network change was made. An
+orchestrator copied the signed ticket files between the WSL and VM directories;
+application payload never passes through it. Each side ran its own VecSpear
+process with `--recovery`.
+
+| Direction | Attempts | Success | Reconnects | P50 dial/listen ms | P95 dial/listen ms |
+| --- | --- | --- | --- | --- | --- |
+| WSL2 dial -> VM listen | 30 | 22 | 21 | 70 / 577 | 129 / 675 |
+| VM dial -> WSL2 listen | 30 | 30 | 29 | 60 / 578 | 74 / 630 |
+| VM dial -> WSL2 listen, one-sided VM UDP filter | 30 | 28 | 28 | 67 / 591 | 94 / 708 |
+
+Both directions also passed a 3-attempt smoke run (3/3 each). The WSL-dial run
+had 7 `punch_timeout` rounds plus 1 `ticket_exchange` timeout on the dialer; the
+ticket exchange is the orchestrator's file copy, and the punch failures
+coincide with WSL inbound mapping resets after rebinding. They are environment
+effects, not a demonstrated protocol defect, and later rounds recovered. The
+filtered VM-dial run dropped VM output UDP for longer than one punch deadline;
+two rounds timed out and the later rounds recovered. Every run ended with both
+processes exiting 0.
+
+All runs kept two stable inbound message ids: `unique_inbound_ids=2` with
+42-58 duplicates suppressed per side. This is at-least-once delivery with a
+bounded duplicate window, not exactly once.
+
+### Test execution note
+
+The WSL2 `vecspear-runtime` manager suite passes with `--test-threads=1`
+(32 passed, 2 ignored). Running it with default parallelism produced join
+timeouts in several tests, so Linux verification continues to use one test
+thread as documented in Round 16.
