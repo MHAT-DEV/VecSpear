@@ -12,13 +12,13 @@ pub mod tls;
 pub mod transport;
 
 pub use path::{
-    ManualPathSource, PathChangeSource, PathDiagnostics, PathError, PathEvent, PathFailureKind,
-    PathManager, PathPolicy, PathState, PathTransition, DEFAULT_PATH_VALIDATION_TIMEOUT,
-    MAX_PATH_HISTORY, MAX_PATH_MIGRATION_ATTEMPTS,
+    ManualNetworkSource, ManualPathSource, NetworkEvent, NetworkEventSource, PathChangeSource,
+    PathDiagnostics, PathError, PathEvent, PathFailureKind, PathManager, PathPolicy, PathState,
+    PathTransition, DEFAULT_PATH_VALIDATION_TIMEOUT, MAX_PATH_HISTORY, MAX_PATH_MIGRATION_ATTEMPTS,
 };
 pub use resume::{
-    DedupOutcome, InboundDedup, MessageId, OutboundEntry, OutboundState, Outbox, ResumeError,
-    MAX_DEDUP_ENTRIES, MAX_OUTBOX_BYTES, MAX_OUTBOX_ENTRIES,
+    DedupOutcome, InboundDedup, MessageId, OutboundEntry, OutboundState, Outbox, OutboxStatus,
+    ResumeError, MAX_DEDUP_ENTRIES, MAX_OUTBOX_BYTES, MAX_OUTBOX_ENTRIES,
 };
 
 pub use session::{

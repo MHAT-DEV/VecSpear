@@ -53,6 +53,19 @@ fn valid_file(dir: &TestDir) -> Vec<u8> {
     std::fs::read(dir.key_path()).unwrap()
 }
 
+/// Create a file with owner-only permissions, matching what the store writes.
+///
+/// Tests that exercise content validation must not fail on the permission
+/// check first. Windows has no Unix mode check.
+fn write_private(path: &std::path::Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 /// Assert both the direct load and `load_or_create_identity` reject the file,
 /// and that the failed attempt did not rewrite it.
 fn assert_fails_closed(dir: &TestDir, expected: impl Fn(&KeyStoreError) -> bool) {
@@ -175,7 +188,7 @@ fn truncated_file_fails_closed() {
 #[test]
 fn empty_file_fails_closed() {
     let dir = TestDir::new();
-    std::fs::write(dir.key_path(), []).unwrap();
+    write_private(&dir.key_path(), &[]);
 
     assert_fails_closed(&dir, |err| {
         matches!(err, KeyStoreError::Truncated { actual: 0, .. })
@@ -283,7 +296,7 @@ fn file_is_owner_only_on_unix() {
 fn partial_header_fails_closed() {
     let dir = TestDir::new();
     // Magic plus one version byte: shorter than the fixed record.
-    std::fs::write(dir.key_path(), b"VSPK\x00").unwrap();
+    write_private(&dir.key_path(), b"VSPK\x00");
 
     assert_fails_closed(&dir, |err| {
         matches!(err, KeyStoreError::Truncated { actual: 5, .. })
@@ -616,7 +629,7 @@ fn migration_corrupt_source_leaves_no_target() {
     let mut bytes = b"VSPK\x00\x01".to_vec();
     bytes.extend_from_slice(&[0x11; 32]);
     bytes[0] ^= 0xFF;
-    std::fs::write(&source, &bytes).unwrap();
+    write_private(&source, &bytes);
 
     assert!(matches!(
         migrate_plaintext_to_encrypted(&source, &target, Arc::new(FixedProvider(DATA_KEY))),

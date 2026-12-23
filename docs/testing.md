@@ -766,3 +766,36 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo bench -p vecspear-protocol --bench codec
 cargo bench -p vecspear-runtime --bench loopback
 ```
+
+## 9. Round 18 recovery tests
+
+Focused coverage added in Round 18:
+
+- `vecspear-connectivity` `recovery::tests`: single-use nonce, identity
+  mismatch, stale generation, replacement history, expiry cap, capacity
+  fail-closed, generation-scoped discard and configuration bounds.
+- `vecspear-runtime` `manager.rs`:
+  - `fresh_ticket_recovery_reconnects_and_rejects_bad_tickets` reconnects with
+    a fresh ticket after the peer address changed, proves the old session
+    cannot carry traffic, and checks stale, duplicate and foreign tickets are
+    rejected with typed errors. The in-flight message is ambiguous before the
+    acknowledgement and acknowledged after the resend.
+  - `reliable_messaging_acknowledges_and_deduplicates` proves a stable id is
+    acknowledged only by an acknowledgement control message, and that a
+    repeated inbound id is suppressed while a fresh one is delivered.
+  - `reliable_outbox_is_bounded_and_rejects_id_reuse` proves the configured
+    outbox cap and id/payload conflict rejection.
+- `vecspear-transport` `resume::tests`: bounded acknowledged-id history without
+  retained payloads.
+- `vecspear-transport` `path::tests`: network-event mapping and a recorded
+  degradation that does not change path state.
+
+The two-peers recovery mode (`--recovery --attempts N --dir ...`) executes
+repeated reconnects with one stable identity and stable message ids. On
+Windows loopback it ran three rounds with both sides renumbering (3/3
+successes) and with one side fixed (3/3 successes); the repeated ids were
+suppressed at the application dedup layer. Linux namespace runs are recorded in
+`docs/linux-lab.md`.
+
+Guarantee under test: at-least-once with a bounded duplicate window. No test
+proves exactly-once delivery.

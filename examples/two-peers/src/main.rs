@@ -7,7 +7,7 @@
 //!
 //! No relay or server is involved. Payload text is never logged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -16,12 +16,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, ValueEnum};
 use serde_json::{json, Value};
-use tokio::time::{sleep, Instant};
+use tokio::time::{sleep, timeout, Instant};
 use vecspear_connectivity::candidate::{Candidate, CandidatePolicy};
 use vecspear_connectivity::ticket::{Ticket, TicketReplayCache};
 use vecspear_connectivity::PunchError;
 use vecspear_identity::DeviceKey;
-use vecspear_protocol::Frame;
+use vecspear_protocol::{Frame, Ping, Pong};
 use vecspear_runtime::{Node, NodeConfig, NodeDiagnostic, NodeError, PeerSession, SessionMetrics};
 use vecspear_transport::{SessionError, TransportError};
 
@@ -113,6 +113,12 @@ struct Args {
     /// IP advertised in the ticket when binding a wildcard address.
     #[arg(long)]
     advertise: Option<IpAddr>,
+    /// Pick the advertised IP by routing a probe socket to this address.
+    ///
+    /// Useful in a lab where the local interface address changes mid-run and a
+    /// fixed `--advertise` value would go stale. The probe sends no packets.
+    #[arg(long, conflicts_with = "advertise")]
+    advertise_route: Option<IpAddr>,
     /// STUN server (host:port or ip:port); repeatable.
     #[arg(long)]
     stun: Vec<String>,
@@ -122,6 +128,15 @@ struct Args {
     /// Number of attempts; more than one requires --dir.
     #[arg(long, default_value_t = 1)]
     attempts: u32,
+    /// Treat attempts as recovery rounds: one stable identity, stable message
+    /// ids and cross-round duplicate accounting. Requires --dir and --attempts
+    /// of at least 2.
+    #[arg(long)]
+    recovery: bool,
+    /// Delay between recovery rounds, giving an external lab time to renumber
+    /// or filter the path.
+    #[arg(long, default_value_t = 0)]
+    attempt_delay_ms: u64,
     /// Messages sent in each direction per attempt.
     #[arg(long, default_value_t = 3)]
     messages: u32,
@@ -641,6 +656,9 @@ async fn run(args: Args) -> Result<(), String> {
     if args.attempts > 1 && mode != ExchangeMode::Directory {
         return Err("--attempts > 1 requires --dir (tickets must be re-exchanged)".into());
     }
+    if args.recovery && (args.attempts < 2 || mode != ExchangeMode::Directory) {
+        return Err("--recovery requires --attempts >= 2 and --dir".into());
+    }
     if args.punch_secs == 0 || args.connect_secs == 0 || args.handshake_secs == 0 {
         return Err("--punch-secs, --connect-secs and --handshake-secs must be at least 1".into());
     }
@@ -666,8 +684,11 @@ async fn run(args: Args) -> Result<(), String> {
         "os": os_label,
         "bind": args.bind.to_string(),
         "advertise": args.advertise.map(|ip| ip.to_string()),
+        "advertise_route": args.advertise_route.map(|ip| ip.to_string()),
         "stun_servers": stun_servers.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
         "attempts": args.attempts,
+        "recovery": args.recovery,
+        "attempt_delay_ms": args.attempt_delay_ms,
         "messages_per_attempt": args.messages,
         "wait_secs": args.wait_secs,
         "deadlines_secs": {
@@ -692,11 +713,35 @@ async fn run(args: Args) -> Result<(), String> {
     let mut totals_ms: Vec<u64> = Vec::new();
     let mut failure_kinds: BTreeMap<String, u32> = BTreeMap::new();
     let replay = std::sync::Arc::new(TicketReplayCache::with_defaults());
+    // One identity for every recovery round: a retry must not look like a new
+    // device. The seed is never logged and is zeroized when this scope ends.
+    let identity_seed = DeviceKey::generate().export_seed();
+    let mut seen_ids: BTreeSet<[u8; 16]> = BTreeSet::new();
+    let mut duplicates_suppressed = 0u32;
+    let mut reconnects = 0u32;
 
     for attempt in 0..args.attempts {
-        match run_attempt(&args, mode, attempt, &stun_servers, &replay, &mut reporter).await {
+        if attempt > 0 && args.attempt_delay_ms > 0 {
+            sleep(Duration::from_millis(args.attempt_delay_ms)).await;
+        }
+        match run_attempt(
+            &args,
+            mode,
+            attempt,
+            &stun_servers,
+            &replay,
+            &identity_seed,
+            &mut seen_ids,
+            &mut duplicates_suppressed,
+            &mut reporter,
+        )
+        .await
+        {
             Ok(metrics) => {
                 successes += 1;
+                if attempt > 0 {
+                    reconnects += 1;
+                }
                 totals_ms.push(metrics.total.as_millis() as u64);
             }
             Err(failure) => {
@@ -742,6 +787,14 @@ async fn run(args: Args) -> Result<(), String> {
         "percentile_method": "nearest-rank over successful attempt totals",
         "percentiles_reliable": totals_ms.len() >= 5,
         "failure_kinds": failure_kinds.clone(),
+        "recovery": {
+            "enabled": args.recovery,
+            "reconnects": reconnects,
+            "duplicates_suppressed": duplicates_suppressed,
+            "unique_inbound_ids": seen_ids.len(),
+            "identity_stable_across_rounds": args.recovery,
+            "guarantee": "at-least-once with a bounded duplicate window; not exactly once",
+        },
         "replay": {
             "tracked_tickets": replay_metrics.tracked_tickets,
             "in_flight": replay_metrics.in_flight,
@@ -768,16 +821,34 @@ async fn run(args: Args) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_attempt(
     args: &Args,
     mode: ExchangeMode,
     attempt: u32,
     stun_servers: &[SocketAddr],
     replay: &std::sync::Arc<TicketReplayCache>,
+    identity_seed: &[u8; 32],
+    seen_ids: &mut BTreeSet<[u8; 16]>,
+    duplicates_suppressed: &mut u32,
     reporter: &mut Reporter,
 ) -> Result<SessionMetrics, Failure> {
-    let mut config = NodeConfig::new(args.bind, DeviceKey::generate());
-    config.advertise_ip = args.advertise;
+    let mut config = NodeConfig::new(args.bind, DeviceKey::from_seed(identity_seed));
+    if let Some(route) = args.advertise_route {
+        match std::net::UdpSocket::bind(("0.0.0.0", 0))
+            .and_then(|probe| probe.connect((route, 9)).map(|()| probe))
+            .and_then(|probe| probe.local_addr())
+        {
+            Ok(local) => config.advertise_ip = Some(local.ip()),
+            Err(error) => {
+                return Err(Failure::new(
+                    "config",
+                    format!("advertise-route probe failed: {error}"),
+                ))
+            }
+        }
+    }
+    config.advertise_ip = config.advertise_ip.or(args.advertise);
     config.stun_servers = stun_servers.to_vec();
     config.stun_timeout = Duration::from_secs(3);
     let allow_loopback = args.allow_loopback || args.bind.ip().is_loopback();
@@ -995,9 +1066,23 @@ async fn run_attempt(
 
             let mut messages = MessageStats::default();
             let exchange_started = Instant::now();
-            let exchange =
-                exchange_messages(&mut session, args, attempt, reporter, &mut messages).await;
+            let exchange = exchange_messages(
+                &mut session,
+                args,
+                attempt,
+                reporter,
+                &mut messages,
+                seen_ids,
+                duplicates_suppressed,
+            )
+            .await;
             messages.elapsed_ms = exchange_started.elapsed().as_millis() as u64;
+            // The peer may finish its exchange first. A ping/pong barrier on the
+            // ordered stream proves it consumed our last message before either
+            // side closes the connection.
+            if exchange.is_ok() {
+                let _ = message_barrier(&mut session, Duration::from_secs(5)).await;
+            }
             session.close(0, "probe complete").await;
 
             if let Err(err) = exchange {
@@ -1170,6 +1255,7 @@ fn timings_json(metrics: &SessionMetrics) -> Value {
 struct MessageStats {
     sent: u32,
     received: u32,
+    duplicates_suppressed: u32,
     bytes_sent: u64,
     bytes_received: u64,
     rtts_ms: Vec<u64>,
@@ -1183,6 +1269,7 @@ impl MessageStats {
         json!({
             "sent": self.sent,
             "received": self.received,
+            "duplicates_suppressed": self.duplicates_suppressed,
             "bytes_sent": self.bytes_sent,
             "bytes_received": self.bytes_received,
             "rtt_samples": rtts.len(),
@@ -1193,12 +1280,25 @@ impl MessageStats {
     }
 }
 
+/// Deterministic id for a recovery round: role-tagged and sequence-tagged.
+fn stable_message_id(role: Role, sequence: u32) -> [u8; 16] {
+    let mut id = [0xA5u8; 16];
+    id[0] = match role {
+        Role::Dial => 1,
+        Role::Listen => 2,
+    };
+    id[1..5].copy_from_slice(&sequence.to_le_bytes());
+    id
+}
+
 async fn exchange_messages(
     session: &mut PeerSession,
     args: &Args,
     attempt: u32,
     reporter: &mut Reporter,
     stats: &mut MessageStats,
+    seen_ids: &mut BTreeSet<[u8; 16]>,
+    duplicates_suppressed: &mut u32,
 ) -> Result<(), String> {
     for sequence in 0..args.messages {
         // Payload text is deliberately never logged; only length and id are.
@@ -1208,10 +1308,19 @@ async fn exchange_messages(
             "x".repeat(32)
         );
         let send_started = Instant::now();
-        let id = session
-            .send_message(payload.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
+        let id = if args.recovery {
+            let id = stable_message_id(args.role, sequence);
+            session
+                .send_message_with_id(id, payload.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            id
+        } else {
+            session
+                .send_message(payload.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?
+        };
         stats.sent += 1;
         stats.bytes_sent += payload.len() as u64;
         reporter.emit(json!({
@@ -1223,10 +1332,34 @@ async fn exchange_messages(
             "bytes": payload.len(),
             "id": hex::encode(id),
         }));
-        let frame = session.recv_frame().await.map_err(|e| e.to_string())?;
+        let frame = loop {
+            match session.recv_frame().await.map_err(|e| e.to_string())? {
+                Frame::Ping(ping) => {
+                    session
+                        .send_frame(&Frame::Pong(Pong { nonce: ping.nonce }))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Frame::Pong(_) => {}
+                other => break other,
+            }
+        };
         let rtt_ms = send_started.elapsed().as_millis() as u64;
         match frame {
             Frame::Message(message) => {
+                if args.recovery && !seen_ids.insert(message.id) {
+                    stats.duplicates_suppressed += 1;
+                    *duplicates_suppressed += 1;
+                    reporter.emit(json!({
+                        "schema": SCHEMA,
+                        "event": "duplicate",
+                        "role": args.role.as_str(),
+                        "attempt": attempt,
+                        "seq": sequence,
+                        "id": hex::encode(message.id),
+                    }));
+                    continue;
+                }
                 stats.received += 1;
                 stats.bytes_received += message.payload.len() as u64;
                 stats.rtts_ms.push(rtt_ms);
@@ -1252,6 +1385,34 @@ async fn exchange_messages(
         }
     }
     Ok(())
+}
+
+/// Ping/pong barrier on the ordered stream: once the peer answers, it has
+/// consumed every frame sent before the ping.
+async fn message_barrier(session: &mut PeerSession, bound: Duration) -> Result<(), String> {
+    const NONCE: u64 = 0x5653_3a31;
+    session
+        .send_frame(&Frame::Ping(Ping { nonce: NONCE }))
+        .await
+        .map_err(|error| error.to_string())?;
+    let wait = async {
+        loop {
+            match session.recv_frame().await {
+                Ok(Frame::Pong(pong)) if pong.nonce == NONCE => return Ok(()),
+                Ok(Frame::Ping(ping)) => {
+                    session
+                        .send_frame(&Frame::Pong(Pong { nonce: ping.nonce }))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(_) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    };
+    timeout(bound, wait)
+        .await
+        .map_err(|_| "message barrier timed out".to_string())?
 }
 
 fn candidate_json(candidate: &Candidate) -> Value {

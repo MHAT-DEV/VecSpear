@@ -604,6 +604,11 @@ pub async fn punch_with_scheduler(
 /// allowance; exhausting an allowance increments `verify_budget_drops`
 /// without extending the deadline.
 ///
+/// Target order is static (ticket order). Per-ACK scheduling is V2-only:
+/// Round 18 measured a static V3 baseline and did not demonstrate a safe,
+/// beneficial adaptive V3, so V3 keeps its static order. Nothing here reads the
+/// `PairScheduler`.
+///
 /// # Errors
 ///
 /// [`PunchError::NoCandidates`], [`PunchError::BadConfig`],

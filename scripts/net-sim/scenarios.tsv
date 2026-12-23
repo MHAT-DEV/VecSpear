@@ -17,3 +17,8 @@ address_change_repeated	ipv4	none	0	5	0	0	renumber_client_repeated	The client ad
 temporary_filter_long	ipv4	none	0	5	0	0	filter_temporary_long	Inbound UDP to the client is dropped for three seconds mid-run.
 temporary_filter_repeated	ipv4	none	0	5	0	0	filter_temporary_repeated	Two separate one-second inbound UDP filters mid-run.
 multi_peer_mixed	ipv4	none	0	5	0	0	none	Multi-peer mixed-condition stress; driven by the runtime stress test, not two-peers.
+recovery_renumber_client	ipv4	none	0	5	0	0	renumber_client	Two-peers recovery rounds; the client address is renumbered mid-run.
+recovery_renumber_both	ipv4	none	0	5	0	0	renumber_both	Two-peers recovery rounds; both addresses are renumbered mid-run.
+recovery_temporary_filter	ipv4	none	0	5	0	0	filter_temporary_long	Two-peers recovery rounds; inbound UDP is dropped for three seconds mid-run.
+recovery_filter_repeated	ipv4	none	0	5	0	0	filter_temporary_repeated	Two-peers recovery rounds under two separate inbound UDP filters.
+recovery_lossy_path	ipv4	none	10	30	5	0	none	Two-peers recovery rounds over loss, delay and jitter.

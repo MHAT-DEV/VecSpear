@@ -241,8 +241,9 @@ apply_impairment() {
 
 renumber() {
     local namespace=$1 device=$2 old=$3 new=$4
-    ip -n "$namespace" addr del "${old}/24" dev "$device"
+    # Add first so there is no window without a route on the subnet.
     ip -n "$namespace" addr add "${new}/24" dev "$device"
+    ip -n "$namespace" addr del "${old}/24" dev "$device"
 }
 
 apply_action() {

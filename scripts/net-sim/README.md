@@ -65,8 +65,27 @@ the client command exits.
 `scenarios.tsv` is the single source of truth, shared by the shell runner and
 the portable Rust test. It covers public IPv4, IPv6, LAN, restricted NAT,
 symmetric NAT, nested NAT, UDP filtering, loss/latency, address change,
-repeated renumbering, longer/repeated temporary filtering and a multi-peer
-stress row.
+repeated renumbering, longer/repeated temporary filtering, multi-peer stress
+and Round 18 recovery rows.
+
+### Recovery rows
+
+`recovery_*` rows run the two-peers example in `--recovery` mode: one stable
+device identity and stable message ids across several attempts, with tickets
+re-exchanged through a shared directory on every attempt. The mid-run action
+renumbers one or both addresses, applies a temporary inbound UDP filter, or
+leaves a lossy path. A shared ticket directory inside the two namespaces:
+
+```bash
+mkdir -p /tmp/vs-tickets
+bash run.sh recovery_renumber_both \
+  'target/debug/two-peers --role dial --dir /tmp/vs-tickets --attempts 4 --recovery --attempt-delay-ms 700 --messages 2 --punch-secs 3 --wait-secs 20' \
+  'target/debug/two-peers --role listen --dir /tmp/vs-tickets --attempts 4 --recovery --attempt-delay-ms 700 --messages 2 --punch-secs 3 --wait-secs 20'
+```
+
+The row's action runs one second after the client starts, so the renumber or
+filter lands between recovery rounds. These are namespace simulations, not
+carrier or Wi-Fi/mobile evidence.
 
 ## Address plan
 

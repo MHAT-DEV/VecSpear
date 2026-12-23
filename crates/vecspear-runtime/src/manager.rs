@@ -19,13 +19,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
-use vecspear_connectivity::candidate::CandidatePolicy;
+use vecspear_connectivity::candidate::{Candidate, CandidatePolicy};
 use vecspear_connectivity::nat::{Confidence, NatFiltering, NatMapping, NatProfile};
 use vecspear_connectivity::observability::{
     AddressFamily, ConnectivityMetrics, ConnectivitySnapshot, FailureClass, LatencySummary,
     LatencyWindow, ObservabilityConfig,
 };
 use vecspear_connectivity::punch::{PunchConfig, PunchWire};
+use vecspear_connectivity::recovery::{
+    RecoveryTicketBook, RecoveryTicketConfig, RecoveryTicketError, RecoveryTicketGrant,
+    RecoveryTicketMetrics,
+};
 use vecspear_connectivity::schedule::{PairScheduler, PairSchedulerSnapshot};
 use vecspear_connectivity::strategy::{
     decide, plan_families, profile_status, AdaptiveStrategyConfig, FamilyPreference, FamilyReason,
@@ -33,7 +37,8 @@ use vecspear_connectivity::strategy::{
 };
 use vecspear_connectivity::ticket::{unix_now, Ticket, TicketReplayCache, VerifiedTicket};
 use vecspear_identity::DeviceId;
-use vecspear_protocol::{Frame, Message};
+use vecspear_protocol::{ack_control, parse_ack_control, Frame, Message, Pong};
+use vecspear_transport::resume::{DedupOutcome, InboundDedup, OutboundState, Outbox, OutboxStatus};
 use vecspear_transport::TransportConfig;
 
 use crate::{
@@ -224,6 +229,20 @@ pub struct RecoveryConfig {
     pub grace: Duration,
     /// Validation deadline for a direct path migration attempt.
     pub path_validation_timeout: Duration,
+    /// Attempts that may reuse the registered peer ticket before a fresh
+    /// ticket is required. Zero disables the fresh-ticket requirement and
+    /// keeps the pre-Round-18 behavior.
+    ///
+    /// A fresh ticket is supplied through [`PeerManager::submit_recovery_ticket`].
+    /// When this is non-zero and no fresh ticket is available in time, recovery
+    /// ends with a typed unavailable event instead of retrying a stale address.
+    pub max_stale_ticket_attempts: u32,
+    /// Resolve simultaneous recovery by device-id order after the first
+    /// failed attempt: the lower id dials and the higher id accepts.
+    ///
+    /// The registered mode is used for the first attempt, so a one-sided
+    /// recovery against a healthy peer keeps its original roles.
+    pub resolve_simultaneous: bool,
 }
 
 impl Default for RecoveryConfig {
@@ -238,6 +257,8 @@ impl Default for RecoveryConfig {
             },
             grace: DEFAULT_RECOVERY_GRACE,
             path_validation_timeout: Duration::from_secs(2),
+            max_stale_ticket_attempts: 0,
+            resolve_simultaneous: true,
         }
     }
 }
@@ -261,6 +282,59 @@ impl RecoveryConfig {
         }
         if self.path_validation_timeout.is_zero() {
             return Err("path validation timeout is zero");
+        }
+        if self.max_stale_ticket_attempts > MAX_RECOVERY_ATTEMPTS {
+            return Err("stale ticket attempts out of bounds");
+        }
+        Ok(())
+    }
+}
+
+/// Default bound on pending outbound messages per peer.
+pub const DEFAULT_OUTBOX_ENTRIES: usize = 256;
+/// Default bound on pending outbound payload bytes per peer.
+pub const DEFAULT_OUTBOX_BYTES: usize = 1024 * 1024;
+/// Default bound on remembered inbound message ids per peer.
+pub const DEFAULT_DEDUP_ENTRIES: usize = 256;
+
+/// Bounds for reliable messaging state that survives session recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeConfig {
+    /// Maximum pending outbound messages per peer.
+    pub outbox_entries: usize,
+    /// Maximum pending outbound payload bytes per peer.
+    pub outbox_bytes: usize,
+    /// Maximum remembered inbound message ids per peer.
+    pub dedup_entries: usize,
+}
+
+impl Default for ResumeConfig {
+    fn default() -> Self {
+        Self {
+            outbox_entries: DEFAULT_OUTBOX_ENTRIES,
+            outbox_bytes: DEFAULT_OUTBOX_BYTES,
+            dedup_entries: DEFAULT_DEDUP_ENTRIES,
+        }
+    }
+}
+
+impl ResumeConfig {
+    /// Reject unusable bounds.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.outbox_entries == 0
+            || self.outbox_entries > vecspear_transport::resume::MAX_OUTBOX_ENTRIES
+        {
+            return Err("resume outbox entries out of bounds");
+        }
+        if self.outbox_bytes == 0
+            || self.outbox_bytes > vecspear_transport::resume::MAX_OUTBOX_BYTES
+        {
+            return Err("resume outbox bytes out of bounds");
+        }
+        if self.dedup_entries == 0
+            || self.dedup_entries > vecspear_transport::resume::MAX_DEDUP_ENTRIES
+        {
+            return Err("resume dedup entries out of bounds");
         }
         Ok(())
     }
@@ -330,6 +404,10 @@ pub struct PeerManagerConfig {
     pub replay: Option<Arc<TicketReplayCache>>,
     /// Optional bounded target scheduler shared by every attempt.
     pub pair_scheduler: Option<Arc<PairScheduler>>,
+    /// Bounds for outbox and dedup state kept across recovery.
+    pub resume: ResumeConfig,
+    /// Bounds for the fresh-ticket recovery book.
+    pub recovery_tickets: RecoveryTicketConfig,
 }
 
 impl Default for PeerManagerConfig {
@@ -361,6 +439,8 @@ impl Default for PeerManagerConfig {
             recovery: RecoveryConfig::default(),
             replay: None,
             pair_scheduler: None,
+            resume: ResumeConfig::default(),
+            recovery_tickets: RecoveryTicketConfig::default(),
         }
     }
 }
@@ -413,6 +493,10 @@ impl PeerManagerConfig {
             return Err("race collect timeout out of bounds");
         }
         self.recovery.validate()?;
+        self.resume.validate()?;
+        self.recovery_tickets
+            .validate()
+            .map_err(|_| "recovery ticket config invalid")?;
         self.strategy.validate()?;
         self.candidate_policy
             .validate()
@@ -489,6 +573,23 @@ pub enum PeerManagerError {
     /// The local-ticket channel is full.
     #[error("local ticket channel is full")]
     TicketChannelFull,
+    /// A fresh recovery ticket was rejected.
+    #[error(transparent)]
+    RecoveryTicket(#[from] RecoveryTicketError),
+    /// No recovery owns this peer right now.
+    #[error("peer {peer_id} is not recovering (state {state:?})")]
+    NotRecovering {
+        /// Peer.
+        peer_id: DeviceId,
+        /// Current state.
+        state: PeerState,
+    },
+    /// A message id was reused with different content.
+    #[error("message id is already tracked with a different payload")]
+    MessageIdConflict,
+    /// Outbox or dedup bookkeeping failed.
+    #[error(transparent)]
+    Resume(#[from] vecspear_transport::resume::ResumeError),
     /// A payload exceeds the configured manager limit.
     #[error("payload {got} exceeds manager limit {limit}")]
     PayloadTooLarge {
@@ -721,10 +822,95 @@ pub enum PeerEvent {
         /// Family of the discarded attempt.
         family: AddressFamily,
     },
+    /// A fresh recovery ticket was accepted for the current generation.
+    RecoveryTicketAccepted {
+        /// Recovery generation it is bound to.
+        generation: u64,
+    },
+    /// A fresh recovery ticket was rejected.
+    RecoveryTicketRejected {
+        /// Coarse reason.
+        reason: RecoveryTicketRejectReason,
+    },
+    /// An attempt is using a fresh recovery ticket.
+    RecoveryTicketUsed {
+        /// Recovery attempt number.
+        attempt: u8,
+    },
+    /// Recovery needed a fresh ticket but none arrived in time.
+    RecoveryTicketUnavailable {
+        /// Attempt that would have needed it.
+        attempt: u8,
+    },
+    /// Recovery switched the connection role to avoid a split-brain race.
+    RecoveryRole {
+        /// Role used by this attempt.
+        mode: PeerMode,
+    },
+    /// Pending messages were resent on a replacement session.
+    ReliableResent {
+        /// Number of messages written.
+        count: u16,
+    },
+    /// One acknowledgement control message was processed.
+    AcknowledgementReceived {
+        /// Messages still unacknowledged.
+        outstanding: u16,
+    },
+    /// An inbound message id was already delivered and was suppressed.
+    DuplicateSuppressed,
     /// Cancelled by the caller.
     Cancelled,
     /// Removed from the manager.
     Removed,
+}
+
+/// Why a fresh recovery ticket was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryTicketRejectReason {
+    /// Signed by another device.
+    Identity,
+    /// Bound to an older recovery generation.
+    Stale,
+    /// Nonce already consumed or replaced.
+    Duplicate,
+    /// Expired before use.
+    Expired,
+    /// Outstanding bound reached.
+    Capacity,
+    /// The peer was not recovering.
+    NotRecovering,
+    /// Signature, lifetime or candidate validation failed.
+    Invalid,
+}
+
+impl RecoveryTicketRejectReason {
+    /// Stable lowercase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Stale => "stale",
+            Self::Duplicate => "duplicate",
+            Self::Expired => "expired",
+            Self::Capacity => "capacity",
+            Self::NotRecovering => "not-recovering",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+impl From<&RecoveryTicketError> for RecoveryTicketRejectReason {
+    fn from(error: &RecoveryTicketError) -> Self {
+        match error {
+            RecoveryTicketError::IdentityMismatch { .. } => Self::Identity,
+            RecoveryTicketError::StaleGeneration { .. } => Self::Stale,
+            RecoveryTicketError::DuplicateNonce { .. } => Self::Duplicate,
+            RecoveryTicketError::Expired { .. } => Self::Expired,
+            RecoveryTicketError::Capacity { .. } => Self::Capacity,
+            RecoveryTicketError::NotRecovering { .. } => Self::NotRecovering,
+            RecoveryTicketError::Ticket(_) | RecoveryTicketError::BadConfig(_) => Self::Invalid,
+        }
+    }
 }
 
 /// Timestamped peer event.
@@ -772,6 +958,18 @@ pub struct PeerCountersSnapshot {
     pub path_migrations: u64,
     /// Failed direct path migrations.
     pub path_migration_failures: u64,
+    /// Fresh recovery tickets accepted.
+    pub recovery_tickets_accepted: u64,
+    /// Fresh recovery tickets rejected.
+    pub recovery_tickets_rejected: u64,
+    /// Reliable messages written to a session.
+    pub reliable_sends: u64,
+    /// Reliable messages rewritten after a session loss.
+    pub reliable_resends: u64,
+    /// Acknowledgement control messages processed.
+    pub acknowledgements: u64,
+    /// Inbound duplicates suppressed by the dedup window.
+    pub duplicates_suppressed: u64,
     /// Attempt latency.
     pub latency: LatencySummary,
 }
@@ -827,6 +1025,74 @@ pub struct PeerSnapshot {
     pub strategy: Option<StrategySnapshot>,
     /// Retained events, oldest first.
     pub recent_events: Vec<PeerEventRecord>,
+}
+
+/// One application message accepted by the reliable receive path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReliableMessage {
+    /// Stable message id.
+    pub id: MessageId,
+    /// Application payload.
+    pub payload: Vec<u8>,
+    /// Whether the local acknowledgement was written. Not proof of remote
+    /// receipt.
+    pub ack_sent: bool,
+}
+
+/// Bounded view of one peer's outbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutboxSnapshot {
+    /// Pending entries.
+    pub entries: usize,
+    /// Pending payload bytes.
+    pub bytes: usize,
+    /// Entries never written.
+    pub queued: usize,
+    /// Entries written but not acknowledged.
+    pub sent: usize,
+    /// Entries whose session was lost after a write.
+    pub ambiguous: usize,
+    /// Acknowledged ids still remembered.
+    pub acknowledged: usize,
+}
+
+/// Bounded view of the fresh-ticket recovery book.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecoveryTicketSnapshot {
+    /// Tickets accepted.
+    pub accepted: u64,
+    /// Tickets handed to an attempt.
+    pub taken: u64,
+    /// Tickets discarded with their recovery.
+    pub discarded: u64,
+    /// Identity mismatches.
+    pub identity_rejections: u64,
+    /// Stale-generation submissions.
+    pub stale_rejections: u64,
+    /// Duplicate nonces.
+    pub duplicate_rejections: u64,
+    /// Capacity rejections.
+    pub capacity_rejections: u64,
+    /// Expired entries.
+    pub expired: u64,
+    /// Peers with a pending ticket right now.
+    pub outstanding: usize,
+}
+
+impl From<RecoveryTicketMetrics> for RecoveryTicketSnapshot {
+    fn from(metrics: RecoveryTicketMetrics) -> Self {
+        Self {
+            accepted: metrics.accepted,
+            taken: metrics.taken,
+            discarded: metrics.discarded,
+            identity_rejections: metrics.identity_rejections,
+            stale_rejections: metrics.stale_rejections,
+            duplicate_rejections: metrics.duplicate_rejections,
+            capacity_rejections: metrics.capacity_rejections,
+            expired: metrics.expired,
+            outstanding: metrics.outstanding,
+        }
+    }
 }
 
 /// Aggregate manager counters.
@@ -895,6 +1161,12 @@ struct PeerCounters {
     stale_recoveries: u64,
     path_migrations: u64,
     path_migration_failures: u64,
+    recovery_tickets_accepted: u64,
+    recovery_tickets_rejected: u64,
+    reliable_sends: u64,
+    reliable_resends: u64,
+    acknowledgements: u64,
+    duplicates_suppressed: u64,
     latency: LatencyWindow,
 }
 
@@ -917,6 +1189,12 @@ impl PeerCounters {
             stale_recoveries: 0,
             path_migrations: 0,
             path_migration_failures: 0,
+            recovery_tickets_accepted: 0,
+            recovery_tickets_rejected: 0,
+            reliable_sends: 0,
+            reliable_resends: 0,
+            acknowledgements: 0,
+            duplicates_suppressed: 0,
             latency: LatencyWindow::new(latency_samples),
         }
     }
@@ -939,6 +1217,12 @@ impl PeerCounters {
             stale_recoveries: self.stale_recoveries,
             path_migrations: self.path_migrations,
             path_migration_failures: self.path_migration_failures,
+            recovery_tickets_accepted: self.recovery_tickets_accepted,
+            recovery_tickets_rejected: self.recovery_tickets_rejected,
+            reliable_sends: self.reliable_sends,
+            reliable_resends: self.reliable_resends,
+            acknowledgements: self.acknowledgements,
+            duplicates_suppressed: self.duplicates_suppressed,
             latency: self.latency.summary(),
         }
     }
@@ -973,22 +1257,54 @@ impl PeerRuntime {
     }
 }
 
-struct PeerSlot {
-    peer_id: DeviceId,
+struct PeerTicketState {
     ticket: Ticket,
     verified: VerifiedTicket,
+}
+
+struct PeerSlot {
+    peer_id: DeviceId,
+    ticket: Mutex<PeerTicketState>,
     mode: PeerMode,
     bind_port: u16,
     local_tickets: Option<mpsc::Sender<Ticket>>,
     race_tickets: Option<mpsc::Sender<RaceTicket>>,
     peer_race_tickets: Mutex<Option<mpsc::Receiver<RaceTicket>>>,
     nat_profile: Option<NatProfile>,
+    /// Messages not yet acknowledged, kept across recovery.
+    outbox: Mutex<Outbox>,
+    /// Inbound ids already delivered, kept across recovery.
+    inbound: Mutex<InboundDedup>,
     runtime: Mutex<PeerRuntime>,
     event_capacity: usize,
     _slot: OwnedSemaphorePermit,
 }
 
 impl PeerSlot {
+    fn ticket(&self) -> PeerTicketState {
+        let state = self
+            .ticket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PeerTicketState {
+            ticket: state.ticket.clone(),
+            verified: state.verified.clone(),
+        }
+    }
+
+    fn replace_ticket(&self, ticket: Ticket, verified: VerifiedTicket) {
+        let mut state = self
+            .ticket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.ticket = ticket;
+        state.verified = verified;
+    }
+
+    fn candidates(&self) -> Vec<Candidate> {
+        self.ticket().verified.candidates().to_vec()
+    }
+
     fn lock(&self) -> MutexGuard<'_, PeerRuntime> {
         self.runtime
             .lock()
@@ -1062,6 +1378,7 @@ struct PeerManagerInner {
     aggregate: Mutex<Aggregate>,
     started: Instant,
     shutting_down: AtomicBool,
+    recovery_tickets: RecoveryTicketBook,
 }
 
 impl PeerManagerInner {
@@ -1107,6 +1424,8 @@ impl PeerManager {
         let slots = Arc::new(Semaphore::new(config.max_peers));
         let attempts = Arc::new(Semaphore::new(config.max_concurrent_attempts));
         let latency_samples = config.latency_samples;
+        let recovery_tickets = RecoveryTicketBook::new(config.recovery_tickets)
+            .map_err(|_| PeerManagerError::BadConfig("recovery ticket config invalid"))?;
         Ok(Self {
             inner: Arc::new(PeerManagerInner {
                 identity,
@@ -1118,6 +1437,7 @@ impl PeerManager {
                 aggregate: Mutex::new(Aggregate::new(latency_samples)),
                 started: Instant::now(),
                 shutting_down: AtomicBool::new(false),
+                recovery_tickets,
             }),
         })
     }
@@ -1158,14 +1478,27 @@ impl PeerManager {
         })?;
         let slot = Arc::new(PeerSlot {
             peer_id: registration.peer_id,
-            ticket: registration.ticket,
-            verified,
+            ticket: Mutex::new(PeerTicketState {
+                ticket: registration.ticket,
+                verified,
+            }),
             mode: registration.mode,
             bind_port: registration.bind_port,
             local_tickets: registration.local_tickets,
             race_tickets: registration.race_tickets,
             peer_race_tickets: Mutex::new(registration.peer_race_tickets),
             nat_profile: registration.nat_profile,
+            outbox: Mutex::new(
+                Outbox::new(
+                    self.inner.config.resume.outbox_entries,
+                    self.inner.config.resume.outbox_bytes,
+                )
+                .map_err(|_| PeerManagerError::BadConfig("resume outbox bounds invalid"))?,
+            ),
+            inbound: Mutex::new(
+                InboundDedup::new(self.inner.config.resume.dedup_entries)
+                    .map_err(|_| PeerManagerError::BadConfig("resume dedup bounds invalid"))?,
+            ),
             runtime: Mutex::new(PeerRuntime::new(&self.inner.config)),
             _slot: permit,
             event_capacity: self.inner.config.peer_events,
@@ -1215,7 +1548,8 @@ impl PeerManager {
             runtime.cancel = Some(cancel_tx);
             runtime.generation = runtime.generation.wrapping_add(1);
             let generation = runtime.generation;
-            let family = if slot.verified.candidates().iter().any(|c| c.addr.is_ipv6()) {
+            let candidates = slot.candidates();
+            let family = if candidates.iter().any(|c| c.addr.is_ipv6()) {
                 AddressFamily::Ipv6
             } else {
                 AddressFamily::Ipv4
@@ -1410,6 +1744,167 @@ impl PeerManager {
             Ok(reply) => reply.map_err(|_| PeerManagerError::ActorGone)?,
             Err(_) => Err(PeerManagerError::CommandTimeout),
         }
+    }
+
+    /// Submit a fresh peer ticket for the recovery currently running.
+    ///
+    /// The ticket must be signed by `peer_id`, unexpired and carry a nonce
+    /// never used for this peer. It is bound to the peer's current recovery
+    /// generation; a later recovery cannot use it. Returns that generation.
+    ///
+    /// The application obtains the ticket out of band from the peer. The
+    /// runtime operates no signaling service and never invents a ticket.
+    pub fn submit_recovery_ticket(
+        &self,
+        peer_id: DeviceId,
+        ticket: Ticket,
+    ) -> Result<u64, PeerManagerError> {
+        let slot = self.slot(peer_id)?;
+        let (state, generation) = {
+            let runtime = slot.lock();
+            (runtime.state, runtime.generation)
+        };
+        if !matches!(state, PeerState::Recovering { .. }) {
+            let mut runtime = slot.lock();
+            runtime.counters.recovery_tickets_rejected =
+                runtime.counters.recovery_tickets_rejected.saturating_add(1);
+            slot.push_event(
+                &mut runtime,
+                self.inner.now_ms(),
+                PeerEvent::RecoveryTicketRejected {
+                    reason: RecoveryTicketRejectReason::NotRecovering,
+                },
+            );
+            return Err(PeerManagerError::NotRecovering { peer_id, state });
+        }
+        let now = unix_now();
+        match self.inner.recovery_tickets.submit(
+            peer_id,
+            ticket,
+            generation,
+            now,
+            &self.inner.config.candidate_policy,
+        ) {
+            Ok(grant) => {
+                let bound = grant.generation();
+                let mut runtime = slot.lock();
+                runtime.counters.recovery_tickets_accepted =
+                    runtime.counters.recovery_tickets_accepted.saturating_add(1);
+                slot.push_event(
+                    &mut runtime,
+                    self.inner.now_ms(),
+                    PeerEvent::RecoveryTicketAccepted { generation: bound },
+                );
+                Ok(bound)
+            }
+            Err(error) => {
+                let mut runtime = slot.lock();
+                runtime.counters.recovery_tickets_rejected =
+                    runtime.counters.recovery_tickets_rejected.saturating_add(1);
+                slot.push_event(
+                    &mut runtime,
+                    self.inner.now_ms(),
+                    PeerEvent::RecoveryTicketRejected {
+                        reason: RecoveryTicketRejectReason::from(&error),
+                    },
+                );
+                Err(PeerManagerError::RecoveryTicket(error))
+            }
+        }
+    }
+
+    /// Fresh-ticket book counters and bounds.
+    pub fn recovery_ticket_snapshot(&self) -> RecoveryTicketSnapshot {
+        self.inner.recovery_tickets.metrics().into()
+    }
+
+    /// Queue and send one message whose id and delivery state survive a
+    /// recovery.
+    ///
+    /// The id is the caller's stable identity for the message. Reusing it with
+    /// the same payload resends instead of duplicating; reusing it with another
+    /// payload is typed [`PeerManagerError::MessageIdConflict`]. A write that
+    /// may have reached the peer is never reported as definitely undelivered:
+    /// after a session loss it stays `Ambiguous` until an acknowledgement
+    /// control message arrives. While the peer is not connected the message is
+    /// only queued.
+    pub async fn send_reliable(
+        &self,
+        peer_id: DeviceId,
+        id: MessageId,
+        payload: &[u8],
+    ) -> Result<OutboxStatus, PeerManagerError> {
+        self.check_payload(payload.len())?;
+        let slot = self.slot(peer_id)?;
+        let queued = queue_reliable(&slot, id, payload)?;
+        if matches!(queued, OutboxStatus::Acknowledged) {
+            return Ok(queued);
+        }
+        let has_actor = slot.lock().command.is_some();
+        if !has_actor {
+            return Ok(queued);
+        }
+        let (reply, response) = oneshot::channel();
+        match self
+            .command(
+                peer_id,
+                PeerCommand::SendReliable {
+                    id,
+                    payload: payload.to_vec(),
+                    reply,
+                },
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(PeerManagerError::CommandQueueFull)
+            | Err(PeerManagerError::ActorGone)
+            | Err(PeerManagerError::NotConnected { .. }) => return Ok(queued),
+            Err(error) => return Err(error),
+        }
+        match timeout(self.inner.config.command_timeout, response).await {
+            Ok(reply) => reply.map_err(|_| PeerManagerError::ActorGone)?,
+            Err(_) => Ok(queued),
+        }
+    }
+
+    /// Receive one application message, acknowledging and deduplicating it.
+    ///
+    /// Duplicates inside the bounded window are acknowledged again but not
+    /// returned. Acknowledgement control messages update the outbox and are
+    /// not returned. This is at-least-once delivery with a bounded duplicate
+    /// window, not exactly-once delivery.
+    pub async fn recv_reliable(
+        &self,
+        peer_id: DeviceId,
+    ) -> Result<ReliableMessage, PeerManagerError> {
+        let (reply, response) = oneshot::channel();
+        self.command(peer_id, PeerCommand::RecvReliable { reply })
+            .await?;
+        match timeout(self.inner.config.command_timeout, response).await {
+            Ok(reply) => reply.map_err(|_| PeerManagerError::ActorGone)?,
+            Err(_) => Err(PeerManagerError::CommandTimeout),
+        }
+    }
+
+    /// Delivery state of one message id, if still remembered.
+    pub fn delivery_state(&self, peer_id: DeviceId, id: MessageId) -> Option<OutboxStatus> {
+        let slot = self.lock_peers().get(&peer_id).cloned()?;
+        let outbox = slot
+            .outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        outbox.status(id)
+    }
+
+    /// Bounded outbox view for one peer.
+    pub fn outbox_snapshot(&self, peer_id: DeviceId) -> Option<OutboxSnapshot> {
+        let slot = self.lock_peers().get(&peer_id).cloned()?;
+        let outbox = slot
+            .outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(snapshot_outbox(&outbox))
     }
 
     /// Per-peer snapshot.
@@ -1620,6 +2115,16 @@ enum PeerCommand {
     Recover {
         reply: oneshot::Sender<Result<(), PeerManagerError>>,
     },
+    /// Queue and send one message tracked across recovery.
+    SendReliable {
+        id: MessageId,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<OutboxStatus, PeerManagerError>>,
+    },
+    /// Receive one message while acknowledging and deduplicating.
+    RecvReliable {
+        reply: oneshot::Sender<Result<ReliableMessage, PeerManagerError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -1635,8 +2140,9 @@ fn profile_age(profile: &NatProfile) -> Option<Duration> {
 
 fn strategy_for(inner: &PeerManagerInner, slot: &PeerSlot) -> StrategyDecision {
     let runtime = slot.lock();
-    let has_ipv6 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv6());
-    let has_ipv4 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv4());
+    let candidates = slot.candidates();
+    let has_ipv6 = candidates.iter().any(|c| c.addr.is_ipv6());
+    let has_ipv4 = candidates.iter().any(|c| c.addr.is_ipv4());
     let evidence = StrategyEvidence {
         profile: slot.nat_profile.as_ref(),
         profile_age: slot.nat_profile.as_ref().and_then(profile_age),
@@ -1650,6 +2156,45 @@ fn strategy_for(inner: &PeerManagerInner, slot: &PeerSlot) -> StrategyDecision {
         has_ipv4,
     };
     decide(&evidence, &inner.config.strategy)
+}
+
+/// Queue a reliable message if it is new, or validate the existing id.
+fn queue_reliable(
+    slot: &PeerSlot,
+    id: MessageId,
+    payload: &[u8],
+) -> Result<OutboxStatus, PeerManagerError> {
+    let mut outbox = slot
+        .outbox
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = outbox.payload(id) {
+        if existing != payload {
+            return Err(PeerManagerError::MessageIdConflict);
+        }
+    } else if outbox.is_acknowledged(id) {
+        return Ok(OutboxStatus::Acknowledged);
+    } else {
+        outbox.queue(id, payload)?;
+    }
+    Ok(outbox.status(id).unwrap_or(OutboxStatus::Queued))
+}
+
+fn snapshot_outbox(outbox: &Outbox) -> OutboxSnapshot {
+    let mut snapshot = OutboxSnapshot {
+        entries: outbox.len(),
+        bytes: outbox.bytes(),
+        acknowledged: outbox.completed_len(),
+        ..OutboxSnapshot::default()
+    };
+    for entry in outbox.entries() {
+        match entry.state() {
+            OutboundState::Queued => snapshot.queued += 1,
+            OutboundState::Sent => snapshot.sent += 1,
+            OutboundState::Ambiguous => snapshot.ambiguous += 1,
+        }
+    }
+    snapshot
 }
 
 fn node_config(
@@ -2078,8 +2623,9 @@ async fn run_coordinated_race(
     generation: u64,
     peer_tickets: &mut mpsc::Receiver<RaceTicket>,
 ) -> RaceOutcome {
-    let has_ipv6 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv6());
-    let has_ipv4 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv4());
+    let candidates = slot.candidates();
+    let has_ipv6 = candidates.iter().any(|c| c.addr.is_ipv6());
+    let has_ipv4 = candidates.iter().any(|c| c.addr.is_ipv4());
     let families = plan_families(has_ipv6, has_ipv4, strategy.family_preference);
     let plan = lane_distribution(&families, inner.config.max_race_lanes);
     if plan.is_empty() {
@@ -2455,7 +3001,7 @@ async fn race_attempt(
     for (family, lane, family_lanes) in lanes {
         let inner = Arc::clone(inner);
         let slot = Arc::clone(slot);
-        let peer_ticket = slot.ticket.clone();
+        let peer_ticket = slot.ticket().ticket;
         let strategy = *strategy;
         set.spawn(async move {
             race_lane(
@@ -2646,6 +3192,19 @@ struct RecoveryRun {
     policy: ReconnectPolicy,
 }
 
+/// Discards any pending fresh ticket when one recovery run ends.
+struct RecoveryTicketCleanup<'a> {
+    book: &'a RecoveryTicketBook,
+    peer_id: DeviceId,
+    generation: u64,
+}
+
+impl Drop for RecoveryTicketCleanup<'_> {
+    fn drop(&mut self) {
+        self.book.discard(self.peer_id, self.generation);
+    }
+}
+
 async fn run_peer(
     inner: Arc<PeerManagerInner>,
     slot: Arc<PeerSlot>,
@@ -2663,11 +3222,101 @@ async fn run_peer(
         run.policy.max_attempts.min(u32::from(u8::MAX))
     });
     let mut last_class = FailureClass::Timeout;
+    let mut fresh_ticket: Option<RecoveryTicketGrant> = None;
+    let mut effective_mode = slot.mode;
+    let _ticket_cleanup = recovery.map(|_| RecoveryTicketCleanup {
+        book: &inner.recovery_tickets,
+        peer_id: slot.peer_id,
+        generation,
+    });
     loop {
         attempt = attempt.saturating_add(1);
+        if recovery.is_some() {
+            if fresh_ticket.is_none() {
+                match inner
+                    .recovery_tickets
+                    .take(slot.peer_id, generation, unix_now())
+                {
+                    Ok(Some(grant)) => {
+                        slot.replace_ticket(grant.ticket().clone(), grant.verified().clone());
+                        fresh_ticket = Some(grant);
+                        let mut runtime = slot.lock();
+                        slot.push_event(
+                            &mut runtime,
+                            inner.now_ms(),
+                            PeerEvent::RecoveryTicketUsed { attempt },
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(RecoveryTicketError::StaleGeneration { submitted, .. }) => {
+                        inner.recovery_tickets.discard(slot.peer_id, submitted);
+                        let mut runtime = slot.lock();
+                        runtime.counters.recovery_tickets_rejected =
+                            runtime.counters.recovery_tickets_rejected.saturating_add(1);
+                        slot.push_event(
+                            &mut runtime,
+                            inner.now_ms(),
+                            PeerEvent::RecoveryTicketRejected {
+                                reason: RecoveryTicketRejectReason::Stale,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        let mut runtime = slot.lock();
+                        runtime.counters.recovery_tickets_rejected =
+                            runtime.counters.recovery_tickets_rejected.saturating_add(1);
+                        slot.push_event(
+                            &mut runtime,
+                            inner.now_ms(),
+                            PeerEvent::RecoveryTicketRejected {
+                                reason: RecoveryTicketRejectReason::from(&error),
+                            },
+                        );
+                    }
+                }
+            }
+            let stale_limit = inner.config.recovery.max_stale_ticket_attempts;
+            if stale_limit > 0 && u32::from(attempt) > stale_limit && fresh_ticket.is_none() {
+                let mut runtime = slot.lock();
+                if runtime.generation == generation {
+                    runtime.counters.recovery_failures =
+                        runtime.counters.recovery_failures.saturating_add(1);
+                    runtime.state = PeerState::Failed {
+                        class: FailureClass::Timeout,
+                    };
+                    slot.push_event(
+                        &mut runtime,
+                        inner.now_ms(),
+                        PeerEvent::RecoveryTicketUnavailable { attempt },
+                    );
+                    slot.push_event(
+                        &mut runtime,
+                        inner.now_ms(),
+                        PeerEvent::RecoveryAbandoned {
+                            class: FailureClass::Timeout,
+                        },
+                    );
+                    let mut aggregate = inner.aggregate();
+                    aggregate.recovery_failures = aggregate.recovery_failures.saturating_add(1);
+                }
+                return;
+            }
+            effective_mode = recovery_mode(&inner, &slot, attempt);
+            if effective_mode != slot.mode && attempt > 1 {
+                let mut runtime = slot.lock();
+                slot.push_event(
+                    &mut runtime,
+                    inner.now_ms(),
+                    PeerEvent::RecoveryRole {
+                        mode: effective_mode,
+                    },
+                );
+            }
+        }
         let strategy = strategy_for(&inner, &slot);
-        let has_ipv6 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv6());
-        let has_ipv4 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv4());
+        let candidates = slot.candidates();
+        let has_ipv6 = candidates.iter().any(|c| c.addr.is_ipv6());
+        let has_ipv4 = candidates.iter().any(|c| c.addr.is_ipv4());
         let families = plan_families(has_ipv6, has_ipv4, strategy.family_preference);
         if families.plan.as_slice().is_empty() {
             set_failed(&slot, FailureClass::NoCandidates, generation);
@@ -2703,7 +3352,7 @@ async fn run_peer(
             }
         }
         if inner.config.race_families
-            && slot.mode == PeerMode::Dial
+            && effective_mode == PeerMode::Dial
             && families.plan.as_slice().len() > 1
             && inner.config.max_race_lanes >= families.plan.as_slice().len()
         {
@@ -2789,7 +3438,7 @@ async fn run_peer(
                         return;
                     }
                 }
-                let peer_ticket = slot.ticket.clone();
+                let peer_ticket = slot.ticket().ticket;
                 let outcome = tokio::select! {
                     _ = &mut cancel => {
                         drop(permit);
@@ -2797,7 +3446,7 @@ async fn run_peer(
                         return;
                     }
                     result = timeout(duration_timeout, async {
-                        match slot.mode {
+                        match effective_mode {
                             PeerMode::Dial => node.connect(&peer_ticket).await,
                             PeerMode::Accept => node.accept(&peer_ticket).await,
                         }
@@ -2995,6 +3644,48 @@ async fn session_actor(
     let command_timeout = inner.config.command_timeout;
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // A replacement session resends every unacknowledged message with its
+    // original id. Ambiguous entries stay ambiguous until a real ack.
+    if let Some(live) = session.as_mut() {
+        let pending: Vec<(MessageId, Vec<u8>)> = {
+            let outbox = slot
+                .outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            outbox
+                .resendable()
+                .map(|entry| (entry.id(), entry.payload().to_vec()))
+                .collect()
+        };
+        let mut resent = 0u16;
+        let deadline = Instant::now() + command_timeout;
+        for (id, payload) in pending {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match timeout(command_timeout, live.send_message_with_id(id, &payload)).await {
+                Ok(Ok(())) => {
+                    if let Ok(mut outbox) = slot.outbox.lock() {
+                        let _ = outbox.mark_resent(id);
+                    }
+                    resent = resent.saturating_add(1);
+                }
+                _ => break,
+            }
+        }
+        if resent > 0 {
+            let mut runtime = slot.lock();
+            runtime.counters.reliable_resends = runtime
+                .counters
+                .reliable_resends
+                .saturating_add(u64::from(resent));
+            slot.push_event(
+                &mut runtime,
+                inner.now_ms(),
+                PeerEvent::ReliableResent { count: resent },
+            );
+        }
+    }
     loop {
         tokio::select! {
             command = commands.recv() => {
@@ -3069,6 +3760,176 @@ async fn session_actor(
                         }
                         let _ = reply.send(result);
                         if closed { break; }
+                    }
+                    PeerCommand::SendReliable { id, payload, reply } => {
+                        let Some(live) = session.as_mut() else {
+                            let _ = reply.send(Err(PeerManagerError::ActorGone));
+                            continue;
+                        };
+                        let prepared = {
+                            let mut outbox = slot
+                                .outbox
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let result = match outbox.payload(id) {
+                                Some(existing) if existing != payload.as_slice() => {
+                                    Err(PeerManagerError::MessageIdConflict)
+                                }
+                                Some(_) => outbox.mark_sent(id).map_err(PeerManagerError::Resume),
+                                None if outbox.is_acknowledged(id) => Ok(()),
+                                None => outbox
+                                    .queue(id, &payload)
+                                    .and_then(|()| outbox.mark_sent(id))
+                                    .map_err(PeerManagerError::Resume),
+                            };
+                            result.map(|()| outbox.status(id).unwrap_or(OutboxStatus::Queued))
+                        };
+                        match prepared {
+                            Ok(OutboxStatus::Acknowledged) => {
+                                let _ = reply.send(Ok(OutboxStatus::Acknowledged));
+                                continue;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
+                        }
+                        let result = match timeout(
+                            command_timeout,
+                            live.send_message_with_id(id, &payload),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                let mut runtime = slot.lock();
+                                runtime.counters.reliable_sends =
+                                    runtime.counters.reliable_sends.saturating_add(1);
+                                Ok(OutboxStatus::Sent)
+                            }
+                            Ok(Err(error)) => {
+                                failure = Some(error.failure_class());
+                                Err(PeerManagerError::Node(error))
+                            }
+                            Err(_) => Err(PeerManagerError::CommandTimeout),
+                        };
+                        let closed = live.is_closed();
+                        if result.is_ok() {
+                            failure = None;
+                        }
+                        let _ = reply.send(result);
+                        if closed {
+                            break;
+                        }
+                    }
+                    PeerCommand::RecvReliable { reply } => {
+                        let Some(live) = session.as_mut() else {
+                            let _ = reply.send(Err(PeerManagerError::ActorGone));
+                            continue;
+                        };
+                        let outcome = timeout(command_timeout, async {
+                            loop {
+                                let frame =
+                                    live.recv_frame().await.map_err(PeerManagerError::Node)?;
+                                match frame {
+                                    Frame::Message(message) => {
+                                        if let Some(acked) = parse_ack_control(&message) {
+                                            let outstanding = {
+                                                let mut outbox = slot.outbox.lock().unwrap_or_else(
+                                                    std::sync::PoisonError::into_inner,
+                                                );
+                                                outbox.acknowledge(acked);
+                                                outbox.len().min(usize::from(u16::MAX)) as u16
+                                            };
+                                            let mut runtime = slot.lock();
+                                            runtime.counters.acknowledgements = runtime
+                                                .counters
+                                                .acknowledgements
+                                                .saturating_add(1);
+                                            slot.push_event(
+                                                &mut runtime,
+                                                inner.now_ms(),
+                                                PeerEvent::AcknowledgementReceived { outstanding },
+                                            );
+                                            continue;
+                                        }
+                                        let dedup = {
+                                            let mut inbound = slot.inbound.lock().unwrap_or_else(
+                                                std::sync::PoisonError::into_inner,
+                                            );
+                                            inbound.check_and_record(message.id)
+                                        };
+                                        let ack_sent = live
+                                            .send_frame(&Frame::Message(ack_control(message.id)))
+                                            .await
+                                            .is_ok();
+                                        match dedup {
+                                            DedupOutcome::Fresh => {
+                                                return Ok(ReliableMessage {
+                                                    id: message.id,
+                                                    payload: message.payload,
+                                                    ack_sent,
+                                                })
+                                            }
+                                            DedupOutcome::Duplicate => {
+                                                let mut runtime = slot.lock();
+                                                runtime.counters.duplicates_suppressed = runtime
+                                                    .counters
+                                                    .duplicates_suppressed
+                                                    .saturating_add(1);
+                                                slot.push_event(
+                                                    &mut runtime,
+                                                    inner.now_ms(),
+                                                    PeerEvent::DuplicateSuppressed,
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    Frame::Ping(ping) => {
+                                        live.send_frame(&Frame::Pong(Pong { nonce: ping.nonce }))
+                                            .await
+                                            .map_err(PeerManagerError::Node)?;
+                                    }
+                                    Frame::Pong(_) => {}
+                                    Frame::Close(close) => {
+                                        return Err(PeerManagerError::Node(NodeError::PeerClosed {
+                                            code: close.code,
+                                            reason: close.reason,
+                                        }))
+                                    }
+                                    Frame::Error(error) => {
+                                        return Err(PeerManagerError::Node(
+                                            NodeError::PeerProtocolError {
+                                                code: error.code,
+                                                message: error.message,
+                                            },
+                                        ))
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        })
+                        .await;
+                        let closed = live.is_closed();
+                        match outcome {
+                            Ok(Ok(message)) => {
+                                failure = None;
+                                let _ = reply.send(Ok(message));
+                            }
+                            Ok(Err(error)) => {
+                                if let PeerManagerError::Node(node) = &error {
+                                    failure = Some(node.failure_class());
+                                }
+                                let _ = reply.send(Err(error));
+                            }
+                            Err(_) => {
+                                let _ = reply.send(Err(PeerManagerError::CommandTimeout));
+                            }
+                        }
+                        if closed {
+                            break;
+                        }
                     }
                     PeerCommand::Close { code, reason, reply } => {
                         if let Some(live) = session.take() {
@@ -3210,6 +4071,15 @@ async fn session_actor(
         )
         .await;
     }
+    // A write may have reached the peer even though the session is gone.
+    // Keep those entries and label them ambiguous; only an ack clears them.
+    {
+        let mut outbox = slot
+            .outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        outbox.on_session_lost();
+    }
     let class = failure
         .or(forced)
         .or_else(|| close_reason.as_ref().and_then(recovery_class));
@@ -3260,6 +4130,22 @@ fn recovery_allowed(class: FailureClass) -> bool {
             | FailureClass::Resource
             | FailureClass::Other
     )
+}
+
+/// Deterministic role for a recovery attempt.
+///
+/// The first attempt keeps the registered role so a one-sided recovery still
+/// matches a healthy peer. Later attempts resolve a simultaneous recovery by
+/// device-id order: the lower id dials, the higher id accepts.
+fn recovery_mode(inner: &PeerManagerInner, slot: &PeerSlot, attempt: u8) -> PeerMode {
+    if !inner.config.recovery.resolve_simultaneous || attempt <= 1 {
+        return slot.mode;
+    }
+    if inner.identity.device_id() < slot.peer_id {
+        PeerMode::Dial
+    } else {
+        PeerMode::Accept
+    }
 }
 
 fn path_failure_of(error: &NodeError) -> Option<PathFailureKind> {

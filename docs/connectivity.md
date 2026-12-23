@@ -1051,3 +1051,50 @@ measured them:
   these procedures; mixed VecSpear versions are not measured.
 - Anything else not listed in the report. A same-host or single-device run is
   never NAT evidence.
+
+## 11. Round 18 recovery and network events
+
+### 11.1 Fresh-ticket recovery
+
+A recovery attempt can use a fresh peer ticket instead of the one captured at
+registration. `RecoveryTicketBook` verifies the signed ticket, requires its
+device id to equal the peer being recovered, binds it to the current recovery
+generation and remembers its nonce. One pending ticket per peer, a global
+outstanding bound and a bounded nonce history keep the state small; at capacity
+the book rejects rather than evicting a live grant.
+
+`PeerManager::submit_recovery_ticket` exposes the exchange. The application
+carries the ticket out of band: the runtime has no signaling service and never
+relays a ticket or payload. `RecoveryConfig::max_stale_ticket_attempts` bounds
+how long recovery may keep using the registered ticket. Exceeding it without a
+fresh grant produces `RecoveryTicketUnavailable` and a typed failed state.
+
+Simultaneous recovery keeps the registered role for the first attempt. Later
+attempts resolve by device id (lower dials, higher accepts) when configured.
+Session adoption still checks the per-peer generation, so an older attempt can
+never replace a newer session. See ADR 0035.
+
+### 11.2 Network event interface
+
+`vecspear_transport::path::NetworkEvent` is platform-neutral:
+
+- interface up/down,
+- address added/removed,
+- availability changed,
+- path degraded.
+
+`NetworkEvent::to_path_event` maps them onto the existing `PathEvent` state
+machine; a degradation is recorded without forcing a reconnect. Sources
+implement `NetworkEventSource`. `ManualNetworkSource` is the bounded,
+caller-supplied implementation. No operating-system watcher ships in this
+offline build, so automatic interface monitoring is **not claimed** on any
+platform. A platform adapter can be added later without changing the core.
+
+### 11.3 Reliable messaging across recovery
+
+`PeerManager::send_reliable` / `recv_reliable` use a per-peer bounded `Outbox`
+and `InboundDedup` that survive session replacement. A write whose session is
+lost stays `Ambiguous` until an acknowledgement control message arrives. A
+replacement session resends the same id; the receiver suppresses a duplicate
+and acknowledges it again. The guarantee is at-least-once with a bounded
+duplicate window, never exactly once. See ADR 0036.

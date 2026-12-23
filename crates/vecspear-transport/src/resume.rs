@@ -131,6 +131,46 @@ pub enum ResumeError {
     },
 }
 
+/// State of one tracked outbound message, including completed ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutboxStatus {
+    /// Queued but not written to a session yet.
+    Queued,
+    /// Written to a session; no acknowledgement received.
+    Sent,
+    /// A session was lost after sending; delivery is unknown.
+    Ambiguous,
+    /// The remote application acknowledged the id.
+    Acknowledged,
+}
+
+impl OutboxStatus {
+    /// Whether the message is still pending.
+    pub fn is_pending(self) -> bool {
+        !matches!(self, Self::Acknowledged)
+    }
+
+    /// Short stable label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Sent => "sent",
+            Self::Ambiguous => "ambiguous",
+            Self::Acknowledged => "acknowledged",
+        }
+    }
+}
+
+impl From<OutboundState> for OutboxStatus {
+    fn from(state: OutboundState) -> Self {
+        match state {
+            OutboundState::Queued => Self::Queued,
+            OutboundState::Sent => Self::Sent,
+            OutboundState::Ambiguous => Self::Ambiguous,
+        }
+    }
+}
+
 /// Bounded outbox of messages that are not acknowledged yet.
 #[derive(Debug)]
 pub struct Outbox {
@@ -138,6 +178,9 @@ pub struct Outbox {
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    /// Recently acknowledged ids, oldest first. Payloads are already freed.
+    completed: VecDeque<MessageId>,
+    completed_set: BTreeSet<MessageId>,
 }
 
 impl Outbox {
@@ -162,6 +205,8 @@ impl Outbox {
             bytes: 0,
             max_entries,
             max_bytes,
+            completed: VecDeque::new(),
+            completed_set: BTreeSet::new(),
         })
     }
 
@@ -216,9 +261,21 @@ impl Outbox {
     }
 
     /// Remove an acknowledged message and return it.
+    ///
+    /// The id stays remembered (bounded by the outbox entry bound) so a later
+    /// status query can still report [`OutboxStatus::Acknowledged`]. The
+    /// payload is freed immediately.
     pub fn acknowledge(&mut self, id: MessageId) -> Option<OutboundEntry> {
         let entry = self.entries.remove(&id)?;
         self.bytes = self.bytes.saturating_sub(entry.payload.len());
+        if self.completed.len() >= self.max_entries {
+            if let Some(oldest) = self.completed.pop_front() {
+                self.completed_set.remove(&oldest);
+            }
+        }
+        if self.completed_set.insert(id) {
+            self.completed.push_back(id);
+        }
         Some(entry)
     }
 
@@ -250,6 +307,31 @@ impl Outbox {
     /// State of one id.
     pub fn state(&self, id: MessageId) -> Option<OutboundState> {
         self.entries.get(&id).map(|e| e.state)
+    }
+
+    /// State of one id, including acknowledged history.
+    pub fn status(&self, id: MessageId) -> Option<OutboxStatus> {
+        if let Some(state) = self.state(id) {
+            return Some(state.into());
+        }
+        self.completed_set
+            .contains(&id)
+            .then_some(OutboxStatus::Acknowledged)
+    }
+
+    /// Whether the id was acknowledged and is still in the bounded history.
+    pub fn is_acknowledged(&self, id: MessageId) -> bool {
+        self.completed_set.contains(&id)
+    }
+
+    /// Payload of a tracked (not yet acknowledged) id.
+    pub fn payload(&self, id: MessageId) -> Option<&[u8]> {
+        self.entries.get(&id).map(|entry| entry.payload.as_slice())
+    }
+
+    /// Acknowledged ids still remembered.
+    pub fn completed_len(&self) -> usize {
+        self.completed.len()
     }
 
     /// Number of tracked entries.
@@ -453,5 +535,29 @@ mod tests {
         assert!(InboundDedup::new(MAX_DEDUP_ENTRIES + 1).is_err());
         assert!(Outbox::new(MAX_OUTBOX_ENTRIES, MAX_OUTBOX_BYTES).is_ok());
         assert!(InboundDedup::new(MAX_DEDUP_ENTRIES).is_ok());
+    }
+
+    #[test]
+    fn acknowledgement_history_is_bounded_and_payload_free() {
+        let mut outbox = Outbox::new(2, 64).unwrap();
+        outbox.queue(id(1), b"one").unwrap();
+        outbox.mark_sent(id(1)).unwrap();
+        assert_eq!(outbox.status(id(1)), Some(OutboxStatus::Sent));
+        outbox.acknowledge(id(1));
+        assert_eq!(outbox.status(id(1)), Some(OutboxStatus::Acknowledged));
+        assert!(outbox.is_acknowledged(id(1)));
+        assert_eq!(outbox.payload(id(1)), None);
+        assert_eq!(outbox.completed_len(), 1);
+
+        // A third acknowledgement evicts the oldest remembered id.
+        for n in 2..=3 {
+            outbox.queue(id(n), b"x").unwrap();
+            outbox.mark_sent(id(n)).unwrap();
+            outbox.acknowledge(id(n));
+        }
+        assert_eq!(outbox.completed_len(), 2);
+        assert!(!outbox.is_acknowledged(id(1)));
+        assert_eq!(outbox.status(id(1)), None);
+        assert_eq!(outbox.status(id(3)), Some(OutboxStatus::Acknowledged));
     }
 }

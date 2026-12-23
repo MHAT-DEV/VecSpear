@@ -4,11 +4,13 @@
 core\
 **Primary implementation:** Rust\
 **Initial release target:** Direct-only MVP\
-**Status:** Round 16 complete: coordinated bidirectional racing, lane-tagged
-ticket arbitration, bounded pair scheduling and executed Linux network-lab
-validation through WSL2. See section 12 for the authoritative Adaptive Direct
-Connectivity roadmap and section 16 for the progress log. Real NAT/CGNAT,
-carrier and multi-device field evidence remain blocked.
+**Status:** Round 18 complete: generation-bound fresh-ticket recovery, end-to-end
+two-peer recovery rounds, recovery-aware reliable messaging, platform-neutral
+network events and Punch V3 static evaluation. Validated on the Windows host,
+in WSL2, and natively in the VMware Ubuntu 26.04 VM. Real NAT/CGNAT, carrier,
+Wi-Fi/mobile and multi-device field evidence remain blocked. See section 12 for
+the authoritative Adaptive Direct Connectivity roadmap and section 16 for the
+progress log.
 
 ## 1. Vision
 
@@ -537,6 +539,20 @@ successful accept-side reconnect still needs a current peer ticket, and no OS
 interface watcher exists, so real Wi-Fi/mobile transition evidence remains
 blocked.
 
+Round 18 progress: a fresh peer ticket can be submitted for the current recovery
+generation and is verified, identity-bound, nonce-deduplicated and capped before
+use. Recovery without one fails explicitly after a bounded number of stale-ticket
+attempts. Later attempts resolve simultaneous recovery by device-id order while
+the generation guard remains the adoption authority. The per-peer outbox and
+inbound dedup survive session replacement: ambiguous sends stay ambiguous until
+an acknowledgement control message, and resends keep the caller's id. A
+platform-neutral network event type maps interface, address, availability and
+degradation observations onto path events; no OS watcher is included. Punch V3
+keeps its authenticated format and static order after a static baseline only.
+The two-peers harness now executes recovery rounds with fresh ticket exchange,
+and the scenarios ran in WSL2 and in the VMware Ubuntu VM. Real Wi-Fi/mobile
+transition evidence remains blocked.
+
 ### 12.5 Phase D --- Router Assistance
 
 - **R6 PCP, NAT-PMP and UPnP IGD**: explicit per-mapping consent, bounded lease
@@ -600,30 +616,34 @@ These are done foundations, not part of the new phase numbering:
 - Candidate-pair check list, group topology planning, opaque-ciphertext mailbox,
   durable identity-update log and C ABI foundation.
 
-### 12.9 Current implementation status (updated Round 17)
+### 12.9 Current implementation status (updated Round 18)
 
 | Area | Status | Honest limit |
 | --- | --- | --- |
 | Direct QUIC session | IMPLEMENTED, TESTED | Loopback and same-host LAN address only |
-| Punch V2 / V3 | IMPLEMENTED, TESTED | Same-host/WSL2 namespace only; no real NAT traversal evidence |
-| Per-ACK punch scheduling | IMPLEMENTED (V2), PARTIAL (V3) | Loopback model improvement; V3 keeps static order |
-| Session recovery | IMPLEMENTED (loopback), PARTIAL | Bounded typed recovery; accept-side success needs a current peer ticket |
+| Punch V2 / V3 | IMPLEMENTED, TESTED | Same-host/WSL2/VMware namespace only; no real NAT traversal evidence |
+| Per-ACK punch scheduling | IMPLEMENTED (V2), STATIC (V3) | Loopback model improvement; V3 keeps static order after a baseline-only evaluation |
+| Session recovery | IMPLEMENTED (loopback, WSL2, VMware) | Fresh-ticket reconnect works; no transparent migration or exactly-once claim |
+| Fresh-ticket recovery protocol | IMPLEMENTED, TESTED | Application supplies the ticket out of band; no signaling service |
+| Recovery-aware messaging | IMPLEMENTED, TESTED | At-least-once with a bounded duplicate window, not exactly once |
+| Network event interface | IMPLEMENTED (caller-supplied) | No OS interface watcher ships; automatic monitoring not claimed |
 | NAT behavior discovery | IMPLEMENTED, TESTED (mock/loopback) | No real NAT; filtering depends on server support; `MESSAGE-INTEGRITY` unverified |
 | Connectivity observability | IMPLEMENTED, TESTED | Local-only; percentiles are windowed; no external reporting |
-| Network simulation | PARTIAL | WSL2 matrix executed in Round 16; Round 17 scenarios not run through two-peers |
+| Network simulation | PARTIAL | WSL2 and VMware recovery rows executed; carrier NAT still simulated only |
 | Path migration / resume | PARTIAL | Initiator-only; manager recovery added; no OS watcher; no Wi-Fi/mobile evidence |
 | Multi-candidate engine | IMPLEMENTED (bounded racing) | One adopted session per node |
 | IPv6-first selection | IMPLEMENTED | Family planning and bounded fallback; no dual-stack field evidence |
-| Router assistance | PLANNED | Deferred past Round 17; disabled by default when implemented |
+| Router assistance | PLANNED | Deferred past Round 18; disabled by default when implemented |
 | Multi-interface / multipath | PLANNED | No interface enumeration, no multipath |
 | Group encryption (MLS) | BLOCKED | OpenMLS unavailable offline |
 | Language SDKs | PLANNED | C ABI foundation only |
 
 ### 12.10 Known limitations and blocked dependencies
 
-- No second physical device, mobile carrier network or Linux host exists in
-  this environment, so real NAT/CGNAT, Wi-Fi/mobile and Linux matrix evidence
-  are blocked.
+- No second physical device or mobile carrier network is available. Linux is
+  available through WSL2 and the VMware Ubuntu VM (two independent kernels on
+  one host), but that is not carrier NAT, Wi-Fi/mobile handover or a
+  multi-device field test. Real NAT/CGNAT and mobility evidence remain blocked.
 - OpenMLS is absent from the offline registry; group encryption stays blocked.
 - STUN behavior discovery cannot verify `MESSAGE-INTEGRITY` without credentials
   and an HMAC-SHA1 primitive; no such primitive is added.
@@ -719,6 +739,89 @@ cryptography; no unsupported NAT/CGNAT/migration/cross-platform claims.
 Implementation order: plan (this section), recovery state machine and manager
 integration, per-ACK scheduler and punch integration, focused tests, benchmark,
 Linux scenarios, shared-endpoint research, documentation, full gates, commit.
+
+### 12.13 Round 18 plan --- End-to-end recovery completion
+
+Round 18 continues from 0585367. It closes the Round 17 gap between a typed
+recovery state machine and a recovery that actually reconnects two peers with
+fresh tickets and preserves message semantics.
+
+Dependencies: Round 12 path manager/resume, Round 14 multi-peer manager,
+Round 15 generation-safe lanes, Round 16 coordinated racing, Round 17 typed
+recovery and per-ACK V2 scheduling, the WSL2 lab, and the existing VMware
+Ubuntu 26.04 test VM.
+
+Workstreams and acceptance criteria:
+
+- **A (P0) --- fresh-ticket recovery protocol.** A peer can supply a freshly
+  issued, signed ticket for the peer it is recovering. The manager verifies the
+  signature, device identity, lifetime and single-use nonce before the ticket
+  can influence an attempt. Acceptance is bound to the recovering peer's
+  current generation: a ticket submitted for an older generation, a duplicate
+  nonce, a ticket from another identity, an expired ticket or a ticket beyond
+  the bounded outstanding set is rejected with a typed error and never retried
+  silently. Recovery without a usable fresh ticket fails explicitly after a
+  bounded number of attempts instead of reusing a stale address forever.
+  Simultaneous recovery resolves to one dialer and one acceptor by device-id
+  ordering after the first failed attempt, and the existing generation guard
+  remains the final authority on session adoption. Revocation, identity
+  supersession and cancellation stay terminal. The trust model is documented:
+  tickets are authenticated metadata delivered by an application-supplied
+  out-of-band channel; the runtime operates no relay or signaling service.
+- **B (P0) --- end-to-end two-peer recovery.** The two-peers harness gains a
+  recovery loop. It renumbers one or both sides, refreshes tickets through the
+  shared directory, drops and restores simulated UDP filtering where the
+  platform permits, and reconnects. Every successful recovery must show a
+  fresh authenticated session, an agreed generation, that the old session
+  cannot overwrite the new one, accurate delivery states and no duplicate
+  application delivery for a stable message id. Scenarios are executed, not
+  only listed.
+- **C (P0) --- application messaging continuity.** `Outbox` and
+  `InboundDedup` from `vecspear-transport::resume` are integrated with the
+  manager across recovery. A resend keeps the caller's id; a lost session
+  turns sent entries ambiguous, never "definitely undelivered"; an entry is
+  removed only after an authenticated acknowledgement control message. The
+  receiver deduplicates repeated ids across sessions, re-acknowledges
+  duplicates and bounds retained ids and payload bytes. The documented
+  guarantee is at-least-once with a bounded duplicate window, not exactly once.
+- **D (P1) --- network events.** A platform-neutral `NetworkEvent` interface
+  covers interface, address, availability and path-degradation changes and maps
+  them onto the existing `PathEvent`. Caller-supplied events stay supported.
+  OS watchers sit behind adapters; only adapters that compile and run in this
+  environment are implemented, and unmonitored platforms are stated as such.
+- **E (P1) --- Punch V3 adaptive scheduling.** Evaluate per-ACK scheduling for
+  V3 without changing its packet format or signature verification. ACK
+  evidence must be authenticated at V3's protocol level before it can move
+  scheduler state, and forged or replayed packets must not poison it. Repeated
+  benchmarks compare static and adaptive V3. If safe integration is not
+  demonstrated, V3 stays static and the limitation is documented.
+- **F --- stress and documentation.** Extend Linux namespace runs with
+  concurrent peer recovery, repeated renumbering/filtering, concurrent ticket
+  refresh, cancellation/stale-generation races and resource pressure. Report
+  sample sizes, success rates, timing distributions, packet counts and
+  limitations, keeping simulation evidence separate from real NAT evidence.
+  Update architecture, security model, connectivity, messaging guarantees,
+  platform support, examples, ADRs and this plan.
+- **G --- VMware Ubuntu native validation.** Use the existing
+  `G:\vm\ubuntu-test` VM over SSH. Qualify kernel, Rust toolchain, network
+  tools, namespaces, nftables and netem; install only what the disposable VM
+  needs. Run the workspace gates and the namespace lab natively in Ubuntu, and
+  compare WSL2 with VMware without treating their timings as equivalent. The
+  VM is not recreated. Cross-environment interoperability is tested only where
+  VMware NAT permits it, and NAT/routing limits are diagnosed before any
+  VecSpear failure is claimed.
+
+Non-negotiable: direct P2P application payloads only; QUIC-first; no relay,
+TURN, proxy forwarding or silent fallback; no homemade cryptography; no silent
+downgrade or identity regeneration; Punch V2/V3 compatibility; revocation,
+replay protection and identity-generation checks preserved; typed errors,
+bounded resources and cancellation safety; no false exactly-once or
+transparent-migration claims.
+
+Implementation order: this plan, fresh-ticket book and manager binding,
+outbox/dedup integration, focused loopback tests, two-peers recovery loop,
+network-event interface, V3 evaluation, stress/Linux runs, Ubuntu VM
+validation, documentation, full gates, commit.
 
 ## 12A. Legacy product phase plan (superseded; retained for history)
 
@@ -888,16 +991,14 @@ acceptance criteria have been tested and evidenced.**
 
 ## 16. Implementation Progress
 
-**Current status (Round 16):** Phase A is implemented, and Phase B now has
-coordinated bidirectional racing over lane-tagged bounded ticket exchange,
-generation-safe adoption, and a bounded pair scheduler driven by real attempt
-outcomes. One shared `NodeIdentity` serves all peers; the dial side arbitrates
-and the accept side follows the selection. Linux namespace validation ran
-through WSL2: the workspace suite passed after one pre-existing test fix, the
-manager suite passed 20/20, and the scenario matrix produced recorded PASS/FAIL
-results. Punch V2/V3 are unchanged. Real NAT/CGNAT, carrier, Wi-Fi/mobile and
-multi-device field evidence remain blocked. OpenMLS group encryption remains
-blocked. The detailed round-by-round log follows.
+**Current status (Round 18):** Phase A is implemented. Phase B has coordinated
+racing, generation-safe adoption, bounded pair scheduling and per-ACK V2
+scheduling. Phase C now has fresh-ticket recovery, recovery-aware reliable
+messaging, a caller-fed network event interface and executed two-peer recovery
+rounds in WSL2 and in a native VMware Ubuntu VM. One shared `NodeIdentity`
+serves all peers. Punch V3 remains static. Real NAT/CGNAT, carrier,
+Wi-Fi/mobile and multi-device field evidence remain blocked. OpenMLS group
+encryption remains blocked. The detailed round-by-round log follows.
 
 ### Session 2026-12-22 - Phase 0 complete, Phase 1 PoC implemented
 
@@ -2244,3 +2345,99 @@ Round 17 turns the Round 16 lab failures into a bounded, typed recovery design
 and measures per-ACK scheduling in a loopback model. It does not prove carrier
 mobility. The next round should add a recovery-capable lab harness and ticket
 refresh, then test repeated renumbering and filtering end to end.
+
+### Session 2026-12-23 (twenty-third session) --- End-to-end recovery completion (round 18)
+
+Lead-run gates (Windows host unless stated):
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: exit 0.
+- `cargo test --workspace --locked --offline`: 864 passed, 0 failed, 1 ignored
+  across 73 suites.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`:
+  exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+- License check: passed (`MIT OR Apache-2.0` unchanged).
+- WSL2 Ubuntu 26.04, kernel 6.18.26.1, rustc 1.100.1, inside a fresh network
+  namespace: 851 passed, 0 failed, 1 ignored (`--test-threads=1`).
+- VMware Ubuntu 26.04.1 VM, kernel 7.0.0-48-generic, rustc 1.93.1: 851 passed,
+  0 failed, 1 ignored.
+- two-peers recovery rounds on Windows loopback: both-sided renumber 3/3,
+  one-sided renumber 3/3.
+- Linux recovery matrix (5 scenarios x 3 rounds): VMware Ubuntu 14/15 attempts,
+  WSL2 13/15; every scenario reached a successful recovery.
+- Cross-environment: Windows host <-> Ubuntu VM direct session, independent
+  processes with exchanged tickets, 1/1 on each side (VMware NAT segment).
+- Punch benchmark, 20 trials: V3 static p50 7636 us, p95 7842 us, 60 probes,
+  8100 bytes, 0 timeouts. V2 static p50 7554 us, V2 per-ACK p50 7560 us on an
+  immediately answering path; no adaptive V3 comparison exists.
+
+Workstream status:
+- A --- fresh-ticket recovery protocol: **IMPLEMENTED**. `RecoveryTicketBook`
+  verifies signature, identity, lifetime and generation, remembers nonces,
+  caps outstanding grants and fails closed at capacity. `PeerManager::
+  submit_recovery_ticket` binds a grant to the current recovery generation;
+  `max_stale_ticket_attempts` ends recovery with `RecoveryTicketUnavailable`
+  instead of retrying a stale address forever. Later attempts resolve
+  simultaneous recovery by device-id order (ADR 0035).
+- B --- end-to-end two-peer recovery: **PARTIAL**. The two-peers harness now
+  has a recovery mode with one stable identity, per-attempt ticket exchange,
+  stable message ids and cross-round duplicate accounting. One-sided and
+  both-sided renumbering, temporary/repeated filtering and a lossy path were
+  executed in WSL2 and VMware Ubuntu. A truly simultaneous PeerManager
+  recovery across two processes, and revocation/removal during recovery, are
+  covered by bounded unit/manager tests rather than the two-peers lab.
+- C --- application messaging continuity: **IMPLEMENTED**. Per-peer `Outbox`
+  and `InboundDedup` survive session replacement; `send_reliable` /
+  `recv_reliable` preserve caller ids, mark lost writes ambiguous, clear only
+  on acknowledgement control messages, re-acknowledge duplicates and bound
+  entries, bytes, ids and acknowledged history (ADR 0036). Guarantee is
+  at-least-once with a bounded duplicate window, not exactly once.
+- D --- network event integration: **PARTIAL**. Platform-neutral
+  `NetworkEvent` / `NetworkEventSource` cover interface, address, availability
+  and degradation changes and map onto `PathEvent`; `ManualNetworkSource` is
+  bounded and tested. No OS watcher adapter ships in this build, so automatic
+  monitoring is not claimed.
+- E --- Punch V3 adaptive scheduling: **DEFERRED (V3 static)**. V3 keeps its
+  authenticated packet format, bounded signature verification and static
+  target order. A static V3 baseline was measured. Adaptive V3 was not
+  implemented because no repeated comparison demonstrated a benefit and the
+  round prioritized recovery.
+- F --- stress and documentation: **PARTIAL**. Bounded recovery-book,
+  outbox/dedup and multi-peer recovery tests run; five recovery scenarios ran
+  in both Linux environments. Carrier-grade and large-scale stress remains
+  unsupported.
+- G --- VMware Ubuntu native validation: **IMPLEMENTED**. The existing VM was
+  used over SSH; no VM was recreated. Namespace, veth, bridge, IPv4/IPv6
+  forwarding, nftables NAT/filter and netem were probed. The full workspace
+  suite and recovery matrix ran natively.
+
+Completed:
+- [x] `RecoveryTicketBook`, `PeerManager::submit_recovery_ticket`,
+      generation-bound grants and typed rejection.
+- [x] Recovery role resolution and explicit fresh-ticket exhaustion.
+      (ADR 0035)
+- [x] Recovery-aware outbox/dedup in `PeerManager` with bounded acked history.
+      (ADR 0036)
+- [x] `NetworkEvent`, `NetworkEventSource`, `ManualNetworkSource` and
+      `PathEvent::PathDegraded`.
+- [x] two-peers recovery mode, `--advertise-route`, recovery scenario rows,
+      `run-recovery.sh` and `run-recovery-matrix.sh`.
+- [x] WSL2 and VMware Ubuntu full-suite and namespace recovery runs.
+- [x] Windows host <-> Ubuntu VM interoperability check.
+- [x] Static V3 punch benchmark baseline.
+
+Explicitly not done:
+- Adaptive Punch V3; no safe-integration benchmark was produced.
+- OS interface/network watchers on any platform.
+- Simultaneous PeerManager recovery in the two-peers lab, and the full
+  revocation/cancellation/removal/re-registration matrix there.
+- WSL2 <-> VMware VM interoperability (WSL uses VirtioProxy with no route to
+  the VMware NAT segment).
+- Real NAT/CGNAT, carrier, firewall, Wi-Fi/mobile and multi-device evidence.
+- Shared-socket punching, router assistance, interface enumeration and
+  multipath.
+- OpenMLS group encryption, language SDKs and non-Windows production vaults.
+
+Round 18 closes the accept-side reconnect gap with an application-supplied
+fresh ticket and proves recovery rounds on Windows, WSL2 and a native Ubuntu
+VM. It still does not prove carrier mobility or exactly-once messaging.

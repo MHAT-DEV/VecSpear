@@ -76,6 +76,12 @@ Last updated: 2026-12-23 (Round 16).
 | T33 | A spoofed race selection or premature frame is exposed | selection is sent only over an authenticated `PeerSession`; the accept side consumes it before exposing the session and fails closed on any unexpected frame | implemented, tested |
 | T34 | Scheduler poisoning or stale evidence steers targets | bounded entries, TTL, failure cooldown, conservative scoring, no authorization effect, only validated targets reordered | implemented; heuristic with coarse failure attribution |
 | T35 | Linux namespace results are mistaken for carrier NAT evidence | separate labels and docs; `cgnat_nested` says NOT carrier CGNAT; WSL2 lab is explicitly a simulation | documented and tested by manifest checks |
+| T36 | A stale, replayed or foreign recovery ticket steers a new attempt | fresh-ticket book: signature and device-id check, generation binding, single-use nonce history, bounded capacity that fails closed | implemented, tested |
+| T37 | Recovery reuses a consumed or expired bearer ticket forever | `max_stale_ticket_attempts` bound; without a fresh grant recovery ends with a typed unavailable state | implemented, tested |
+| T38 | A simultaneous recovery creates two adopted sessions | first attempt keeps the registered role; later attempts resolve by device id; the per-peer generation check closes stale attempts | implemented, tested |
+| T39 | A message is reported delivered without a remote acknowledgement | outbox states queued/sent/ambiguous/acknowledged; only an acknowledgement control message removes an entry | implemented, tested |
+| T40 | A resend after recovery is delivered twice to the application | bounded inbound dedup across sessions; duplicates are re-acknowledged and suppressed | implemented, tested; bounded window, not exactly once |
+| T41 | Recovery state grows without bound | outbox entries/bytes, dedup ids, completed-id history, ticket capacity and nonce history are all capped; at the cap work is rejected | implemented, tested |
 
 ## 4. Assumptions
 

@@ -130,6 +130,8 @@ fn manifest_covers_the_required_matrix() {
         "address_change",
         "address_change_both",
         "temporary_filter",
+        "recovery_renumber_both",
+        "recovery_temporary_filter",
     ] {
         assert!(names.contains(required), "missing {required}");
     }

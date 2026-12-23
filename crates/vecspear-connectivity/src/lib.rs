@@ -8,6 +8,7 @@ pub mod nat;
 pub mod observability;
 pub mod pair;
 pub mod punch;
+pub mod recovery;
 pub mod schedule;
 pub mod strategy;
 pub mod stun;
@@ -52,6 +53,11 @@ pub use pair::{
 };
 pub use punch::{
     punch, punch_cookie, punch_with_scheduler, PunchConfig, PunchError, PunchResult, PunchWire,
+};
+pub use recovery::{
+    RecoveryTicketBook, RecoveryTicketConfig, RecoveryTicketError, RecoveryTicketGrant,
+    RecoveryTicketMetrics, DEFAULT_MAX_OUTSTANDING, DEFAULT_MAX_SEEN_PER_PEER,
+    DEFAULT_MAX_TICKET_AGE, MAX_OUTSTANDING, MAX_SEEN_PER_PEER, MAX_TICKET_AGE,
 };
 pub use schedule::{
     AttemptScheduler, AttemptSchedulerSnapshot, PairEvidenceState, PairOutcome, PairScheduler,

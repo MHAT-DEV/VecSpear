@@ -212,3 +212,26 @@ mapping above will be stabilized with the C ABI in Phase 5.
 - Message ids and dedup window rules for gossip (Phase 3).
 - MLS epoch references in the outer envelope (Phase 3).
 - Numeric error code freeze and FFI mapping (Phase 5).
+
+## 10. Application delivery guarantees (Round 18)
+
+Acknowledgement control messages are ordinary `Message` frames with the
+reserved payload prefix and an id derived from the acknowledged id
+(`ack_control` / `parse_ack_control`). They are never application payload.
+
+The manager's reliable path provides:
+
+- **At-least-once delivery** of a message id while it stays in the bounded
+  outbox. A resend uses the same id.
+- **A bounded duplicate window** on the receiver. A duplicate inside the
+  window is re-acknowledged and not delivered to the application again.
+- **Explicit ambiguity.** A write whose session was lost is reported as
+  ambiguous, not as definitely undelivered. Only a received acknowledgement
+  removes it.
+- **Bounded state.** Outbox entries and bytes, dedup ids and acknowledged-id
+  history all have configured caps; at a cap new work is rejected.
+
+It does **not** provide exactly-once delivery. A duplicate older than the dedup
+window can be delivered again, the outbox is in memory only, and an
+acknowledgement proves the remote application-level layer accepted the id, not
+that a user processed the content.

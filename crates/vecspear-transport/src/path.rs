@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 /// Maximum transitions kept in one manager's bounded history.
@@ -161,6 +161,14 @@ pub enum PathEvent {
         /// Classified reason.
         reason: PathFailureKind,
     },
+    /// The path still works but its quality dropped.
+    ///
+    /// Recorded without forcing a reconnect; the application decides whether
+    /// to start recovery.
+    PathDegraded {
+        /// Observed degradation class.
+        reason: PathFailureKind,
+    },
     /// A fresh direct connection is required.
     ReconnectRequired,
     /// The session closed.
@@ -180,6 +188,7 @@ impl fmt::Display for PathEvent {
             Self::MigrationStarted { attempt } => write!(f, "migration-started({attempt})"),
             Self::MigrationValidated => f.write_str("migration-validated"),
             Self::MigrationFailed { reason } => write!(f, "migration-failed({reason})"),
+            Self::PathDegraded { reason } => write!(f, "path-degraded({reason})"),
             Self::ReconnectRequired => f.write_str("reconnect-required"),
             Self::Closed => f.write_str("closed"),
         }
@@ -358,6 +367,12 @@ impl PathManager {
         if self.state.is_terminal() && event != PathEvent::Closed {
             return Err(PathError::Closed);
         }
+        if let PathEvent::PathDegraded { reason } = event {
+            self.last_failure = Some(reason);
+            // Record the observation without claiming a state change.
+            self.record(self.state, event);
+            return Ok(self.state);
+        }
         let next = match (self.state, event) {
             (_, PathEvent::Closed) => PathState::Closed,
             (
@@ -473,6 +488,160 @@ impl ManualPathSource {
 
 impl PathChangeSource for ManualPathSource {
     fn poll_event(&mut self) -> Option<PathEvent> {
+        self.queue.pop_front()
+    }
+}
+
+/// Platform-neutral network observation.
+///
+/// Operating-system watchers translate their native notifications into this
+/// type behind a [`NetworkEventSource`] adapter. The core never calls an OS
+/// API directly, and platforms without an adapter keep working through
+/// caller-supplied events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkEvent {
+    /// An interface became usable.
+    InterfaceUp {
+        /// OS interface index, opaque to the core.
+        index: u32,
+    },
+    /// An interface disappeared or lost carrier.
+    InterfaceDown {
+        /// OS interface index.
+        index: u32,
+    },
+    /// An address appeared on an interface.
+    AddressAdded {
+        /// OS interface index.
+        index: u32,
+        /// Added address.
+        address: IpAddr,
+    },
+    /// An address disappeared from an interface.
+    AddressRemoved {
+        /// OS interface index.
+        index: u32,
+        /// Removed address.
+        address: IpAddr,
+    },
+    /// General network availability changed.
+    AvailabilityChanged {
+        /// Whether a network is usable.
+        available: bool,
+    },
+    /// The current path still works but degraded.
+    PathDegraded {
+        /// Observed degradation class.
+        reason: PathFailureKind,
+    },
+}
+
+impl NetworkEvent {
+    /// Translate into a path-manager event using the current addresses.
+    ///
+    /// Returns `None` for observations that carry no actionable address
+    /// change, such as an address event with no known local address yet. The
+    /// caller may still record the raw observation.
+    pub fn to_path_event(
+        self,
+        local: Option<SocketAddr>,
+        _remote: Option<SocketAddr>,
+    ) -> Option<PathEvent> {
+        match self {
+            Self::InterfaceUp { .. } | Self::AddressAdded { .. } => match local {
+                Some(local) => Some(PathEvent::LocalAddressChanged { local }),
+                None => Some(PathEvent::NetworkRestored),
+            },
+            Self::InterfaceDown { .. } | Self::AddressRemoved { .. } => {
+                Some(PathEvent::NetworkLost)
+            }
+            Self::AvailabilityChanged { available: true } => Some(PathEvent::NetworkRestored),
+            Self::AvailabilityChanged { available: false } => Some(PathEvent::NetworkLost),
+            Self::PathDegraded { reason } => Some(PathEvent::PathDegraded { reason }),
+        }
+    }
+
+    /// Short stable label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InterfaceUp { .. } => "interface-up",
+            Self::InterfaceDown { .. } => "interface-down",
+            Self::AddressAdded { .. } => "address-added",
+            Self::AddressRemoved { .. } => "address-removed",
+            Self::AvailabilityChanged { available: true } => "availability-up",
+            Self::AvailabilityChanged { available: false } => "availability-down",
+            Self::PathDegraded { .. } => "path-degraded",
+        }
+    }
+}
+
+/// A source of platform-neutral network observations.
+///
+/// Implementations may poll an OS API, wrap a caller's queue or forward events
+/// from a language binding. No OS watcher is shipped in this offline build;
+/// see the platform-support documentation.
+pub trait NetworkEventSource {
+    /// Take the next pending observation, if any.
+    fn poll_network_event(&mut self) -> Option<NetworkEvent>;
+}
+
+/// Bounded caller-supplied network event queue.
+#[derive(Debug)]
+pub struct ManualNetworkSource {
+    queue: VecDeque<NetworkEvent>,
+    capacity: usize,
+}
+
+impl Default for ManualNetworkSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ManualNetworkSource {
+    /// Empty source bounded by [`MAX_PATH_HISTORY`].
+    pub fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            capacity: MAX_PATH_HISTORY,
+        }
+    }
+
+    /// Empty source with an explicit bound.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `capacity` is zero or above [`MAX_PATH_HISTORY`].
+    pub fn with_capacity(capacity: usize) -> Self {
+        assert!(capacity > 0 && capacity <= MAX_PATH_HISTORY);
+        Self {
+            queue: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    /// Queue one observation. Returns false when full.
+    pub fn push(&mut self, event: NetworkEvent) -> bool {
+        if self.queue.len() >= self.capacity {
+            return false;
+        }
+        self.queue.push_back(event);
+        true
+    }
+
+    /// Pending observations.
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether nothing is queued.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+impl NetworkEventSource for ManualNetworkSource {
+    fn poll_network_event(&mut self) -> Option<NetworkEvent> {
         self.queue.pop_front()
     }
 }
@@ -633,5 +802,68 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn network_events_map_to_path_events() {
+        let local = addr(1000);
+        assert_eq!(
+            NetworkEvent::AddressAdded {
+                index: 3,
+                address: local.ip()
+            }
+            .to_path_event(Some(local), None),
+            Some(PathEvent::LocalAddressChanged { local })
+        );
+        assert_eq!(
+            NetworkEvent::InterfaceDown { index: 3 }.to_path_event(Some(local), None),
+            Some(PathEvent::NetworkLost)
+        );
+        assert_eq!(
+            NetworkEvent::AvailabilityChanged { available: true }.to_path_event(None, None),
+            Some(PathEvent::NetworkRestored)
+        );
+        assert_eq!(
+            NetworkEvent::PathDegraded {
+                reason: PathFailureKind::ValidationTimeout
+            }
+            .to_path_event(Some(local), None),
+            Some(PathEvent::PathDegraded {
+                reason: PathFailureKind::ValidationTimeout
+            })
+        );
+    }
+
+    #[test]
+    fn degraded_event_is_recorded_without_state_change() {
+        let mut manager = PathManager::new(addr(1000), addr(2000));
+        let before = manager.diagnostics();
+        manager
+            .apply(PathEvent::PathDegraded {
+                reason: PathFailureKind::ValidationTimeout,
+            })
+            .unwrap();
+        let after = manager.diagnostics();
+        assert_eq!(after.state, before.state);
+        assert_eq!(after.generation, before.generation + 1);
+        assert_eq!(after.last_failure, Some(PathFailureKind::ValidationTimeout));
+    }
+
+    #[test]
+    fn manual_network_source_is_bounded() {
+        let mut source = ManualNetworkSource::with_capacity(2);
+        assert!(source.push(NetworkEvent::AvailabilityChanged { available: false }));
+        assert!(source.push(NetworkEvent::AvailabilityChanged { available: true }));
+        assert!(!source.push(NetworkEvent::AvailabilityChanged { available: false }));
+        assert_eq!(source.len(), 2);
+        assert_eq!(
+            source.poll_network_event(),
+            Some(NetworkEvent::AvailabilityChanged { available: false })
+        );
+        assert_eq!(
+            source.poll_network_event(),
+            Some(NetworkEvent::AvailabilityChanged { available: true })
+        );
+        assert_eq!(source.poll_network_event(), None);
     }
 }

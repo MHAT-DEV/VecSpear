@@ -770,9 +770,11 @@ fn parse_key_file(
 ///
 /// A concurrent creator can win between the initial load and the save. When
 /// that happens the loser reloads the winner instead of generating a second
-/// identity. A corrupt store is returned as an error and is never replaced.
+/// identity. A read of a file another thread is still writing is retried for a
+/// bounded time before it is treated as corruption. A corrupt store is
+/// returned as an error and is never replaced.
 pub fn load_or_create_identity(store: &dyn KeyStore) -> Result<DeviceKey, KeyStoreError> {
-    if let Some(key) = store.load()? {
+    if let Some(key) = load_retrying_truncated(store)? {
         return Ok(key);
     }
     let key = DeviceKey::generate();
@@ -781,6 +783,25 @@ pub fn load_or_create_identity(store: &dyn KeyStore) -> Result<DeviceKey, KeySto
         Err(KeyStoreError::AlreadyExists) => reload_winner(store),
         Err(err) => Err(err),
     }
+}
+
+/// Retry a partially written key file for a bounded time.
+///
+/// A reader can observe a truncated record while another thread holds the
+/// create-new slot and is still writing. A genuinely truncated file from a
+/// crashed writer still fails after the window.
+fn load_retrying_truncated(store: &dyn KeyStore) -> Result<Option<DeviceKey>, KeyStoreError> {
+    const ATTEMPTS: u32 = 50;
+    const DELAY: Duration = Duration::from_millis(10);
+    for attempt in 0..ATTEMPTS {
+        match store.load() {
+            Err(KeyStoreError::Truncated { .. }) if attempt + 1 < ATTEMPTS => {
+                std::thread::sleep(DELAY);
+            }
+            other => return other,
+        }
+    }
+    unreachable!("the last attempt returns")
 }
 
 /// Reload after losing a save race.

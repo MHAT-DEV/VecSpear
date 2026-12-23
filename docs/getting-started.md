@@ -183,6 +183,19 @@ Add `--bind 0.0.0.0:0 --advertise <LAN-IP>` for a LAN address, or
 `--stun <ip:port>` for observed-address discovery. The demo emits JSONL
 records; `aggregate` groups them by network class and role.
 
+Recovery rounds reuse one identity and stable message ids while every round
+re-exchanges tickets:
+
+```powershell
+cargo run -p vecspear-example-two-peers -- --role listen --dir $dir --attempts 3 --recovery --attempt-delay-ms 300
+cargo run -p vecspear-example-two-peers -- --role dial --dir $dir --attempts 3 --recovery --attempt-delay-ms 300
+```
+
+Each round rebinds, so both sides renumber by default. Pin one side with
+`--bind 127.0.0.1:<port>` for a one-sided change. The summary reports
+reconnects, duplicate ids suppressed and unique inbound ids. This is
+at-least-once with a bounded duplicate window, not exactly-once delivery.
+
 ## Group foundation (no encryption yet)
 
 `vecspear-group` provides the Rust-side group boundary: identity-bound member

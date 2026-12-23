@@ -145,10 +145,8 @@ Executed in WSL2 during Round 17:
 - The per-ACK and full-connect benchmarks ran on the Windows host, not in the
   namespace. They are loopback models.
 
-Not executed: the extended two-peers scenario rows. The two-peers example still
-has no reconnect loop and cannot recover after renumbering or filtering, so
-running them would only repeat the Round 16 failure. They remain a documented
-harness gap, not evidence of recovery.
+Round 18 executed the extended two-peers scenario rows with a recovery loop in
+both WSL2 and the VMware Ubuntu VM. See the Round 18 section below.
 
 ## What this proves
 
@@ -156,3 +154,122 @@ It proves the VecSpear software can build, connect, race and reject correctly on
 a Linux kernel with isolated namespaces, NAT-style routers, filtering, loss,
 reordering, latency and address changes. It does not prove carrier NAT behavior,
 real Wi-Fi/mobile continuity or multi-device interoperability.
+
+## Round 18: native VMware Ubuntu validation
+
+Round 18 added the existing VMware Workstation Pro Ubuntu VM as a second Linux
+environment next to WSL2. The VM was not recreated or reinstalled.
+
+### Environment
+
+| Item | WSL2 | VMware Ubuntu VM |
+| --- | --- | --- |
+| OS | Ubuntu 26.04 LTS | Ubuntu 26.04.1 LTS (Resolute Raccoon) |
+| Kernel | 6.18.26.1-microsoft-standard-WSL2 | 7.0.0-48-generic |
+| Architecture | x86_64 | x86_64 |
+| CPU / RAM | 16 vCPU / 54 GiB | 4 vCPU / 7.7 GiB |
+| Rust | 1.100.1 | 1.93.1 |
+| Compiler | gcc 15.2.0 | gcc 15.2.0 |
+| Network | WSL NAT failed, `VirtioProxy` fallback | VMware NAT, 192.168.187.131/24 |
+| Hostname | TheFacto | ubuntu-test |
+
+Package installation was limited to the disposable Ubuntu VM (`rustc`,
+`cargo`, `build-essential`, `iproute2`, `nftables`, `iputils-ping`, `tcpdump`,
+`jq`). Nothing was installed on the Windows host.
+
+### Capability qualification (VM)
+
+Commands ran over SSH as `ubuntu` with passwordless sudo. Recorded results:
+
+- `netns=ok`, `veth=ok`, `bridge=ok`.
+- IPv4 and IPv6 addresses and loopback ping: ok.
+- `net.ipv4.ip_forward=1` and `net.ipv6.conf.all.forwarding=1`: ok.
+- nftables NAT `masquerade` chain: ok.
+- nftables filter chain and `meta l4proto udp drop` rule: ok. A chain named
+  `fwd` was rejected by this nft version; the lab uses `forward`.
+- `tc qdisc add dev <veth> root netem delay 10ms 2ms loss 1% reorder 25% 50%`:
+  ok.
+- Required tools present: `ip`, `ss`, `tc`, `nft`, `iptables`, `ping`, `jq`.
+- All probe namespaces were removed; `ip netns list` was empty afterwards.
+
+### Workspace suites
+
+| Environment | Suites | Passed | Failed | Ignored |
+| --- | --- | --- | --- | --- |
+| Windows host | 73 | 864 | 0 | 1 |
+| WSL2 (netns, `--test-threads=1`) | 73 | 851 | 0 | 1 |
+| VMware Ubuntu VM | 73 | 851 | 0 | 1 |
+
+The Linux counts are lower than Windows because several Windows-specific
+keystore/DACL tests are `cfg(windows)`. Three Ubuntu keystore tests initially
+failed for environment reasons (files created without owner-only mode, and a
+partial concurrent write). The tests now create owner-only files, and
+`load_or_create_identity` retries a truncated record for a bounded time. Both
+Linux environments then passed.
+
+### Two-peers recovery matrix
+
+Each scenario ran three recovery rounds with `--attempt-delay-ms 700`. A
+mid-run renumber or filter can break the round that is active; the next round
+must reconnect with fresh tickets. A scenario is counted as recovered when a
+later attempt succeeds.
+
+| Scenario | VM successes/attempts | WSL2 successes/attempts |
+| --- | --- | --- |
+| `recovery_renumber_client` | 3/3 | 3/3 |
+| `recovery_renumber_both` | 2/3 | 2/3 |
+| `recovery_temporary_filter` | 3/3 | 2/3 |
+| `recovery_filter_repeated` | 3/3 | 3/3 |
+| `recovery_lossy_path` | 3/3 | 3/3 |
+| **Total** | **14/15** | **13/15** |
+
+The failures were the in-progress round losing its session during a renumber or
+filter (`message_exchange`, `quic_connect_timeout` or `punch_timeout`), followed
+by a successful recovery. No scenario ended without a successful round.
+
+Representative P50/P95 totals (successful attempts only, small samples):
+
+| Scenario | VM P50 / P95 ms | WSL2 P50 / P95 ms |
+| --- | --- | --- |
+| `recovery_renumber_client` | 61 / 61 | 95 / 105 |
+| `recovery_renumber_both` | 66 / 112 | 109 / 119 |
+| `recovery_temporary_filter` | 66 / 2401 | 108 / 125 |
+| `recovery_filter_repeated` | 65 / 374 | 124 / 1140 |
+| `recovery_lossy_path` | 139 / 164 | 308 / 1202 |
+
+These are 3-attempt samples and the two environments virtualize differently.
+They are not a performance comparison and P95 is not statistically reliable at
+this sample size.
+
+### Cross-environment interoperability
+
+With the VM listening and the Windows host dialing, using independent processes
+and tickets exchanged through files:
+
+- Windows dial: 1/1 success, authenticated peer, messages exchanged.
+- Ubuntu VM listen: 1/1 success, same session id observed on both sides.
+- Path: Windows VMware adapter `192.168.187.1` <-> VM `192.168.187.131` over
+  VMware NAT.
+
+This proves protocol and authentication interoperability between two
+independent kernels. It is a private virtual network, not carrier NAT.
+
+WSL2 <-> VM was **not tested**: this WSL instance uses `VirtioProxy` because
+WSL NAT configuration failed, so it has no route to the VMware NAT segment.
+
+### Cleanup
+
+- `run.sh` removes its own namespaces through an EXIT trap.
+- One `vs-run-307` namespace remained in WSL after a test process was killed
+  deliberately; it was removed manually. `ip netns list` is empty in both
+  environments now.
+- No `two-peers` or `cargo test` process remained.
+- `/tmp` ticket directories are disposable and outside the repository.
+
+### What this proves and does not prove
+
+It proves VecSpear builds, connects, recovers with fresh tickets, deduplicates
+messages and rejects stale state on two independent Linux kernels as well as
+Windows. It does not prove carrier CGNAT, real Wi-Fi/mobile handover,
+multi-device interoperability or production reliability. VMware NAT is not a
+carrier network.

@@ -15,6 +15,10 @@
 //! side delays its QUIC answer, so probe scheduling has time to matter. This is
 //! loopback evidence only: no NAT, carrier or field claim.
 
+//! Round 18 adds a static V3 mode. V3 keeps its authenticated packet format
+//! and static target order: no scheduler is attached, so this is a baseline,
+//! not evidence that per-ACK adaptation is safe for V3.
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +28,7 @@ use tokio::time::timeout;
 use vecspear_connectivity::candidate::{Candidate, CandidatePolicy};
 use vecspear_connectivity::schedule::{PairOutcome, PairScheduler};
 use vecspear_connectivity::ticket::{unix_now, Ticket};
+use vecspear_connectivity::PunchWire;
 use vecspear_identity::DeviceKey;
 use vecspear_runtime::{Node, NodeConfig, SessionMetrics};
 
@@ -34,6 +39,7 @@ enum Mode {
     Static,
     Round16,
     Round17,
+    V3Static,
 }
 
 impl Mode {
@@ -42,7 +48,12 @@ impl Mode {
             Self::Static => "static",
             Self::Round16 => "round16",
             Self::Round17 => "round17",
+            Self::V3Static => "v3-static",
         }
+    }
+
+    fn is_v3(self) -> bool {
+        self == Self::V3Static
     }
 }
 
@@ -71,7 +82,11 @@ struct Sample {
 }
 
 async fn trial(mode: Mode) -> Result<Sample, String> {
-    let remote = Node::bind(config(40))
+    let mut remote_config = config(40);
+    if mode.is_v3() {
+        remote_config.punch_wire = PunchWire::V3;
+    }
+    let remote = Node::bind(remote_config)
         .await
         .map_err(|error| format!("remote bind: {error}"))?;
     let remote_ticket = remote.ticket().clone();
@@ -101,7 +116,10 @@ async fn trial(mode: Mode) -> Result<Sample, String> {
     )
     .map_err(|error| format!("peer ticket: {error}"))?;
     let mut local = config(41);
-    if mode != Mode::Static {
+    if mode.is_v3() {
+        local.punch_wire = PunchWire::V3;
+    }
+    if mode != Mode::Static && !mode.is_v3() {
         let scheduler = Arc::new(PairScheduler::new());
         let now = std::time::Instant::now();
         scheduler.record(
@@ -217,7 +235,7 @@ fn scheduling_overhead() {
 async fn main() {
     println!("loopback per-ACK punch benchmark, {TRIALS} trials per strategy");
     scheduling_overhead();
-    for mode in [Mode::Static, Mode::Round16, Mode::Round17] {
+    for mode in [Mode::Static, Mode::Round16, Mode::Round17, Mode::V3Static] {
         let mut samples = Vec::with_capacity(TRIALS);
         for _ in 0..TRIALS {
             match trial(mode).await {

@@ -16,8 +16,8 @@ use vecspear_connectivity::strategy::{ProfileStatus, StrategyReason};
 use vecspear_connectivity::ticket::{unix_now, Ticket};
 use vecspear_identity::{DeviceId, DeviceKey};
 use vecspear_runtime::{
-    FailureClass, Node, NodeConfig, NodeIdentity, PathEvent, PathState, PeerEvent, PeerManager,
-    PeerManagerConfig, PeerManagerError, PeerMode, PeerRegistration, PeerState,
+    FailureClass, Node, NodeConfig, NodeIdentity, OutboxStatus, PathEvent, PathState, PeerEvent,
+    PeerManager, PeerManagerConfig, PeerManagerError, PeerMode, PeerRegistration, PeerState,
     REVOCATION_CLOSE_CODE,
 };
 
@@ -1198,6 +1198,116 @@ async fn snapshot_is_bounded_private_and_aggregated() {
 }
 
 #[tokio::test]
+async fn reliable_messaging_acknowledges_and_deduplicates() {
+    let manager =
+        PeerManager::new(NodeIdentity::from_key(key(131)), manager_config()).expect("manager");
+    let (peer, remote) = accept_peer(&manager, 52, loopback()).await;
+    manager.start(peer).await.expect("start");
+    let mut remote = timeout(Duration::from_secs(10), remote)
+        .await
+        .expect("join")
+        .expect("task");
+    wait_connected(&manager, peer).await;
+
+    let outbound = [0x51u8; 16];
+    assert_eq!(
+        manager
+            .send_reliable(peer, outbound, b"one")
+            .await
+            .expect("send"),
+        OutboxStatus::Sent
+    );
+    let sent = timeout(Duration::from_secs(2), remote.recv_frame())
+        .await
+        .expect("recv timeout")
+        .expect("recv");
+    match sent {
+        vecspear_protocol::Frame::Message(message) => {
+            assert_eq!(message.id, outbound);
+            assert_eq!(message.payload, b"one");
+        }
+        other => panic!("unexpected frame {other:?}"),
+    }
+    // Genuine remote acknowledgement of the outbound id.
+    remote
+        .send_frame(&vecspear_protocol::Frame::Message(
+            vecspear_protocol::ack_control(outbound),
+        ))
+        .await
+        .expect("ack");
+
+    // The same inbound id twice, then a fresh one.
+    remote
+        .send_message_with_id([0x60u8; 16], b"dup")
+        .await
+        .expect("dup1");
+    remote
+        .send_message_with_id([0x60u8; 16], b"dup")
+        .await
+        .expect("dup2");
+    remote
+        .send_message_with_id([0x61u8; 16], b"fresh")
+        .await
+        .expect("fresh");
+
+    let first = manager.recv_reliable(peer).await.expect("first");
+    assert_eq!(first.id, [0x60u8; 16]);
+    assert!(first.ack_sent);
+    let second = manager.recv_reliable(peer).await.expect("second");
+    assert_eq!(second.id, [0x61u8; 16]);
+
+    assert_eq!(
+        manager.delivery_state(peer, outbound),
+        Some(OutboxStatus::Acknowledged)
+    );
+    let outbox = manager.outbox_snapshot(peer).expect("outbox");
+    assert_eq!(outbox.entries, 0);
+    assert_eq!(outbox.acknowledged, 1);
+    let snapshot = manager.peer_snapshot(peer).expect("snapshot");
+    assert!(snapshot.counters.acknowledgements >= 1);
+    assert_eq!(snapshot.counters.duplicates_suppressed, 1);
+    assert!(snapshot
+        .recent_events
+        .iter()
+        .any(|record| matches!(record.event, PeerEvent::DuplicateSuppressed)));
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn reliable_outbox_is_bounded_and_rejects_id_reuse() {
+    let mut config = manager_config();
+    config.resume.outbox_entries = 1;
+    let manager = PeerManager::new(NodeIdentity::from_key(key(132)), config).expect("manager");
+    let (peer, remote) = accept_peer(&manager, 53, loopback()).await;
+    manager.start(peer).await.expect("start");
+    let _remote = timeout(Duration::from_secs(10), remote)
+        .await
+        .expect("join")
+        .expect("task");
+    wait_connected(&manager, peer).await;
+
+    let first = [0x31u8; 16];
+    manager
+        .send_reliable(peer, first, b"one")
+        .await
+        .expect("first");
+    assert!(matches!(
+        manager.send_reliable(peer, first, b"changed").await,
+        Err(PeerManagerError::MessageIdConflict)
+    ));
+    assert!(matches!(
+        manager.send_reliable(peer, [0x32u8; 16], b"two").await,
+        Err(PeerManagerError::Resume(
+            vecspear_transport::ResumeError::OutboxFull { max: 1 }
+        ))
+    ));
+    let outbox = manager.outbox_snapshot(peer).expect("outbox");
+    assert_eq!(outbox.entries, 1);
+    assert_eq!(outbox.sent, 1);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn manager_types_are_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<PeerManager>();
@@ -1459,5 +1569,186 @@ async fn send_with_id_preserves_a_caller_chosen_id() {
         }
         other => panic!("unexpected frame {other:?}"),
     }
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn fresh_ticket_recovery_reconnects_and_rejects_bad_tickets() {
+    let mut config = manager_config();
+    config.recovery.max_stale_ticket_attempts = 1;
+    config.recovery.resolve_simultaneous = false;
+    config.recovery.policy.max_attempts = 3;
+    config.recovery.policy.initial_backoff = Duration::from_millis(20);
+    config.recovery.policy.max_backoff = Duration::from_millis(40);
+    config.punch.timeout = Duration::from_millis(100);
+    config.attempt_timeout = Duration::from_millis(400);
+    config.command_timeout = Duration::from_secs(3);
+    let manager = PeerManager::new(NodeIdentity::from_key(key(130)), config).expect("manager");
+
+    let remote1 = Node::bind(remote_config(50, loopback()))
+        .await
+        .expect("remote1");
+    let peer = remote1.device_id();
+    let (sender, mut receiver) = mpsc::channel(16);
+    manager
+        .register(
+            PeerRegistration::accept(peer, remote1.ticket().clone()).with_local_tickets(sender),
+        )
+        .expect("register");
+    manager.start(peer).await.expect("start");
+    let first_manager_ticket = receiver.recv().await.expect("first manager ticket");
+    let mut old_session = remote1
+        .connect(&first_manager_ticket)
+        .await
+        .expect("first session");
+    wait_connected(&manager, peer).await;
+
+    // A message written but not acknowledged before the loss.
+    let in_flight = [0x77u8; 16];
+    assert_eq!(
+        manager
+            .send_reliable(peer, in_flight, b"in-flight")
+            .await
+            .expect("send in flight"),
+        OutboxStatus::Sent
+    );
+    match timeout(Duration::from_secs(2), old_session.recv_frame())
+        .await
+        .expect("recv timeout")
+        .expect("recv")
+    {
+        vecspear_protocol::Frame::Message(message) => assert_eq!(message.id, in_flight),
+        other => panic!("unexpected frame {other:?}"),
+    }
+
+    // Same identity, new address: the old ticket no longer reaches it.
+    let mut remote2_config = remote_config(50, loopback());
+    remote2_config.punch.timeout = Duration::from_millis(100);
+    let remote2 = Node::bind(remote2_config).await.expect("remote2");
+    assert_eq!(remote2.device_id(), peer);
+    let fresh_ticket = remote2.ticket().clone();
+
+    manager.recover(peer).await.expect("recover request");
+    wait_recovering(&manager, peer).await;
+    // The in-flight write is ambiguous, never "definitely undelivered".
+    assert_eq!(
+        manager.delivery_state(peer, in_flight),
+        Some(OutboxStatus::Ambiguous)
+    );
+
+    // A ticket from another device is rejected.
+    let stranger = Node::bind(remote_config(51, loopback()))
+        .await
+        .expect("stranger");
+    assert!(matches!(
+        manager.submit_recovery_ticket(peer, stranger.ticket().clone()),
+        Err(PeerManagerError::RecoveryTicket(
+            vecspear_connectivity::recovery::RecoveryTicketError::IdentityMismatch { .. }
+        ))
+    ));
+    // The same nonce cannot be submitted twice.
+    manager
+        .submit_recovery_ticket(peer, fresh_ticket.clone())
+        .expect("fresh ticket");
+    assert!(matches!(
+        manager.submit_recovery_ticket(peer, fresh_ticket.clone()),
+        Err(PeerManagerError::RecoveryTicket(
+            vecspear_connectivity::recovery::RecoveryTicketError::DuplicateNonce { .. }
+        ))
+    ));
+
+    // Attempt 1 keeps the registered accept role and the stale ticket.
+    let stale_manager_ticket = receiver.recv().await.expect("stale attempt ticket");
+    let _ = stale_manager_ticket;
+    // Attempt 2 uses the fresh ticket and publishes a new local ticket.
+    let fresh_manager_ticket = receiver.recv().await.expect("fresh attempt ticket");
+    let mut new_session = timeout(
+        Duration::from_secs(5),
+        remote2.connect(&fresh_manager_ticket),
+    )
+    .await
+    .expect("fresh connect timeout")
+    .expect("fresh connect");
+    wait_connected(&manager, peer).await;
+
+    // The replacement session resends the same id; only a real ack clears it.
+    match timeout(Duration::from_secs(2), new_session.recv_frame())
+        .await
+        .expect("resend timeout")
+        .expect("resend")
+    {
+        vecspear_protocol::Frame::Message(message) => {
+            assert_eq!(message.id, in_flight);
+            assert_eq!(message.payload, b"in-flight");
+        }
+        other => panic!("unexpected frame {other:?}"),
+    }
+    new_session
+        .send_frame(&vecspear_protocol::Frame::Message(
+            vecspear_protocol::ack_control(in_flight),
+        ))
+        .await
+        .expect("ack");
+    new_session
+        .send_message_with_id([0x78u8; 16], b"after-ack")
+        .await
+        .expect("marker");
+    let marker = manager.recv_reliable(peer).await.expect("marker");
+    assert_eq!(marker.id, [0x78u8; 16]);
+    // The receive path acknowledged the marker back to the peer.
+    match timeout(Duration::from_secs(2), new_session.recv_frame())
+        .await
+        .expect("ack timeout")
+        .expect("ack frame")
+    {
+        vecspear_protocol::Frame::Message(message) => {
+            assert_eq!(
+                vecspear_protocol::parse_ack_control(&message),
+                Some([0x78u8; 16])
+            )
+        }
+        other => panic!("unexpected frame {other:?}"),
+    }
+    assert_eq!(
+        manager.delivery_state(peer, in_flight),
+        Some(OutboxStatus::Acknowledged)
+    );
+
+    // The old session cannot carry traffic or replace the new one.
+    assert!(old_session.send_message(b"old").await.is_err());
+
+    manager
+        .send(peer, b"after-recovery")
+        .await
+        .expect("send after recovery");
+    match timeout(Duration::from_secs(2), new_session.recv_frame())
+        .await
+        .expect("recv timeout")
+        .expect("recv")
+    {
+        vecspear_protocol::Frame::Message(message) => {
+            assert_eq!(message.payload, b"after-recovery")
+        }
+        other => panic!("unexpected frame {other:?}"),
+    }
+
+    let snapshot = manager.peer_snapshot(peer).expect("snapshot");
+    assert_eq!(snapshot.counters.recovery_successes, 1);
+    assert_eq!(snapshot.counters.recovery_tickets_accepted, 1);
+    assert_eq!(snapshot.counters.recovery_tickets_rejected, 2);
+    assert!(snapshot
+        .recent_events
+        .iter()
+        .any(|record| matches!(record.event, PeerEvent::RecoveryTicketUsed { .. })));
+    // Recovery is over: the API refuses a late ticket instead of caching it.
+    assert!(matches!(
+        manager.submit_recovery_ticket(peer, fresh_ticket),
+        Err(PeerManagerError::NotRecovering { .. })
+    ));
+    let tickets = manager.recovery_ticket_snapshot();
+    assert_eq!(tickets.accepted, 1);
+    assert_eq!(tickets.duplicate_rejections, 1);
+    assert_eq!(tickets.identity_rejections, 1);
+
     manager.shutdown().await;
 }

@@ -302,3 +302,20 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
     renumber/filter scenarios and ran the manager stress suite in a WSL2
     namespace, but the two-peers example has no reconnect loop, so address
     change and temporary filtering remain unproven end-to-end there.
+34. **Recovery tickets are application-supplied and generation-bound.** The
+    runtime verifies a fresh peer ticket and binds it to the current recovery
+    generation, but the application owns the out-of-band exchange. With no
+    fresh ticket, recovery fails explicitly after a bounded number of stale
+    attempts instead of retrying an old address forever (ADR 0035).
+35. **Simultaneous recovery needs an ordering rule.** The first attempt keeps
+    the registered role; later attempts resolve by device id. The generation
+    check still decides which session is adopted, so the ordering reduces
+    wasted attempts but is not itself an adoption authority.
+36. **Recovery preserves message identity, not delivery certainty.** An
+    unacknowledged write stays ambiguous across sessions and is resent with the
+    same id. Only an acknowledgement control message clears it (ADR 0036).
+37. **Duplicates are bounded, not eliminated.** At-least-once delivery with a
+    bounded dedup window is the guarantee. Exactly-once is not claimed.
+38. **Network events are platform-neutral and caller-fed.** The core maps
+    interface, address, availability and degradation observations onto path
+    events. No OS watcher ships in this build.
