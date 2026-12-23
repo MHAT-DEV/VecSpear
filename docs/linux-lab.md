@@ -1,0 +1,133 @@
+# Linux network lab
+
+Round 16 ran the VecSpear tests and the connectivity scenarios on Linux through
+WSL2 on the Windows development host. This is **Linux namespace simulation**.
+It is not real NAT, carrier CGNAT, Wi-Fi/mobile migration or two-device field
+evidence.
+
+## Environment
+
+| Item | Value |
+| --- | --- |
+| Windows | 11, 10.0.26200.7922 |
+| WSL | 2.7.7.0, kernel 6.18.26.1-1 |
+| Distribution | Ubuntu 26.04 LTS (Resolute Raccoon) |
+| Linux kernel | 6.18.26.1-microsoft-standard-WSL2 |
+| Rust | rustc 1.93.1, cargo 1.93.1 |
+| nftables | 1.1.6 |
+| Compiler | gcc 15.2.0 |
+| WSL networking | NAT configuration failed, fell back to `VirtioProxy` |
+
+Packages installed inside the WSL Ubuntu environment for this lab: `nftables`,
+`rustc`, `cargo`, `build-essential`. Nothing was installed on the Windows host.
+
+## Important WSL2 finding
+
+In this WSL instance the **root network namespace has a broken loopback**: UDP
+and TCP between two sockets on `127.0.0.1` time out, even with `lo` up. A fresh
+network namespace has a working loopback. Every VecSpear test run therefore
+executed inside a network namespace:
+
+```bash
+ip netns add vs-lab
+ip netns exec vs-lab ip link set lo up
+ip netns exec vs-lab bash -lc 'cd /root/vs-repo-r16 && CARGO_TARGET_DIR=/root/vs-target cargo test --workspace --locked --offline --no-fail-fast -- --test-threads=1'
+ip netns del vs-lab
+```
+
+`scripts/net-sim/run-in-netns.sh` automates the namespace wrapper. The
+`scripts/net-sim/wsl-probe.sh` capability probe passed: netns, UDP loopback in
+the namespace, veth IPv4/IPv6, `tc netem` delay/loss/reorder, nftables
+masquerade and bridge.
+
+## Setup and cleanup
+
+Read-only checks:
+
+```powershell
+wsl --version
+wsl --status
+wsl -l -v
+wsl -d Ubuntu -u root -- uname -a
+```
+
+Capability probe (root, Linux):
+
+```bash
+./scripts/net-sim/wsl-probe.sh
+```
+
+Cleanup is limited to resources the lab creates:
+
+- `run.sh` and `run-in-netns.sh` delete their own namespaces in an EXIT trap.
+- `ip netns list` was empty after the runs.
+- The apt packages above remain in the Ubuntu distribution. Remove them with
+  `apt-get remove` only if you no longer want a Rust/nftables Linux toolchain;
+  this lab did not remove them.
+
+VMware Workstation Pro was not needed because WSL2 qualified after the netns
+workaround.
+
+## Workspace tests on Linux
+
+Command, inside a netns:
+
+```text
+cargo test --workspace --locked --offline --no-fail-fast -- --test-threads=1
+```
+
+Result: every suite passed except one pre-existing test,
+`plaintext_version_one_at_encrypted_path_is_unsupported` in
+`vecspear-identity/tests/keystore_security.rs`. On Unix the encrypted store
+correctly rejected the file's default `0644` mode before it reached the version
+check. The test now restricts the file to `0600` on Unix, preserving its intent.
+That suite was re-run: **16 passed, 0 failed**. The full workspace was not
+re-run after this one-line test fix.
+
+The `vecspear-runtime` manager suite ran separately inside the netns:
+**20 passed, 0 failed**.
+
+## Connectivity scenarios
+
+`scripts/net-sim/run.sh` built each topology from `scenarios.tsv`. The
+`two-peers` example ran a listen process in the server namespace and a dial
+process in the client namespace, exchanging tickets through a shared
+directory. Each run used one attempt, Punch V2 and a 4 s punch deadline unless
+stated otherwise.
+
+| Scenario | Result | Evidence |
+| --- | --- | --- |
+| `public_ipv4` | **PASS** | Direct session and message exchange. |
+| `public_ipv6` | **PASS** | After adding `nodad` to ULA addresses; direct IPv6 session. |
+| `lan` | **PASS** | Direct session. |
+| `restricted_nat` | **PASS** | Masquerading router with conntrack. |
+| `symmetric_nat` | **PASS** | `masquerade fully-random`; one destination flow still maps consistently. |
+| `cgnat_nested` | **PASS** | After adding inter-router routes. Nested masquerade, **not** carrier CGNAT. |
+| `udp_filter` | **PASS** | Unsolicited inbound UDP is dropped, but tracked replies pass, so punch succeeds. |
+| `udp_block` | **FAIL (expected)** | All inbound UDP dropped; typed punch timeout. |
+| `lossy_path` | **PASS** | 10% loss, 30 ms delay, 5 ms jitter. |
+| `reordered_path` | **PASS** | 25% reordering, 20 ms delay, 5 ms jitter. |
+| `mobile_latency` | **PASS** | 2% loss, 80 ms delay, 20 ms jitter. |
+| `address_change` | **FAIL (typed)** | Long exchange (50,000 messages): after the client renumbered, `message_exchange`, "stream read failed: connection lost". |
+| `address_change_both` | **FAIL (typed)** | Both sides renumbered during a long exchange. |
+| `temporary_filter` | **TIMEOUT** | One second of inbound UDP filtering during a long exchange; the process did not recover within the 120 s harness limit. |
+
+Short runs of the address-change and temporary-filter scenarios finished
+before the mid-run action, so only the long-exchange runs are meaningful.
+There is no automatic path recovery in the example, and these results are the
+honest evidence of that gap.
+
+Sample sizes: one run per scenario unless stated. With n = 1, no P50/P95/P99 or
+confidence interval is reported for a scenario; the release race benchmark has
+5 samples. The two-peers JSONL captures punch/probe counters, bytes,
+replay metrics and failure kinds per attempt.
+
+IPv6-failure-then-IPv4-fallback and coordinated dial/accept racing passed in
+the `vecspear-runtime` manager suite, not as separate shell scenarios.
+
+## What this proves
+
+It proves the VecSpear software can build, connect, race and reject correctly on
+a Linux kernel with isolated namespaces, NAT-style routers, filtering, loss,
+reordering, latency and address changes. It does not prove carrier NAT behavior,
+real Wi-Fi/mobile continuity or multi-device interoperability.

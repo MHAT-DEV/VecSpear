@@ -383,6 +383,15 @@ fn plaintext_version_one_at_encrypted_path_is_unsupported() {
     let mut bytes = b"VSPK\x00\x01".to_vec();
     bytes.extend_from_slice(&KNOWN_SEED);
     std::fs::write(dir.key_path(), &bytes).unwrap();
+    // The encrypted store rejects group/other-readable files before it looks
+    // at the version. Keep the platform's default mode from masking the
+    // version check on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.key_path(), std::fs::Permissions::from_mode(0o600))
+            .expect("restrict test file");
+    }
 
     assert_encrypted_fails_closed(&dir, |err| {
         matches!(

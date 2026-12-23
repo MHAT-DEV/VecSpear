@@ -4,12 +4,11 @@
 core\
 **Primary implementation:** Rust\
 **Initial release target:** Direct-only MVP\
-**Status:** Round 15 complete: bounded candidate-pair racing integrated with the
-multi-peer manager, generation-safe session adoption, shared-socket decision
-documented with QUIC-layer evidence, and reproducible sequential-versus-racing
-measurements. See section 12 for the authoritative Adaptive Direct Connectivity
-roadmap and section 16 for the progress log. Real NAT/CGNAT, field and Linux
-matrix evidence remain blocked.
+**Status:** Round 16 complete: coordinated bidirectional racing, lane-tagged
+ticket arbitration, bounded pair scheduling and executed Linux network-lab
+validation through WSL2. See section 12 for the authoritative Adaptive Direct
+Connectivity roadmap and section 16 for the progress log. Real NAT/CGNAT,
+carrier and multi-device field evidence remain blocked.
 
 ## 1. Vision
 
@@ -402,13 +401,13 @@ real-world NAT or platform claim.
 | R8 | Connectivity observability and measurement | A + all | 13 | **IMPLEMENTED** (bounded, local-only) |
 | - | Reproducible network simulation foundation | A / F | 13 | **PARTIAL** (Linux scripts written, not executed here) |
 | - | Baseline connectivity metrics | A / F | 13 | **PARTIAL** (loopback baseline only) |
-| R2 | Multi-candidate direct connectivity engine | B | 14-15 | **IMPLEMENTED** (bounded family-lane racing with per-lane pair subsets; dial only) |
+| R2 | Multi-candidate direct connectivity engine | B | 14-16 | **IMPLEMENTED** (coordinated bidirectional lanes, lane-tagged arbitration; one socket per lane) |
 | R3 | IPv4/IPv6 dual-stack and IPv6-first selection | B | 14 | **IMPLEMENTED** (bounded IPv6-first attempt with IPv4 fallback in the manager) |
-| R4 | Adaptive UDP hole punching | B | 14-15 | **PARTIAL** (family ordering, cadence and lane racing from profile/metrics; per-ack tuning and real-network evidence remain) |
+| R4 | Adaptive UDP hole punching | B | 14-16 | **PARTIAL** (family ordering, cadence, lane racing and bounded pair scheduling; per-ack tuning and real-network evidence remain) |
 | R5 | QUIC path migration and recovery | C | 16 | **PARTIAL** (manual initiator migration + resume) |
 | R6 | PCP, NAT-PMP and UPnP IGD | D | 17 | **PLANNED** (evaluated in ADR 0011) |
 | R7 | Multi-interface connectivity | E | 18 | **PLANNED** (multipath also not implemented) |
-| - | Independent validation | F | ongoing | **PARTIAL / BLOCKED** (no Linux host, no field devices) |
+| - | Independent validation | F | ongoing | **PARTIAL / BLOCKED** (WSL2 Linux namespace lab executed; no carrier or field devices) |
 
 Dependencies:
 
@@ -494,6 +493,14 @@ racing p50 8.1 ms. Accept-mode racing, per-ack pair tuning and real NAT evidence
 remain open. Shared-socket punching is deferred with a documented limitation
 (ADR 0029).
 
+Round 16 progress: coordinated bidirectional racing is implemented. Both sides
+exchange lane-tagged tickets over bounded channels, pair by lane index, and the
+dial side selects the winning session; the accept side follows the selection and
+closes the rest. A bounded per-target scheduler now reorders validated targets
+from recorded outcomes with TTL and cooldown. The Linux lab executed the
+workspace tests and the scenario matrix through WSL2. Real carrier NAT, field
+devices and a full simulation matrix in a dedicated Linux host remain open.
+
 ### 12.4 Phase C --- Network Mobility
 
 - **R5 QUIC path migration and recovery**: validated rebind, peer confirmation,
@@ -547,6 +554,12 @@ Acceptance: every scenario in `scripts/net-sim/scenarios.tsv` has a recorded
 Linux result; a field report separates network classes and roles; supported
 platforms have real evidence; benchmarks are reproducible; no claim outruns the
 evidence.
+
+Round 16 progress: the WSL2 Linux lab executed the workspace suite and the
+scenario matrix (see `docs/linux-lab.md`). Scenarios for public IPv4/IPv6, LAN,
+restricted NAT, symmetric-NAT-like mapping, nested NAT, UDP filtering/blocking,
+loss, reordering, latency, address change and temporary filtering were run.
+Carrier networks and real devices are still absent, so Phase F stays partial.
 
 ### 12.8 Completed capabilities from Rounds 1-12
 
@@ -789,18 +802,16 @@ acceptance criteria have been tested and evidenced.**
 
 ## 16. Implementation Progress
 
-**Current status (Round 15):** Phase A of the Adaptive Direct Connectivity
-roadmap is implemented, and Phase B now has bounded candidate-pair racing on top
-of the multi-peer manager: dial attempts race up to four family lanes on one
-shared identity, the first authenticated session wins and the losers are
-aborted, and a generation counter prevents stale adoption. IPv6-first planning
-with bounded IPv4 fallback, adaptive cadence, per-peer observability and dual
-licensing (MIT OR Apache-2.0) remain in place. Shared-socket punching is
-deferred with documented QUIC-layer evidence. Punch V2/V3 are unchanged. Direct
-connectivity is still proven only on loopback and the same-host LAN address;
-real NAT/CGNAT, Wi-Fi/mobile, Linux matrix and cross-platform evidence remain
-blocked. OpenMLS group encryption remains blocked. The detailed round-by-round
-log follows.
+**Current status (Round 16):** Phase A is implemented, and Phase B now has
+coordinated bidirectional racing over lane-tagged bounded ticket exchange,
+generation-safe adoption, and a bounded pair scheduler driven by real attempt
+outcomes. One shared `NodeIdentity` serves all peers; the dial side arbitrates
+and the accept side follows the selection. Linux namespace validation ran
+through WSL2: the workspace suite passed after one pre-existing test fix, the
+manager suite passed 20/20, and the scenario matrix produced recorded PASS/FAIL
+results. Punch V2/V3 are unchanged. Real NAT/CGNAT, carrier, Wi-Fi/mobile and
+multi-device field evidence remain blocked. OpenMLS group encryption remains
+blocked. The detailed round-by-round log follows.
 
 ### Session 2026-12-22 - Phase 0 complete, Phase 1 PoC implemented
 
@@ -2009,4 +2020,71 @@ Round 15 improves connection-establishment latency on loopback when a family
 lane is dead. It does not prove better NAT traversal. Round 16 should add
 per-ack pair adaptation and accept-side coordination, then execute the Linux
 matrix on a real Linux host.
+
+### Session 2026-12-23 (twenty-first session) - Bidirectional racing, pair scheduling and Linux validation (round 16)
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 836 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 836 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+- License check: passed (`MIT OR Apache-2.0` unchanged).
+- Linux lab: WSL2 Ubuntu 26.04, kernel 6.18.26.1; workspace suite executed in a
+  network namespace, manager suite 20/20, scenario matrix recorded.
+
+Completed:
+- [x] WSL2 qualification (Agent E): netns, veth, bridge, IPv6, tc netem
+      delay/loss/reorder and nftables masquerade all pass. Root-namespace
+      loopback was broken in this WSL instance; tests run in a fresh namespace.
+      `wsl-probe.sh` and `run-in-netns.sh` were added.
+- [x] Coordinated bidirectional racing (Agent A, ADR 0031): lane-tagged
+      `RaceTicket` exchange in both directions, one lane per index, dial-side
+      selection message, accept-side following, authenticated losers closed,
+      generation-safe adoption, bounded lanes and ticket channels.
+- [x] Pair scheduling (Agent B, ADR 0032): bounded `PairScheduler` with TTL,
+      failure cooldown, confidence-like scoring, stable ordering, capacity
+      eviction and address-free snapshots. `NodeConfig::pair_scheduler` orders
+      validated targets and records real outcomes. Manager snapshots expose
+      aggregate scheduling evidence.
+- [x] Race/replay consistency (Agent C): concurrent replay begins are bounded
+      by `max_in_flight`; a ticket is consumed at lane authentication, not at
+      adoption; only one session is adopted per generation; stale lanes cannot
+      overwrite newer state; cancellation and removal are tested.
+- [x] Shared UDP endpoint (Agent D): still deferred. The transport-level
+      four-connection test remains the evidence; punch ownership, immediate
+      QUIC handoff and endpoint-wide rebind are unresolved (ADR 0029).
+- [x] Linux matrix (Agent E): public IPv4, public IPv6, LAN, restricted NAT,
+      symmetric-NAT-like mapping, nested NAT, UDP filtering, loss, reordering
+      and high latency connect. All-inbound UDP blocking fails as expected.
+      Address renumbering and temporary filtering break a long exchange; no
+      recovery path exists. See `docs/linux-lab.md`.
+- [x] Documentation and examples (Agent F): `bidirectional_race` and
+      `adaptive_scheduling` examples; ADR 0031/0032; architecture, connectivity,
+      security, platform, maturity, testing, README and lab documentation.
+
+Bugs found and fixed:
+- The `udp_filter` nftables rule had invalid syntax; executed matrix caught it.
+- The nested-NAT scenario was missing inter-router routes.
+- IPv6 ULA addresses needed `nodad` before bind.
+- One pre-existing Unix keystore test assumed a permissive file mode; it now
+  sets `0600` on Unix while preserving its fail-closed assertion.
+- An accept-race `tokio::select!` could have no enabled branch; it now returns a
+  typed failure when no lane or reader remains.
+
+Explicitly not done:
+- Per-ack tuning inside a single punch and a measured network-time improvement
+  from pair scheduling.
+- Shared-socket punching.
+- Real NAT/CGNAT, carrier, firewall, Wi-Fi/mobile and multi-device field tests.
+- A full Linux matrix in a dedicated Linux host or VM; WSL2 is the environment
+  used.
+- Router assistance, interface enumeration and multipath.
+- OpenMLS group encryption, language SDKs and non-Windows vaults.
+
+Round 16 makes bidirectional racing real and records Linux namespace evidence.
+It does not prove carrier behavior. Round 17 should add per-ack pair adaptation,
+measure it against static ordering, and extend the Linux scenario matrix to
+multi-peer races.
 

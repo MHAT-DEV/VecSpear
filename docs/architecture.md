@@ -8,7 +8,9 @@ Round 13 adds Phase A of the Adaptive Direct Connectivity roadmap: NAT behavior
 discovery, bounded observability and a Linux simulation plan. Round 14 adds the
 bounded multi-peer manager, IPv6-first family planning, adaptive cadence and
 dual licensing. Round 15 adds bounded family-lane racing and documents the
-shared-socket decision. Last updated: 2026-12-23.
+shared-socket decision. Round 16 adds coordinated bidirectional racing, bounded
+pair scheduling and Linux namespace validation through WSL2. Last updated:
+2026-12-23.
 
 ## 1. Invariants
 
@@ -42,7 +44,7 @@ review cover that gap.
 | planned.md layer | Phase 1 crate | Status |
 | --- | --- | --- |
 | Public API | `vecspear-runtime` | `Node`, `PeerSession` |
-| Runtime | `vecspear-runtime` | Tokio-based, one session per node, explicit punch wire selection; `PeerManager` bounds several peers, attempts and optional family-lane races on one shared identity |
+| Runtime | `vecspear-runtime` | Tokio-based, one session per node, explicit punch wire selection; `PeerManager` bounds several peers, attempts and coordinated bidirectional races on one shared identity |
 | Identity | `vecspear-identity` | Ed25519 device key/id, `DeviceSigner`, encrypted `KeyStore` (v2 AEAD; DPAPI key on Windows), lifecycle rotation/revocation; `NodeIdentity` shares one signer without cloning the key |
 | Discovery | `vecspear-connectivity` (tickets, peer directory) | Out-of-band signed tickets; bounded discovery records and directory (no mDNS/DHT transport, not yet consumed by the runtime) |
 | Connectivity | `vecspear-connectivity` | candidates, STUN, typed NAT behavior discovery, bounded local observability, adaptive strategy, UDP hole punching (V2 default, authenticated V3 opt-in), ticket replay policy |
@@ -274,3 +276,16 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
 26. **Stale-lane protection is a generation check, not a distributed epoch.**
     It covers in-process restarts and removals; it cannot coordinate two
     processes using the same peer id.
+27. **Bidirectional arbitration is an application-level handshake.** Both peers
+    must exchange lane-tagged tickets and run the manager. The dial side selects
+    and the accept side follows; a lost selection or a divergent ticket set ends
+    in a typed failure, not a second session.
+28. **Pair scheduling is heuristic.** Failure attribution is coarse (all lane
+    targets on timeout), entries expire, and no network-time improvement has
+    been measured (ADR 0032).
+29. **The Linux lab is WSL2, not a carrier.** Tests ran inside a network
+    namespace because this WSL instance's root loopback was broken. Namespace
+    NAT is not carrier CGNAT, and no real Wi-Fi/mobile transition was tested.
+30. **Shared-socket punching is still deferred.** Multi-connection QUIC works on
+    one endpoint, but punch ownership, immediate handoff and endpoint-wide rebind
+    remain unresolved (ADR 0029).

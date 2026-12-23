@@ -210,10 +210,14 @@ material.
 once connected, one session actor. With `race_families` enabled, a dial attempt
 may run up to four family lanes in a `JoinSet`; the first authenticated session
 is adopted, the rest are aborted, and a generation counter rejects stale lanes.
+Coordinated bidirectional racing exchanges lane-tagged `RaceTicket`s over
+bounded channels: the dial side selects a session and the accept side follows.
+`PairScheduler` can reorder validated targets from expiring evidence.
 Snapshots (`PeerManager::snapshot`, `PeerManager::peer_snapshot`) carry labels,
 counters, failure classes and bounded event rings, never addresses, payloads or
 keys. A NAT profile only changes family order and punch timing; it never
-authorizes a peer. See ADR 0027, ADR 0028, ADR 0029 and ADR 0030.
+authorizes a peer. See ADR 0027, ADR 0028, ADR 0029, ADR 0030, ADR 0031 and
+ADR 0032.
 
 **Licensing is checked, not assumed.** Project code is MIT OR Apache-2.0.
 `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and every member manifest are checked by
@@ -286,6 +290,8 @@ the sample size.
 | `docs/connectivity.md` | NAT traversal procedure and evidence |
 | `docs/security-model.md` | Threat model and authentication assumptions |
 | `docs/testing.md` | Test inventory and acceptance mapping |
+| `docs/linux-lab.md` | WSL2/Linux environment, commands, scenario results and limits |
+| `CONTRIBUTING.md` | Contribution and dual-license policy |
 | `docs/adr/` | Architecture decisions |
 | `docs/proposals/` | Per-milestone proposals and evidence |
 | `docs/release/` | License inventory, readiness checklist, baseline |

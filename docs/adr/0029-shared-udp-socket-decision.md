@@ -65,3 +65,11 @@ multiplexing without that evidence would be false.
 - A future shared endpoint must first redesign path migration and prove
   pinhole preservation on real NATs.
 - The transport test is reusable evidence for that work.
+
+## Round 16 update
+
+Coordinated bidirectional racing now runs lane nodes on both sides, and each
+lane still owns its socket, ticket and punch invocation. This reinforces the
+deferral: no safe shared-socket punch flow exists, and no Quinn limitation was
+found that would make one impossible later. The transport-level multi-connection
+test remains the only sharing evidence.

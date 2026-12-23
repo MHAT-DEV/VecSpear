@@ -16,6 +16,8 @@ struct Scenario {
     loss_percent: u32,
     delay_ms: u32,
     jitter_ms: u32,
+    reorder_percent: u32,
+    action: String,
     description: String,
 }
 
@@ -35,12 +37,12 @@ fn scenarios() -> Vec<Scenario> {
     let header = lines.next().expect("manifest header");
     assert_eq!(
         header,
-        "name\tfamily\tnat\tloss_percent\tdelay_ms\tjitter_ms\tdescription"
+        "name\tfamily\tnat\tloss_percent\tdelay_ms\tjitter_ms\treorder_percent\taction\tdescription"
     );
     let mut parsed = Vec::new();
     for (index, line) in lines.enumerate() {
         let fields: Vec<&str> = line.split('\t').collect();
-        assert_eq!(fields.len(), 7, "line {}: {line}", index + 2);
+        assert_eq!(fields.len(), 9, "line {}: {line}", index + 2);
         parsed.push(Scenario {
             name: fields[0].to_string(),
             family: fields[1].to_string(),
@@ -48,7 +50,9 @@ fn scenarios() -> Vec<Scenario> {
             loss_percent: fields[3].parse().expect("loss percent"),
             delay_ms: fields[4].parse().expect("delay ms"),
             jitter_ms: fields[5].parse().expect("jitter ms"),
-            description: fields[6].to_string(),
+            reorder_percent: fields[6].parse().expect("reorder percent"),
+            action: fields[7].to_string(),
+            description: fields[8].to_string(),
         });
     }
     parsed
@@ -77,14 +81,30 @@ fn manifest_is_unique_and_bounded() {
         assert!(
             matches!(
                 scenario.nat.as_str(),
-                "none" | "restricted" | "symmetric" | "cgnat" | "filter"
+                "none" | "restricted" | "symmetric" | "cgnat" | "filter" | "block"
             ),
             "{}",
             scenario.nat
         );
+        assert!(
+            matches!(
+                scenario.action.as_str(),
+                "none"
+                    | "renumber_client"
+                    | "renumber_server"
+                    | "renumber_both"
+                    | "filter_temporary"
+            ),
+            "{}",
+            scenario.action
+        );
         assert!(scenario.loss_percent <= 100);
         assert!(scenario.delay_ms <= 1000);
         assert!(scenario.jitter_ms <= 1000);
+        assert!(scenario.reorder_percent <= 100);
+        if scenario.reorder_percent > 0 {
+            assert!(scenario.delay_ms > 0, "reordering needs delay");
+        }
         assert!(!scenario.description.is_empty());
     }
 }
@@ -101,8 +121,12 @@ fn manifest_covers_the_required_matrix() {
         "symmetric_nat",
         "cgnat_nested",
         "udp_filter",
+        "udp_block",
         "lossy_path",
+        "reordered_path",
         "address_change",
+        "address_change_both",
+        "temporary_filter",
     ] {
         assert!(names.contains(required), "missing {required}");
     }
@@ -110,7 +134,18 @@ fn manifest_covers_the_required_matrix() {
     assert!(scenarios.iter().any(|s| s.family == "ipv6"));
     assert!(scenarios.iter().any(|s| s.loss_percent > 0));
     assert!(scenarios.iter().any(|s| s.delay_ms > 0));
-    for nat in ["none", "restricted", "symmetric", "cgnat", "filter"] {
+    assert!(scenarios.iter().any(|s| s.reorder_percent > 0));
+    assert!(scenarios.iter().any(|s| s.action == "renumber_client"));
+    assert!(scenarios.iter().any(|s| s.action == "renumber_both"));
+    assert!(scenarios.iter().any(|s| s.action == "filter_temporary"));
+    for nat in [
+        "none",
+        "restricted",
+        "symmetric",
+        "cgnat",
+        "filter",
+        "block",
+    ] {
         assert!(scenarios.iter().any(|s| s.nat == nat), "missing nat {nat}");
     }
 }
@@ -128,7 +163,7 @@ fn documentation_does_not_claim_carrier_equivalence() {
     }
     let readme = std::fs::read_to_string(repository_path("scripts/net-sim/README.md"))
         .expect("simulation README");
-    assert!(readme.contains("Not executed on this development host"));
+    assert!(readme.contains("Executed on Linux through WSL2"));
     assert!(readme.contains("scenarios.tsv"));
     let runner = std::fs::read_to_string(repository_path("scripts/net-sim/run.sh"))
         .expect("simulation runner");

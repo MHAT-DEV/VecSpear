@@ -257,6 +257,186 @@ fn manager_configuration_bounds_are_enforced() {
 }
 
 #[tokio::test]
+async fn pair_scheduler_learns_from_real_attempts() {
+    let scheduler = Arc::new(vecspear_connectivity::schedule::PairScheduler::new());
+    let mut config = manager_config();
+    config.pair_scheduler = Some(Arc::clone(&scheduler));
+    let manager = PeerManager::new(NodeIdentity::from_key(key(118)), config).expect("manager");
+    let (peer, remote) = accept_peer(&manager, 32, loopback()).await;
+    manager.start(peer).await.expect("start");
+    let _remote = timeout(Duration::from_secs(10), remote)
+        .await
+        .expect("join")
+        .expect("task");
+    wait_connected(&manager, peer).await;
+    let snapshot = manager.snapshot();
+    let scheduling = snapshot.pair_scheduling.expect("scheduler snapshot");
+    assert!(scheduling.tracked >= 1, "{scheduling:?}");
+    assert!(scheduling.promoted >= 1, "{scheduling:?}");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn bidirectional_racing_adopts_one_session_on_both_sides() {
+    let policy = CandidatePolicy::loopback_for_tests();
+    let replay = Arc::new(vecspear_connectivity::ticket::TicketReplayCache::with_defaults());
+    let mut config = manager_config();
+    config.race_families = true;
+    config.max_race_lanes = 2;
+    config.race_collect_timeout = Duration::from_millis(300);
+    config.replay = Some(Arc::clone(&replay));
+    config.max_concurrent_attempts = 4;
+    config.max_peers = 4;
+
+    let accept_identity = NodeIdentity::from_key(key(114));
+    let dial_identity = NodeIdentity::from_key(key(115));
+    let accept_id = accept_identity.device_id();
+    let dial_id = dial_identity.device_id();
+    let accept_manager = PeerManager::new(accept_identity, config.clone()).expect("accept manager");
+    let dial_manager = PeerManager::new(dial_identity, config).expect("dial manager");
+
+    let initial = |seed: u8, nonce: u8| {
+        Ticket::issue(
+            &key(seed),
+            vec![
+                Candidate::host(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1)),
+                Candidate::host(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
+            ],
+            [nonce; 16],
+            unix_now(),
+            Duration::from_secs(60),
+            &policy,
+        )
+        .expect("initial ticket")
+    };
+    let accept_initial = initial(114, 21);
+    let dial_initial = initial(115, 22);
+
+    let (dial_out, accept_in) = mpsc::channel(8);
+    let (accept_out, dial_in) = mpsc::channel(8);
+    accept_manager
+        .register(
+            PeerRegistration::accept(dial_id, dial_initial)
+                .with_race_tickets(accept_out)
+                .with_peer_race_tickets(accept_in),
+        )
+        .expect("register accept");
+    dial_manager
+        .register(
+            PeerRegistration::dial(accept_id, accept_initial)
+                .with_race_tickets(dial_out)
+                .with_peer_race_tickets(dial_in),
+        )
+        .expect("register dial");
+
+    accept_manager.start(dial_id).await.expect("start accept");
+    dial_manager.start(accept_id).await.expect("start dial");
+    wait_connected(&accept_manager, dial_id).await;
+    wait_connected(&dial_manager, accept_id).await;
+
+    dial_manager
+        .send(accept_id, b"bidirectional")
+        .await
+        .expect("send");
+    let frame = timeout(Duration::from_secs(2), accept_manager.recv(dial_id))
+        .await
+        .expect("recv timeout")
+        .expect("recv");
+    match frame {
+        vecspear_protocol::Frame::Message(message) => assert_eq!(message.payload, b"bidirectional"),
+        other => panic!("unexpected frame {other:?}"),
+    }
+
+    let accept_snapshot = accept_manager
+        .peer_snapshot(dial_id)
+        .expect("accept snapshot");
+    let dial_snapshot = dial_manager
+        .peer_snapshot(accept_id)
+        .expect("dial snapshot");
+    assert_eq!(accept_snapshot.counters.successes, 1);
+    assert_eq!(dial_snapshot.counters.successes, 1);
+    assert!(matches!(accept_snapshot.state, PeerState::Connected { .. }));
+    assert!(matches!(dial_snapshot.state, PeerState::Connected { .. }));
+    let replay_metrics = replay.metrics();
+    assert!(replay_metrics.begins >= 2, "{replay_metrics:?}");
+    assert!(replay_metrics.commits >= 1, "{replay_metrics:?}");
+    assert_eq!(replay_metrics.replayed, 0, "{replay_metrics:?}");
+
+    accept_manager.shutdown().await;
+    dial_manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn bidirectional_race_cancellation_is_bounded() {
+    let policy = CandidatePolicy::loopback_for_tests();
+    let mut config = manager_config();
+    config.race_families = true;
+    config.max_race_lanes = 2;
+    config.race_collect_timeout = Duration::from_millis(300);
+    config.max_concurrent_attempts = 4;
+    config.max_peers = 4;
+
+    let accept_identity = NodeIdentity::from_key(key(116));
+    let dial_identity = NodeIdentity::from_key(key(117));
+    let accept_id = accept_identity.device_id();
+    let dial_id = dial_identity.device_id();
+    let accept_manager = PeerManager::new(accept_identity, config.clone()).expect("accept manager");
+    let dial_manager = PeerManager::new(dial_identity, config).expect("dial manager");
+    let initial = |seed: u8, nonce: u8| {
+        Ticket::issue(
+            &key(seed),
+            vec![
+                Candidate::host(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1)),
+                Candidate::host(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
+            ],
+            [nonce; 16],
+            unix_now(),
+            Duration::from_secs(60),
+            &policy,
+        )
+        .expect("initial ticket")
+    };
+    let (dial_out, accept_in) = mpsc::channel(8);
+    let (accept_out, dial_in) = mpsc::channel(8);
+    accept_manager
+        .register(
+            PeerRegistration::accept(dial_id, initial(117, 23))
+                .with_race_tickets(accept_out)
+                .with_peer_race_tickets(accept_in),
+        )
+        .expect("register accept");
+    dial_manager
+        .register(
+            PeerRegistration::dial(accept_id, initial(116, 24))
+                .with_race_tickets(dial_out)
+                .with_peer_race_tickets(dial_in),
+        )
+        .expect("register dial");
+
+    accept_manager.start(dial_id).await.expect("start accept");
+    dial_manager.start(accept_id).await.expect("start dial");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    timeout(Duration::from_secs(3), accept_manager.cancel(dial_id))
+        .await
+        .expect("accept cancel timed out")
+        .expect("accept cancel");
+    timeout(Duration::from_secs(3), dial_manager.cancel(accept_id))
+        .await
+        .expect("dial cancel timed out")
+        .expect("dial cancel");
+    assert_eq!(
+        accept_manager.peer_state(dial_id),
+        Some(PeerState::Cancelled)
+    );
+    assert_eq!(
+        dial_manager.peer_state(accept_id),
+        Some(PeerState::Cancelled)
+    );
+    accept_manager.shutdown().await;
+    dial_manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn duplicate_registration_and_capacity_are_typed() {
     let mut config = manager_config();
     config.max_peers = 1;

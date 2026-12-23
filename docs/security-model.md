@@ -1,7 +1,7 @@
 # VecSpear Security Model
 
 Status: Phase 1 prototype. Not audited. Not production-ready.
-Last updated: 2026-12-23 (Round 15).
+Last updated: 2026-12-23 (Round 16).
 
 ## 1. Assets
 
@@ -72,6 +72,10 @@ Last updated: 2026-12-23 (Round 15).
 | T29 | A stale racing lane replaces a newer session | per-peer generation bumped on start/stop; lane checks generation before starting or adopting; only one session is adopted; stale sessions are closed | implemented, tested (remove-while-connected and reconnect) |
 | T30 | Racing multiplies tasks, sockets or replay entries | global attempt semaphore, at most 4 lanes, bounded replay `max_in_flight` (default 4), timeouts, `JoinSet` abort, one adopted session | partial; loopback tested, no real-network evidence |
 | T31 | Shared endpoint confuses per-peer migration or punch state | shared-socket punching is deferred; one socket per attempt remains; transport-level sharing is tested only at the QUIC layer | documented limitation (ADR 0029) |
+| T32 | Racing tickets are mispaired or injected | lane-tagged bounded channels, pairing by lane index, ticket signature verification, one lane per index, duplicate indices ignored | implemented; the application owns the out-of-band channel |
+| T33 | A spoofed race selection or premature frame is exposed | selection is sent only over an authenticated `PeerSession`; the accept side consumes it before exposing the session and fails closed on any unexpected frame | implemented, tested |
+| T34 | Scheduler poisoning or stale evidence steers targets | bounded entries, TTL, failure cooldown, conservative scoring, no authorization effect, only validated targets reordered | implemented; heuristic with coarse failure attribution |
+| T35 | Linux namespace results are mistaken for carrier NAT evidence | separate labels and docs; `cgnat_nested` says NOT carrier CGNAT; WSL2 lab is explicitly a simulation | documented and tested by manifest checks |
 
 ## 4. Assumptions
 
@@ -288,6 +292,15 @@ The six parallel agents added:
 21. **The shared-endpoint evidence is QUIC-only.** Four connections shared one
     endpoint in a transport test, but no punching happened there. A shared
     socket in the runtime is not implemented.
+22. **Bidirectional racing needs both applications.** The manager cannot exchange
+    tickets on its own. Without both bounded channels, it falls back to one-way
+    racing or the sequential path.
+23. **Replay commits can outnumber adopted sessions.** Several lanes may
+    authenticate for one ticket; all commit their replay entries, but only one
+    session is adopted. Reuse stays forbidden.
+24. **The Linux lab is a WSL2 namespace simulation.** It is not a physical Linux
+    host, carrier network or multi-device field test. This WSL instance also had
+    a broken root-namespace loopback, so tests ran inside a fresh namespace.
 
 ## 6. Key handling rules
 

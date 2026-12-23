@@ -8,6 +8,7 @@ pub mod nat;
 pub mod observability;
 pub mod pair;
 pub mod punch;
+pub mod schedule;
 pub mod strategy;
 pub mod stun;
 pub mod ticket;
@@ -50,6 +51,10 @@ pub use pair::{
     MAX_ATTEMPTS_PER_PAIR, MAX_IN_PROGRESS, MAX_PAIRS, MAX_PAIR_CANDIDATES,
 };
 pub use punch::{punch, punch_cookie, PunchConfig, PunchError, PunchResult, PunchWire};
+pub use schedule::{
+    PairEvidenceState, PairOutcome, PairScheduler, PairSchedulerSnapshot, PairScore, ScheduleError,
+    DEFAULT_PAIR_TTL, FAILURE_COOLDOWN, MAX_TRACKED_PAIRS, NEUTRAL_SCORE,
+};
 pub use strategy::{
     decide, plan_families, profile_status, AdaptiveStrategyConfig, FamilyPlan, FamilyPreference,
     FamilyReason, FamilySelection, ProfileStatus, StrategyDecision, StrategyEvidence,

@@ -59,6 +59,7 @@ loopback-only; pairing is bounded by the punch and transport timeouts, and
 | `punch_wire` | Punch V2 vs V3 and the mixed pair with no fallback. |
 | `path_migration` | Initiator socket rebind, validated path, stable-id send and acknowledgement. |
 | `peer_manager` | Four concurrent peer sessions on one shared device identity, per-peer state and an aggregate snapshot. |
+| `bidirectional_race` | Lane-tagged ticket exchange, dial-side selection, accept-side adoption and one message. |
 
 ```powershell
 cargo run -p vecspear-runtime --example loopback_direct
@@ -72,6 +73,7 @@ cargo run -p vecspear-runtime --example ticket_errors
 cargo run -p vecspear-runtime --example punch_wire
 cargo run -p vecspear-runtime --example path_migration
 cargo run -p vecspear-runtime --example peer_manager
+cargo run -p vecspear-runtime --example bidirectional_race
 ```
 
 Connectivity-only examples (no runtime node):
@@ -79,6 +81,7 @@ Connectivity-only examples (no runtime node):
 ```powershell
 cargo run -p vecspear-connectivity --example nat_profile
 cargo run -p vecspear-connectivity --example connectivity_snapshot
+cargo run -p vecspear-connectivity --example adaptive_scheduling
 ```
 
 `nat_profile` runs discovery against local STUN responders, prints typed
@@ -236,6 +239,7 @@ boundary.
 - `docs/guides/troubleshooting.md` - failure kinds and punch counters.
 - `docs/adr/` - the decisions behind the design.
 - `docs/platform-support.md` - what is implemented, tested or blocked where.
+- `docs/linux-lab.md` - WSL2/Linux environment, commands and scenario results.
 - `CONTRIBUTING.md` and `docs/release/license-decision.md` - contribution and
   dual-license policy.
 

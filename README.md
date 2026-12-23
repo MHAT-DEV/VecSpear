@@ -103,6 +103,8 @@ integrity.
 | Multi-peer connection manager | IMPLEMENTED, TESTED (loopback) | `PeerManager`: bounded peers, attempts and commands on one shared `NodeIdentity`; per-peer failure isolation and snapshots |
 | IPv6-first family planning | IMPLEMENTED, TESTED (loopback) | Bounded IPv6 attempt then IPv4 fallback; no claim that IPv6 is always reachable |
 | Candidate-pair racing | IMPLEMENTED, TESTED (loopback) | Opt-in dial-only family lanes, bounded and generation-safe; release loopback p50 8.1 ms vs 318.3 ms sequential with a dead IPv6 path |
+| Bidirectional racing | IMPLEMENTED, TESTED (loopback) | Lane-tagged ticket exchange; dial side selects, accept side follows; one adopted session per generation |
+| Adaptive pair scheduling | PARTIAL | Bounded expiring evidence reorders validated targets and feeds real lane outcomes; no network-time improvement measured yet |
 | Adaptive punch cadence | PARTIAL | Fresh NAT profile and bounded metrics change interval, probe cap and family order; no field benefit measured |
 | Shared device identity | IMPLEMENTED, TESTED | `NodeIdentity` shares one signer without cloning or exporting the key |
 | Stable-id resume + bounded dedup | EXPERIMENTAL | `Outbox`, `InboundDedup`; at-least-once, never exactly-once |
@@ -170,6 +172,8 @@ cargo run -p vecspear-runtime --example ticket_errors
 cargo run -p vecspear-runtime --example punch_wire
 cargo run -p vecspear-runtime --example path_migration
 cargo run -p vecspear-runtime --example peer_manager
+cargo run -p vecspear-runtime --example bidirectional_race
+cargo run -p vecspear-connectivity --example adaptive_scheduling
 cargo run -p vecspear-connectivity --example nat_profile
 cargo run -p vecspear-connectivity --example connectivity_snapshot
 cargo run -p vecspear-group --example topology_plan
@@ -187,13 +191,15 @@ See `docs/getting-started.md`.
 | Platform | Status |
 | --- | --- |
 | Windows 11 x86_64 (MSVC) | Tested on the development host |
-| Linux x86_64 | Not tested; encrypted storage has no production key provider |
+| Linux x86_64 | Tested in WSL2 Ubuntu 26.04 (network namespace): full workspace suite and simulation scenarios. Encrypted storage still has no production key provider. |
 | macOS (Apple Silicon/Intel) | Not tested; Keychain adapter specified only |
 | Android | Not supported; Keystore boundary specified only |
 | WASM | Not supported |
 
 "Not tested" means exactly that: no build, runtime or platform test is claimed.
-See `docs/platform-support.md`.
+The Linux run is WSL2 on this Windows host, not a physical Linux machine, and
+the network scenarios are namespace simulations. See `docs/platform-support.md`
+and `docs/linux-lab.md`.
 
 ## Security model and limitations
 
@@ -223,18 +229,18 @@ Details: `docs/security-model.md`, `docs/architecture.md`, ADRs under
 ## Roadmap
 
 - **Phase A (Round 13)** adaptive connectivity foundation: NAT behavior
-  discovery, bounded observability and a Linux simulation plan are implemented;
-  the simulation matrix is not executed on this host.
+  discovery, bounded observability and a Linux simulation plan are implemented.
 - **Phase B** direct connectivity intelligence: the bounded multi-peer
-  manager, IPv6-first family plan, adaptive cadence and bounded family-lane
-  racing are implemented and loopback-tested (R2-R4); accept-side racing,
-  per-ack tuning and real-network evidence remain.
+  manager, IPv6-first family plan, adaptive cadence, one-way family racing and
+  coordinated bidirectional racing are implemented and loopback/Linux-tested
+  (R2-R4); per-ack tuning remains.
 - **Phase C** network mobility: partial (manual validated migration and resume).
 - **Phase D** router assistance (PCP/NAT-PMP/UPnP): planned, disabled by
   default.
 - **Phase E** multi-interface and multipath: planned.
-- **Phase F** independent validation: blocked on Linux, field devices and an
-  external audit.
+- **Phase F** independent validation: Linux namespace execution is now recorded
+  through WSL2; field devices, carrier networks and an external audit remain
+  blocked.
 - Long-term product phases are retained in `planned.md` section 12A:
   Phase 1 direct connectivity is hardened but field validation is BLOCKED;
   Phase 2 identity passes locally; Phase 3 group encryption is BLOCKED on
@@ -244,13 +250,14 @@ Details: `docs/security-model.md`, `docs/architecture.md`, ADRs under
 
 ## Contributing
 
-Contributions are welcome once the repository's process is in place. Before
-submitting:
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the license policy and development
+rules. Before submitting:
 
 ```console
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
+pwsh -NoProfile -File scripts/check-licenses.ps1
 ```
 
 Keep the direct-only invariant: a change must not add a relay, proxy or

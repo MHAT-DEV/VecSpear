@@ -1,6 +1,6 @@
 # VecSpear Testing
 
-Last executed: 2026-12-23 (Round 15; earlier recorded runs are retained below).
+Last executed: 2026-12-23 (Round 16; earlier recorded runs are retained below).
 Environment: Windows 11 (10.0.26200), Rust 1.99.1 stable, x86_64-pc-windows-msvc,
 single host. `192.168.187.1` is the LAN interface used for the recorded
 same-host LAN-address run; other virtual adapters exist. Commands run from the
@@ -16,7 +16,7 @@ pwsh -NoProfile -File scripts/check-licenses.ps1
 ```
 
 All checks pass at integration (Lead-run). `cargo test --workspace`:
-**827 passed, 0 failed, 1 ignored** (the ignored test is the punch completion
+**836 passed, 0 failed, 1 ignored** (the ignored test is the punch completion
 benchmark). `cargo test --workspace --locked` and `--locked --offline` give the
 same result. `cargo doc --workspace --no-deps --locked --offline` with
 `RUSTDOCFLAGS=-D warnings`, `cargo audit --no-fetch` and the license script also
@@ -26,7 +26,7 @@ pass.
 
 | Package | Binary | Tests | Result |
 | --- | --- | --- | --- |
-| vecspear-connectivity | lib | 107 (1 ignored bench) | pass |
+| vecspear-connectivity | lib | 113 (1 ignored bench) | pass |
 | vecspear-connectivity | tests/discovery.rs | 19 | pass |
 | vecspear-connectivity | tests/nat.rs | 12 | pass |
 | vecspear-connectivity | tests/no_payload_path.rs | 2 | pass |
@@ -60,7 +60,7 @@ pass.
 | vecspear-runtime | tests/identity_persistence.rs | 2 | pass |
 | vecspear-runtime | tests/identity_session.rs | 18 | pass |
 | vecspear-runtime | tests/lifecycle.rs | 14 | pass |
-| vecspear-runtime | tests/manager.rs | 17 | pass |
+| vecspear-runtime | tests/manager.rs | 20 | pass |
 | vecspear-runtime | tests/paths.rs | 6 | pass |
 | vecspear-runtime | tests/reliability.rs | 7 | pass |
 | vecspear-runtime | tests/resilience.rs | 15 | pass |
@@ -91,7 +91,7 @@ pass.
 | vecspear-example-two-peers | tests/two_process.rs | 1 | pass |
 | doc-tests (all crates) | - | 3 | pass |
 
-Total: **827 automated tests, 0 failed, 1 ignored**.
+Total: **836 automated tests, 0 failed, 1 ignored**.
 
 ## 3. Coverage added or strengthened
 
@@ -189,6 +189,20 @@ Round 15 (racing, generation safety, shared endpoint):
   test.
 - **Benchmark**: `cargo bench -p vecspear-runtime --bench race` prints
   sequential and racing P50/P95/P99.
+
+Round 16 (bidirectional racing, pair scheduling, Linux lab):
+
+- **Pair scheduling**: success promotion, recent-failure demotion, cooldown
+  recovery, TTL expiry, stable evidence-driven order, capacity eviction, bounds
+  and a deterministic one-probe model.
+- **Bidirectional racing**: lane-tagged exchange, dial-side selection,
+  accept-side adoption, one adopted session per generation, authenticated
+  losers closed, cancellation bounded, replay begins/commits bounded with no
+  replay, real lane outcomes feeding the scheduler.
+- **Linux lab**: workspace suite in a WSL2 network namespace (one pre-existing
+  Unix keystore test fixed), manager suite 20/20, scenario matrix for public
+  IPv4/IPv6, LAN, NAT modes, filtering, loss, reordering, latency, address
+  change and temporary filtering. Details in `docs/linux-lab.md`.
 
 Connectivity and identity hardening (later sessions):
 
@@ -498,9 +512,28 @@ lines are counted and cause exit code 1.
 
 ### Workspace
 
-`cargo test --workspace`: 827 passed, 0 failed, 1 ignored (Lead-run integration;
+`cargo test --workspace`: 836 passed, 0 failed, 1 ignored (Lead-run integration;
 `--locked` and `--locked --offline` give the same result and the inventory above
 sums to the total).
+
+### Linux network lab (WSL2, 2026-12-23)
+
+Environment: Windows 11 10.0.26200.7922, WSL 2.7.7.0, Ubuntu 26.04 LTS,
+kernel 6.18.26.1-microsoft-standard-WSL2, Rust 1.93.1, nftables 1.1.6. WSL
+networking fell back to `VirtioProxy`; the root namespace loopback was broken,
+so every VecSpear run used a fresh network namespace.
+
+- Workspace suite: all suites passed except one pre-existing Unix keystore
+  mode assumption. After the test fix, that suite passed 16/16.
+- Manager suite: 20 passed, 0 failed.
+- Scenario matrix (`two-peers` through `scripts/net-sim/run.sh`): public IPv4,
+  public IPv6, LAN, restricted NAT, symmetric-NAT-like, nested NAT, UDP
+  filtering, loss, reordering and latency connected. All-inbound UDP blocking
+  failed with a typed punch timeout. Address renumbering and temporary
+  filtering broke a long exchange; no recovery exists.
+
+This is Linux namespace simulation, not carrier NAT or multi-device field
+evidence. Full commands and results: `docs/linux-lab.md`.
 
 ### Platform and reliability targets
 

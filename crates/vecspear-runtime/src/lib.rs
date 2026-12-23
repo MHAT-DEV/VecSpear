@@ -23,6 +23,8 @@ use vecspear_connectivity::punch::{
     punch, punch_cookie, punch_v3, PunchResult, PACKET_LEN, PACKET_V3_LEN,
 };
 pub use vecspear_connectivity::punch::{PunchConfig, PunchError, PunchWire};
+use vecspear_connectivity::schedule::{PairOutcome, PairScheduler};
+pub use vecspear_connectivity::schedule::{PairSchedulerSnapshot, PairScore};
 use vecspear_connectivity::stun::{classify_mapping, discover_mapped_address, MappingBehavior};
 use vecspear_connectivity::ticket::{
     unix_now, ReplayError, Ticket, TicketError, TicketReplayCache, VerifiedTicket,
@@ -40,12 +42,12 @@ pub mod manager;
 pub use manager::{
     ManagerAggregateSnapshot, NatEvidenceSnapshot, PeerCountersSnapshot, PeerEvent,
     PeerEventRecord, PeerManager, PeerManagerConfig, PeerManagerError, PeerManagerSnapshot,
-    PeerMode, PeerRegistration, PeerSnapshot, PeerState, StrategySnapshot, DEFAULT_ATTEMPT_TIMEOUT,
-    DEFAULT_COMMAND_CAPACITY, DEFAULT_COMMAND_TIMEOUT, DEFAULT_IPV6_ATTEMPT_TIMEOUT,
-    DEFAULT_MAX_CONCURRENT_ATTEMPTS, DEFAULT_MAX_PAYLOAD, DEFAULT_MAX_PEERS, DEFAULT_PEER_EVENTS,
-    DEFAULT_RETRY_BACKOFF, MAX_ATTEMPTS_PER_PEER, MAX_COMMAND_CAPACITY, MAX_COMMAND_TIMEOUT,
-    MAX_CONCURRENT_ATTEMPTS, MAX_PAYLOAD, MAX_PEERS, MAX_PEER_EVENTS, MAX_RETRY_BACKOFF,
-    MIN_PEER_EVENTS,
+    PeerMode, PeerRegistration, PeerSnapshot, PeerState, RaceTicket, StrategySnapshot,
+    DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_COMMAND_CAPACITY, DEFAULT_COMMAND_TIMEOUT,
+    DEFAULT_IPV6_ATTEMPT_TIMEOUT, DEFAULT_MAX_CONCURRENT_ATTEMPTS, DEFAULT_MAX_PAYLOAD,
+    DEFAULT_MAX_PEERS, DEFAULT_PEER_EVENTS, DEFAULT_RETRY_BACKOFF, MAX_ATTEMPTS_PER_PEER,
+    MAX_COMMAND_CAPACITY, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_ATTEMPTS, MAX_PAYLOAD, MAX_PEERS,
+    MAX_PEER_EVENTS, MAX_RETRY_BACKOFF, MIN_PEER_EVENTS,
 };
 
 /// QUIC transport counters exposed by [`PeerSession::stats`].
@@ -174,6 +176,12 @@ pub struct NodeConfig {
     pub ticket_ttl: Duration,
     /// Hole-punch settings.
     pub punch: PunchConfig,
+    /// Optional bounded target scheduler.
+    ///
+    /// When set, validated punch targets are reordered by evidence and every
+    /// punch outcome is fed back. It never adds a target and never bypasses
+    /// authentication.
+    pub pair_scheduler: Option<Arc<PairScheduler>>,
     /// Punch wire version. V2 is the default; V3 requires both peers to opt in.
     pub punch_wire: PunchWire,
     /// QUIC transport settings.
@@ -278,6 +286,7 @@ impl NodeConfig {
             candidate_policy: CandidatePolicy::default(),
             ticket_ttl: Duration::from_secs(600),
             punch: PunchConfig::default(),
+            pair_scheduler: None,
             punch_wire: PunchWire::default(),
             transport: TransportConfig::default(),
             replay: None,
@@ -831,7 +840,7 @@ impl Node {
                 .map_err(|error| {
                     NodeError::BadConfig(format!("candidate pairing failed: {error}"))
                 })?;
-        let targets: Vec<SocketAddr> = checklist
+        let mut targets: Vec<SocketAddr> = checklist
             .snapshot()
             .pairs
             .iter()
@@ -841,6 +850,9 @@ impl Node {
             return Err(NodeError::NoCandidates {
                 diagnostics: vec!["no candidate pair fits the local socket".into()],
             });
+        }
+        if let Some(scheduler) = &self.config.pair_scheduler {
+            scheduler.order(&mut targets, Instant::now());
         }
         let targets = match lane {
             Some((lane, lanes)) if lanes > 1 => targets
@@ -886,6 +898,17 @@ impl Node {
             }
         };
         let duration_ms = elapsed_ms(started);
+        if let Some(scheduler) = &self.config.pair_scheduler {
+            let now = Instant::now();
+            match &result {
+                Ok(punch) => scheduler.record(punch.peer_addr, PairOutcome::Success, now),
+                Err(_) => {
+                    for target in targets {
+                        scheduler.record(*target, PairOutcome::Failure, now);
+                    }
+                }
+            }
+        }
         match &result {
             Ok(punch) => {
                 self.metrics.record(ConnectivityEvent::PunchFinished {

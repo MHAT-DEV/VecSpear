@@ -98,9 +98,9 @@ build_topology() {
     # Segment A: client <-> router 1.
     veth_pair vs-ca vs-r1a "$NS_CLIENT" "$NS_R1"
     ip -n "$NS_CLIENT" addr add 10.10.0.2/24 dev vs-ca
-    ip -n "$NS_CLIENT" addr add fd00:a::2/64 dev vs-ca
+    ip -n "$NS_CLIENT" addr add fd00:a::2/64 dev vs-ca nodad
     ip -n "$NS_R1" addr add 10.10.0.1/24 dev vs-r1a
-    ip -n "$NS_R1" addr add fd00:a::1/64 dev vs-r1a
+    ip -n "$NS_R1" addr add fd00:a::1/64 dev vs-r1a nodad
     ip -n "$NS_CLIENT" route add default via 10.10.0.1
     ip -n "$NS_CLIENT" -6 route add default via fd00:a::1
 
@@ -109,19 +109,23 @@ build_topology() {
         # Segment B: router 1 <-> router 2.
         veth_pair vs-r1b vs-r2a "$NS_R1" "$NS_R2"
         ip -n "$NS_R1" addr add 10.20.0.1/24 dev vs-r1b
-        ip -n "$NS_R1" addr add fd00:b::1/64 dev vs-r1b
+        ip -n "$NS_R1" addr add fd00:b::1/64 dev vs-r1b nodad
         ip -n "$NS_R2" addr add 10.20.0.2/24 dev vs-r2a
-        ip -n "$NS_R2" addr add fd00:b::2/64 dev vs-r2a
+        ip -n "$NS_R2" addr add fd00:b::2/64 dev vs-r2a nodad
         # Segment C: router 2 <-> server.
         veth_pair vs-r2c vs-sa "$NS_R2" "$NS_SERVER"
         ip -n "$NS_R2" addr add 10.30.0.1/24 dev vs-r2c
-        ip -n "$NS_R2" addr add fd00:c::1/64 dev vs-r2c
+        ip -n "$NS_R2" addr add fd00:c::1/64 dev vs-r2c nodad
         ip -n "$NS_SERVER" addr add 10.30.0.2/24 dev vs-sa
-        ip -n "$NS_SERVER" addr add fd00:c::2/64 dev vs-sa
+        ip -n "$NS_SERVER" addr add fd00:c::2/64 dev vs-sa nodad
         ip -n "$NS_SERVER" route add default via 10.30.0.1
         ip -n "$NS_SERVER" -6 route add default via fd00:c::1
         ip -n "$NS_R2" route add default via 10.20.0.1
         ip -n "$NS_R2" -6 route add default via fd00:b::1
+        ip -n "$NS_R1" route add 10.30.0.0/24 via 10.20.0.2
+        ip -n "$NS_R1" -6 route add fd00:c::/64 via fd00:b::2
+        ip -n "$NS_R2" route add 10.10.0.0/24 via 10.20.0.1
+        ip -n "$NS_R2" -6 route add fd00:a::/64 via fd00:b::1
         SERVER_IP=10.30.0.2
         SERVER_IPV6=fd00:c::2
         forwarding "$NS_R2"
@@ -146,9 +150,9 @@ EOF
         # Segment B: router 1 <-> server.
         veth_pair vs-r1b vs-sa "$NS_R1" "$NS_SERVER"
         ip -n "$NS_R1" addr add 10.20.0.1/24 dev vs-r1b
-        ip -n "$NS_R1" addr add fd00:b::1/64 dev vs-r1b
+        ip -n "$NS_R1" addr add fd00:b::1/64 dev vs-r1b nodad
         ip -n "$NS_SERVER" addr add 10.20.0.2/24 dev vs-sa
-        ip -n "$NS_SERVER" addr add fd00:b::2/64 dev vs-sa
+        ip -n "$NS_SERVER" addr add fd00:b::2/64 dev vs-sa nodad
         ip -n "$NS_SERVER" route add default via 10.20.0.1
         ip -n "$NS_SERVER" -6 route add default via fd00:b::1
         SERVER_IP=10.20.0.2
@@ -183,7 +187,17 @@ table ip vsfilter {
     chain forward {
         type filter hook forward priority filter; policy accept;
         ct state established,related accept
-        ip daddr 10.10.0.2 udp drop
+        ip daddr 10.10.0.2 meta l4proto udp drop
+    }
+}
+EOF
+                ;;
+            block)
+                ip netns exec "$NS_R1" nft -f - <<'EOF'
+table ip vsfilter {
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        ip daddr 10.10.0.2 meta l4proto udp drop
     }
 }
 EOF
@@ -209,16 +223,63 @@ EOF
 }
 
 apply_impairment() {
-    local loss=$1 delay=$2 jitter=$3
-    if (( loss > 0 || delay > 0 )); then
+    local loss=$1 delay=$2 jitter=$3 reorder=$4
+    if (( loss > 0 || delay > 0 || reorder > 0 )); then
+        local reorder_args=()
+        if (( reorder > 0 )); then
+            reorder_args=(reorder "${reorder}%" 50%)
+        fi
         if (( delay > 0 && jitter > 0 )); then
             ip netns exec "$NS_CLIENT" tc qdisc add dev vs-ca root \
-                netem loss "${loss}%" delay "${delay}ms" "${jitter}ms"
+                netem loss "${loss}%" delay "${delay}ms" "${jitter}ms" "${reorder_args[@]}"
         else
             ip netns exec "$NS_CLIENT" tc qdisc add dev vs-ca root \
-                netem loss "${loss}%" delay "${delay}ms"
+                netem loss "${loss}%" delay "${delay}ms" "${reorder_args[@]}"
         fi
     fi
+}
+
+renumber() {
+    local namespace=$1 device=$2 old=$3 new=$4
+    ip -n "$namespace" addr del "${old}/24" dev "$device"
+    ip -n "$namespace" addr add "${new}/24" dev "$device"
+}
+
+apply_action() {
+    local action=$1 nat=$2
+    local server_old=10.20.0.2
+    local server_device=vs-sa
+    if [[ "$nat" == cgnat ]]; then
+        server_old=10.30.0.2
+    fi
+    case "$action" in
+        none) ;;
+        renumber_client)
+            renumber "$NS_CLIENT" vs-ca 10.10.0.2 10.10.0.3
+            ;;
+        renumber_server)
+            renumber "$NS_SERVER" "$server_device" "$server_old" "${server_old%.*}.3"
+            ;;
+        renumber_both)
+            renumber "$NS_CLIENT" vs-ca 10.10.0.2 10.10.0.3
+            renumber "$NS_SERVER" "$server_device" "$server_old" "${server_old%.*}.3"
+            ;;
+        filter_temporary)
+            ip netns exec "$NS_R1" nft -f - <<'EOF'
+table ip vstempfilter {
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        ip daddr 10.10.0.2 meta l4proto udp drop
+    }
+}
+EOF
+            sleep 1
+            ip netns exec "$NS_R1" nft delete table ip vstempfilter
+            ;;
+        *)
+            echo "error: unknown action $action" >&2
+            ;;
+    esac
 }
 
 main() {
@@ -235,12 +296,12 @@ main() {
         echo "error: unknown scenario $scenario (see scenarios.tsv)" >&2
         exit 1
     }
-    IFS=$'\t' read -r name family nat loss delay jitter description <<<"$row"
+    IFS=$'\t' read -r name family nat loss delay jitter reorder action description <<<"$row"
 
     build_topology "$nat" "$family"
-    apply_impairment "$loss" "$delay" "$jitter"
+    apply_impairment "$loss" "$delay" "$jitter" "$reorder"
 
-    echo "scenario: $name ($family, nat=$nat, loss=${loss}%, delay=${delay}ms, jitter=${jitter}ms)"
+    echo "scenario: $name ($family, nat=$nat, loss=${loss}%, delay=${delay}ms, jitter=${jitter}ms, reorder=${reorder}%, action=$action)"
     echo "  $description"
     echo "  client: $CLIENT_IP / $CLIENT_IPV6"
     echo "  server: $SERVER_EXPORT / $SERVER_IPV6"
@@ -261,17 +322,31 @@ main() {
             bash -c "$server_command" &
         server_pid=$!
     fi
+    local client_rc=0
     if [[ -n "$client_command" ]]; then
-        ip netns exec "$NS_CLIENT" env \
-            VS_SCENARIO="$name" VS_SERVER_IP="$SERVER_EXPORT" \
-            VS_SERVER_IPV6="$SERVER_IPV6" VS_CLIENT_IP="$CLIENT_IP" \
-            VS_CLIENT_IPV6="$CLIENT_IPV6" \
-            bash -c "$client_command"
+        if [[ "$action" != none ]]; then
+            ip netns exec "$NS_CLIENT" env \
+                VS_SCENARIO="$name" VS_SERVER_IP="$SERVER_EXPORT" \
+                VS_SERVER_IPV6="$SERVER_IPV6" VS_CLIENT_IP="$CLIENT_IP" \
+                VS_CLIENT_IPV6="$CLIENT_IPV6" \
+                bash -c "$client_command" &
+            local client_pid=$!
+            sleep 1
+            apply_action "$action" "$nat"
+            wait "$client_pid" || client_rc=$?
+        else
+            ip netns exec "$NS_CLIENT" env \
+                VS_SCENARIO="$name" VS_SERVER_IP="$SERVER_EXPORT" \
+                VS_SERVER_IPV6="$SERVER_IPV6" VS_CLIENT_IP="$CLIENT_IP" \
+                VS_CLIENT_IPV6="$CLIENT_IPV6" \
+                bash -c "$client_command" || client_rc=$?
+        fi
     fi
     if [[ -n "$server_pid" ]]; then
         kill "$server_pid" 2>/dev/null || true
         wait "$server_pid" 2>/dev/null || true
     fi
+    return "$client_rc"
 }
 
 main "$@"

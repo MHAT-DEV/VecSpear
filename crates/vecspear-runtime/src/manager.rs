@@ -26,11 +26,12 @@ use vecspear_connectivity::observability::{
     LatencyWindow, ObservabilityConfig,
 };
 use vecspear_connectivity::punch::{PunchConfig, PunchWire};
+use vecspear_connectivity::schedule::{PairScheduler, PairSchedulerSnapshot};
 use vecspear_connectivity::strategy::{
     decide, plan_families, profile_status, AdaptiveStrategyConfig, FamilyPreference, FamilyReason,
     FamilySelection, ProfileStatus, StrategyDecision, StrategyEvidence, StrategyReason,
 };
-use vecspear_connectivity::ticket::{unix_now, Ticket, VerifiedTicket};
+use vecspear_connectivity::ticket::{unix_now, Ticket, TicketReplayCache, VerifiedTicket};
 use vecspear_identity::DeviceId;
 use vecspear_protocol::{Frame, Message};
 use vecspear_transport::TransportConfig;
@@ -81,6 +82,8 @@ pub const MAX_PEER_EVENTS: usize = 256;
 pub const DEFAULT_RACE_LANES: usize = 2;
 /// Hard maximum racing family lanes.
 pub const MAX_RACE_LANES: usize = 4;
+/// Maximum time spent collecting peer racing tickets.
+pub const MAX_RACE_COLLECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Role of one managed peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,6 +92,25 @@ pub enum PeerMode {
     Dial,
     /// Manager accepts the peer.
     Accept,
+}
+
+/// A racing ticket tagged with its lane index.
+///
+/// Lane indices let both endpoints pair tickets deterministically even when
+/// lane tasks start or fail out of order. The index is local to one race.
+#[derive(Debug, Clone)]
+pub struct RaceTicket {
+    /// Zero-based lane index.
+    pub lane: u8,
+    /// Signed ticket.
+    pub ticket: Ticket,
+}
+
+impl RaceTicket {
+    /// Tag a ticket with a lane index.
+    pub fn new(lane: u8, ticket: Ticket) -> Self {
+        Self { lane, ticket }
+    }
 }
 
 /// Registration data for one peer.
@@ -104,6 +126,12 @@ pub struct PeerRegistration {
     /// Optional bounded channel that receives the manager's local ticket for
     /// each attempt, so the application can deliver it out of band.
     pub local_tickets: Option<mpsc::Sender<Ticket>>,
+    /// Optional lane-tagged local ticket channel for coordinated racing.
+    ///
+    /// Takes precedence over `local_tickets` when both ends use it.
+    pub race_tickets: Option<mpsc::Sender<RaceTicket>>,
+    /// Optional lane-tagged peer ticket channel for coordinated racing.
+    pub peer_race_tickets: Option<mpsc::Receiver<RaceTicket>>,
     /// Optional NAT profile measured for this network. The manager records its
     /// age and never treats it as a reachability guarantee.
     pub nat_profile: Option<NatProfile>,
@@ -118,6 +146,8 @@ impl PeerRegistration {
             mode: PeerMode::Dial,
             bind_port: 0,
             local_tickets: None,
+            race_tickets: None,
+            peer_race_tickets: None,
             nat_profile: None,
         }
     }
@@ -130,6 +160,8 @@ impl PeerRegistration {
             mode: PeerMode::Accept,
             bind_port: 0,
             local_tickets: None,
+            race_tickets: None,
+            peer_race_tickets: None,
             nat_profile: None,
         }
     }
@@ -137,6 +169,18 @@ impl PeerRegistration {
     /// Attach a bounded local-ticket channel.
     pub fn with_local_tickets(mut self, sender: mpsc::Sender<Ticket>) -> Self {
         self.local_tickets = Some(sender);
+        self
+    }
+
+    /// Attach a bounded lane-tagged local ticket channel.
+    pub fn with_race_tickets(mut self, sender: mpsc::Sender<RaceTicket>) -> Self {
+        self.race_tickets = Some(sender);
+        self
+    }
+
+    /// Attach a bounded lane-tagged peer ticket channel.
+    pub fn with_peer_race_tickets(mut self, receiver: mpsc::Receiver<RaceTicket>) -> Self {
+        self.peer_race_tickets = Some(receiver);
         self
     }
 
@@ -204,6 +248,17 @@ pub struct PeerManagerConfig {
     pub race_families: bool,
     /// Maximum racing lanes when `race_families` is on.
     pub max_race_lanes: usize,
+    /// How long to collect the peer's racing tickets before starting paired
+    /// lanes. Only used by coordinated bidirectional racing.
+    pub race_collect_timeout: Duration,
+    /// Optional shared ticket replay cache for every attempt.
+    ///
+    /// Concurrent racing lanes may hold several in-flight entries for one
+    /// ticket, bounded by the cache's own `max_in_flight`. Only one session is
+    /// adopted. `None` keeps the runtime default of no replay policy.
+    pub replay: Option<Arc<TicketReplayCache>>,
+    /// Optional bounded target scheduler shared by every attempt.
+    pub pair_scheduler: Option<Arc<PairScheduler>>,
 }
 
 impl Default for PeerManagerConfig {
@@ -231,6 +286,9 @@ impl Default for PeerManagerConfig {
             ipv6_bind_ip: None,
             race_families: false,
             max_race_lanes: DEFAULT_RACE_LANES,
+            race_collect_timeout: Duration::from_millis(500),
+            replay: None,
+            pair_scheduler: None,
         }
     }
 }
@@ -276,6 +334,11 @@ impl PeerManagerConfig {
         }
         if self.max_race_lanes == 0 || self.max_race_lanes > MAX_RACE_LANES {
             return Err("race lanes out of bounds");
+        }
+        if self.race_collect_timeout.is_zero()
+            || self.race_collect_timeout > MAX_RACE_COLLECT_TIMEOUT
+        {
+            return Err("race collect timeout out of bounds");
         }
         self.strategy.validate()?;
         self.candidate_policy
@@ -661,6 +724,8 @@ pub struct PeerManagerSnapshot {
     pub aggregate: ManagerAggregateSnapshot,
     /// Round 13 aggregate connectivity snapshot.
     pub connectivity: ConnectivitySnapshot,
+    /// Target-scheduler evidence, when one is configured.
+    pub pair_scheduling: Option<PairSchedulerSnapshot>,
     /// Per-peer snapshots.
     pub peer_snapshots: Vec<PeerSnapshot>,
 }
@@ -750,6 +815,8 @@ struct PeerSlot {
     mode: PeerMode,
     bind_port: u16,
     local_tickets: Option<mpsc::Sender<Ticket>>,
+    race_tickets: Option<mpsc::Sender<RaceTicket>>,
+    peer_race_tickets: Mutex<Option<mpsc::Receiver<RaceTicket>>>,
     nat_profile: Option<NatProfile>,
     runtime: Mutex<PeerRuntime>,
     event_capacity: usize,
@@ -922,6 +989,8 @@ impl PeerManager {
             mode: registration.mode,
             bind_port: registration.bind_port,
             local_tickets: registration.local_tickets,
+            race_tickets: registration.race_tickets,
+            peer_race_tickets: Mutex::new(registration.peer_race_tickets),
             nat_profile: registration.nat_profile,
             runtime: Mutex::new(PeerRuntime::new(&self.inner.config)),
             _slot: permit,
@@ -1143,6 +1212,12 @@ impl PeerManager {
             failed,
             aggregate: self.inner.aggregate().snapshot(),
             connectivity: self.inner.metrics.snapshot(),
+            pair_scheduling: self
+                .inner
+                .config
+                .pair_scheduler
+                .as_ref()
+                .map(|scheduler| scheduler.snapshot(Instant::now())),
             peer_snapshots: peers_detail,
         }
     }
@@ -1355,6 +1430,8 @@ fn node_config(
     config.punch_wire = inner.config.punch_wire;
     config.transport = inner.config.transport.clone();
     config.ticket_ttl = inner.config.ticket_ttl;
+    config.replay = inner.config.replay.clone();
+    config.pair_scheduler = inner.config.pair_scheduler.clone();
     config
 }
 
@@ -1543,6 +1620,513 @@ enum RaceOutcome {
     Won,
     Failed,
     Stale,
+}
+
+const RACE_SELECTION_MAGIC: &[u8] = b"VecSpear race selection v1";
+
+fn race_selection_payload(lane: u8) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(RACE_SELECTION_MAGIC.len() + 1);
+    payload.extend_from_slice(RACE_SELECTION_MAGIC);
+    payload.push(lane);
+    payload
+}
+
+fn parse_race_selection(message: &Message) -> Option<u8> {
+    let rest = message.payload.strip_prefix(RACE_SELECTION_MAGIC)?;
+    (rest.len() == 1).then(|| rest[0])
+}
+
+fn ticket_family(ticket: &Ticket, policy: &CandidatePolicy) -> Option<AddressFamily> {
+    let verified = ticket.verify(policy, unix_now()).ok()?;
+    let has_ipv6 = verified.candidates().iter().any(|c| c.addr.is_ipv6());
+    let has_ipv4 = verified.candidates().iter().any(|c| c.addr.is_ipv4());
+    match (has_ipv6, has_ipv4) {
+        (true, _) => Some(AddressFamily::Ipv6),
+        (false, true) => Some(AddressFamily::Ipv4),
+        (false, false) => None,
+    }
+}
+
+struct CoordinatedLane {
+    lane: u8,
+    family: AddressFamily,
+    duration: Duration,
+    result: Result<PeerSession, FailureClass>,
+}
+
+async fn collect_tickets<T>(
+    receiver: &mut mpsc::Receiver<T>,
+    want: usize,
+    collect: Duration,
+) -> Vec<T> {
+    let mut tickets = Vec::with_capacity(want);
+    let overall = Instant::now() + collect;
+    let settle = Duration::from_millis(25).min(collect);
+    let mut last_received: Option<Instant> = None;
+    while tickets.len() < want {
+        let deadline = last_received
+            .map(|last| (last + settle).min(overall))
+            .unwrap_or(overall);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, receiver.recv()).await {
+            Ok(Some(ticket)) => {
+                tickets.push(ticket);
+                last_received = Some(Instant::now());
+            }
+            _ => break,
+        }
+    }
+    tickets
+}
+
+async fn await_race_selection(mut session: PeerSession, wait: Duration) -> Option<PeerSession> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = timeout(
+                Duration::from_secs(1),
+                session.close(0, "race selection timeout"),
+            )
+            .await;
+            return None;
+        }
+        match timeout(remaining, session.recv_frame()).await {
+            Ok(Ok(Frame::Message(message))) => {
+                if parse_race_selection(&message).is_some() {
+                    return Some(session);
+                }
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    session.close(0, "unexpected race frame"),
+                )
+                .await;
+                return None;
+            }
+            Ok(Ok(Frame::Ping(ping))) => {
+                if session
+                    .send_frame(&Frame::Pong(vecspear_protocol::Pong { nonce: ping.nonce }))
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
+            }
+            Ok(Ok(Frame::Pong(_))) => {}
+            _ => return None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn coordinated_dial_lane(
+    inner: Arc<PeerManagerInner>,
+    slot: Arc<PeerSlot>,
+    node: Node,
+    permit: OwnedSemaphorePermit,
+    accept_ticket: Ticket,
+    lane: u8,
+    family: AddressFamily,
+    attempt: u8,
+) -> CoordinatedLane {
+    let started = Instant::now();
+    let duration_timeout = if family == AddressFamily::Ipv6 {
+        inner.config.ipv6_attempt_timeout
+    } else {
+        inner.config.attempt_timeout
+    };
+    let outcome = timeout(duration_timeout, node.connect(&accept_ticket)).await;
+    drop(permit);
+    let duration = started.elapsed();
+    let result = match outcome {
+        Ok(Ok(session)) => Ok(session),
+        Ok(Err(error)) => Err(error.failure_class()),
+        Err(_) => Err(FailureClass::Timeout),
+    };
+    record_attempt_finished(
+        &inner,
+        &slot,
+        attempt,
+        family,
+        duration,
+        match result.as_ref().err().copied() {
+            Some(class) => Err(class),
+            None => Ok(()),
+        },
+    );
+    CoordinatedLane {
+        lane,
+        family,
+        duration,
+        result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn coordinated_accept_lane(
+    inner: Arc<PeerManagerInner>,
+    slot: Arc<PeerSlot>,
+    node: Node,
+    dial_ticket: Ticket,
+    permit: OwnedSemaphorePermit,
+    lane: u8,
+    family: AddressFamily,
+    attempt: u8,
+) -> CoordinatedLane {
+    let started = Instant::now();
+    let duration_timeout = if family == AddressFamily::Ipv6 {
+        inner.config.ipv6_attempt_timeout
+    } else {
+        inner.config.attempt_timeout
+    };
+    let outcome = timeout(duration_timeout, node.accept(&dial_ticket)).await;
+    drop(permit);
+    let duration = started.elapsed();
+    let result = match outcome {
+        Ok(Ok(session)) => Ok(session),
+        Ok(Err(error)) => Err(error.failure_class()),
+        Err(_) => Err(FailureClass::Timeout),
+    };
+    record_attempt_finished(
+        &inner,
+        &slot,
+        attempt,
+        family,
+        duration,
+        match result.as_ref().err().copied() {
+            Some(class) => Err(class),
+            None => Ok(()),
+        },
+    );
+    CoordinatedLane {
+        lane,
+        family,
+        duration,
+        result,
+    }
+}
+
+/// Race several paired lanes and arbitrate exactly one adopted session.
+///
+/// The dial side is the arbiter: the first authenticated dial lane sends a
+/// selection message on its session and adopts it. Accept lanes authenticate
+/// independently, then wait for that selection before exposing a session.
+async fn run_coordinated_race(
+    inner: &Arc<PeerManagerInner>,
+    slot: &Arc<PeerSlot>,
+    strategy: &StrategyDecision,
+    attempt: u8,
+    generation: u64,
+    peer_tickets: &mut mpsc::Receiver<RaceTicket>,
+) -> RaceOutcome {
+    let has_ipv6 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv6());
+    let has_ipv4 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv4());
+    let families = plan_families(has_ipv6, has_ipv4, strategy.family_preference);
+    let plan = lane_distribution(&families, inner.config.max_race_lanes);
+    if plan.is_empty() {
+        return RaceOutcome::Failed;
+    }
+    let lane_count = plan.len().min(u8::MAX as usize) as u8;
+    let race_started = Instant::now();
+
+    if slot.mode == PeerMode::Accept {
+        let mut local: Vec<(u8, AddressFamily, Node, OwnedSemaphorePermit, Instant)> = Vec::new();
+        for (index, (family, _, _)) in plan.iter().enumerate() {
+            let lane = index.min(u8::MAX as usize) as u8;
+            let permit = match Arc::clone(&inner.attempts).acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => break,
+            };
+            let config = node_config(inner, slot, *family, strategy);
+            let started = Instant::now();
+            match Node::bind_with_metrics(config, Arc::clone(&inner.metrics)).await {
+                Ok(node) => {
+                    if let Some(sender) = &slot.race_tickets {
+                        if sender
+                            .try_send(RaceTicket::new(lane, node.ticket().clone()))
+                            .is_err()
+                        {
+                            drop(permit);
+                            record_attempt_finished(
+                                inner,
+                                slot,
+                                attempt,
+                                *family,
+                                started.elapsed(),
+                                Err(FailureClass::Resource),
+                            );
+                            continue;
+                        }
+                    }
+                    if record_attempt_started(
+                        inner,
+                        slot,
+                        attempt,
+                        *family,
+                        strategy,
+                        Some(lane_count),
+                        generation,
+                    ) {
+                        local.push((lane, *family, node, permit, started));
+                    } else {
+                        drop(permit);
+                    }
+                }
+                Err(error) => {
+                    drop(permit);
+                    record_attempt_finished(
+                        inner,
+                        slot,
+                        attempt,
+                        *family,
+                        started.elapsed(),
+                        Err(error.failure_class()),
+                    );
+                }
+            }
+        }
+        if local.is_empty() {
+            return RaceOutcome::Failed;
+        }
+        let mut paired: Vec<Option<RaceTicket>> = (0..lane_count as usize).map(|_| None).collect();
+        for ticket in
+            collect_tickets(peer_tickets, local.len(), inner.config.race_collect_timeout).await
+        {
+            if let Some(slot) = paired.get_mut(ticket.lane as usize) {
+                if slot.is_none() {
+                    *slot = Some(ticket);
+                }
+            }
+        }
+        let mut set = JoinSet::new();
+        for (lane, family, node, permit, _) in local {
+            let Some(dial_ticket) = paired[lane as usize].take() else {
+                drop(node);
+                drop(permit);
+                record_attempt_finished(
+                    inner,
+                    slot,
+                    attempt,
+                    family,
+                    Duration::ZERO,
+                    Err(FailureClass::Timeout),
+                );
+                continue;
+            };
+            set.spawn(coordinated_accept_lane(
+                Arc::clone(inner),
+                Arc::clone(slot),
+                node,
+                dial_ticket.ticket,
+                permit,
+                lane,
+                family,
+                attempt,
+            ));
+        }
+        if set.is_empty() {
+            return RaceOutcome::Failed;
+        }
+        let mut readers: JoinSet<Option<(AddressFamily, PeerSession)>> = JoinSet::new();
+        loop {
+            if set.is_empty() && readers.is_empty() {
+                return RaceOutcome::Failed;
+            }
+            tokio::select! {
+                joined = set.join_next(), if !set.is_empty() => {
+                    match joined {
+                        Some(Ok(CoordinatedLane { family, result: Ok(session), .. })) => {
+                            let wait = inner.config.command_timeout;
+                            readers.spawn(async move {
+                                await_race_selection(session, wait).await.map(|session| (family, session))
+                            });
+                        }
+                        Some(Ok(CoordinatedLane { family, duration, result: Err(class), .. })) => {
+                            record_race_lost(inner, slot, family, Some(class), duration);
+                        }
+                        Some(Err(_)) | None => {
+                            if set.is_empty() && readers.is_empty() {
+                                return RaceOutcome::Failed;
+                            }
+                        }
+                    }
+                }
+                selected = readers.join_next(), if !readers.is_empty() => {
+                    match selected {
+                        Some(Ok(Some((family, session)))) => {
+                            set.abort_all();
+                            readers.abort_all();
+                            while let Some(other) = set.join_next().await {
+                                if let Ok(CoordinatedLane { family, duration, result, .. }) = other {
+                                    match result {
+                                        Ok(loser) => { loser.close(0, "race lost").await; record_race_lost(inner, slot, family, None, duration); }
+                                        Err(class) => record_race_lost(inner, slot, family, Some(class), duration),
+                                    }
+                                }
+                            }
+                            while readers.join_next().await.is_some() {}
+                            if establish_session(inner, slot, session, family, generation) {
+                                record_race_finished(
+                                    inner,
+                                    slot,
+                                    family,
+                                    lane_count.saturating_sub(1),
+                                    race_started.elapsed(),
+                                );
+                                return RaceOutcome::Won;
+                            }
+                            return RaceOutcome::Stale;
+                        }
+                        Some(Ok(None)) => {}
+                        Some(Err(_)) => {}
+                        None => {
+                            if set.is_empty() {
+                                return RaceOutcome::Failed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Dial side: collect the accept side's lane tickets, bind one node per
+    // lane index, publish the matching lane ticket, then connect.
+    let accept_tickets = collect_tickets(
+        peer_tickets,
+        inner.config.max_race_lanes,
+        inner.config.race_collect_timeout,
+    )
+    .await;
+    if accept_tickets.is_empty() {
+        return RaceOutcome::Failed;
+    }
+    let lanes = accept_tickets.len().min(u8::MAX as usize) as u8;
+    let mut set = JoinSet::new();
+    for accept in accept_tickets {
+        let lane = accept.lane;
+        let Some(family) = ticket_family(&accept.ticket, &inner.config.candidate_policy) else {
+            continue;
+        };
+        let permit = match Arc::clone(&inner.attempts).acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => break,
+        };
+        let config = node_config(inner, slot, family, strategy);
+        let started = Instant::now();
+        if !record_attempt_started(
+            inner,
+            slot,
+            attempt,
+            family,
+            strategy,
+            Some(lanes),
+            generation,
+        ) {
+            drop(permit);
+            continue;
+        }
+        let node = match Node::bind_with_metrics(config, Arc::clone(&inner.metrics)).await {
+            Ok(node) => node,
+            Err(error) => {
+                drop(permit);
+                record_attempt_finished(
+                    inner,
+                    slot,
+                    attempt,
+                    family,
+                    started.elapsed(),
+                    Err(error.failure_class()),
+                );
+                continue;
+            }
+        };
+        let Some(sender) = &slot.race_tickets else {
+            drop(permit);
+            return RaceOutcome::Failed;
+        };
+        if sender
+            .try_send(RaceTicket::new(lane, node.ticket().clone()))
+            .is_err()
+        {
+            drop(permit);
+            record_attempt_finished(
+                inner,
+                slot,
+                attempt,
+                family,
+                started.elapsed(),
+                Err(FailureClass::Resource),
+            );
+            continue;
+        }
+        set.spawn(coordinated_dial_lane(
+            Arc::clone(inner),
+            Arc::clone(slot),
+            node,
+            permit,
+            accept.ticket,
+            lane,
+            family,
+            attempt,
+        ));
+    }
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(CoordinatedLane {
+                lane,
+                family,
+                duration,
+                result: Ok(mut session),
+            }) => {
+                if session
+                    .send_message(&race_selection_payload(lane))
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                set.abort_all();
+                while let Some(other) = set.join_next().await {
+                    if let Ok(CoordinatedLane {
+                        family,
+                        duration,
+                        result,
+                        ..
+                    }) = other
+                    {
+                        match result {
+                            Ok(loser) => {
+                                loser.close(0, "race lost").await;
+                                record_race_lost(inner, slot, family, None, duration);
+                            }
+                            Err(class) => {
+                                record_race_lost(inner, slot, family, Some(class), duration)
+                            }
+                        }
+                    }
+                }
+                if establish_session(inner, slot, session, family, generation) {
+                    record_race_finished(inner, slot, family, lanes.saturating_sub(1), duration);
+                    return RaceOutcome::Won;
+                }
+                return RaceOutcome::Stale;
+            }
+            Ok(CoordinatedLane {
+                family,
+                duration,
+                result: Err(class),
+                ..
+            }) => {
+                record_race_lost(inner, slot, family, Some(class), duration);
+            }
+            Err(_) => {}
+        }
+    }
+    RaceOutcome::Failed
 }
 
 struct LaneOutcome {
@@ -1806,6 +2390,11 @@ async fn run_peer(
     mut cancel: oneshot::Receiver<()>,
     generation: u64,
 ) {
+    let mut peer_race_tickets = slot
+        .peer_race_tickets
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     let mut attempt = 0u8;
     loop {
         attempt = attempt.saturating_add(1);
@@ -1816,6 +2405,32 @@ async fn run_peer(
         if families.plan.as_slice().is_empty() {
             set_failed(&slot, FailureClass::NoCandidates, generation);
             return;
+        }
+        if inner.config.race_families && slot.race_tickets.is_some() {
+            if let Some(peer_ticket_rx) = peer_race_tickets.as_mut() {
+                let race = run_coordinated_race(
+                    &inner,
+                    &slot,
+                    &strategy,
+                    attempt,
+                    generation,
+                    peer_ticket_rx,
+                );
+                let outcome = tokio::select! {
+                    _ = &mut cancel => {
+                        record_cancelled(&inner, &slot, generation);
+                        return;
+                    }
+                    outcome = race => outcome,
+                };
+                match outcome {
+                    RaceOutcome::Won | RaceOutcome::Stale => return,
+                    RaceOutcome::Failed => {
+                        set_failed(&slot, FailureClass::Timeout, generation);
+                        return;
+                    }
+                }
+            }
         }
         if inner.config.race_families
             && slot.mode == PeerMode::Dial

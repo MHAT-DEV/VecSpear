@@ -6,17 +6,20 @@ the namespaces only carry UDP probes and test traffic between the two peers.
 
 ## Honest status
 
-- **Not executed on this development host.** The host is Windows; `run.sh`
-  requires Linux network namespaces.
-- Round 14 added no scenarios: the multi-peer manager and adaptive strategy are
-  covered by portable Rust tests, and this matrix cannot exercise them without
-  a Linux host. Round 15 likewise added no scenarios: racing and shared-endpoint
-  evidence is portable or transport-level. The matrix remains **BLOCKED / NOT
-  EXECUTED**.
+- **Executed on Linux through WSL2** (Ubuntu 26.04, kernel 6.18.26.1) on
+  2026-12-23. The Windows host itself is not the test platform. Full results are
+  in `docs/linux-lab.md`.
+- In this WSL instance the root namespace loopback was broken; every VecSpear
+  test ran inside a fresh network namespace, where loopback works. Use
+  `run-in-netns.sh` for that.
+- The `two-peers` example connected through public IPv4, public IPv6, LAN,
+  restricted NAT, symmetric-NAT-like masquerade, nested (CGNAT-like) NAT, UDP
+  filtering, loss, reordering and high latency. `udp_block` failed with a typed
+  punch timeout as expected. Address renumbering and one second of temporary
+  filtering broke a long exchange; no recovery exists.
 - The portable half is `crates/vecspear-connectivity/tests/simulation_plan.rs`.
   It parses `scenarios.tsv` on every platform and checks the scenario schema,
-  bounds and required inventory. It proves the plan is well-formed, not that a
-  network behaves as described.
+  bounds and required inventory.
 - A local namespace topology is an approximation. `symmetric_nat` uses
   nftables `masquerade fully-random`; `restricted_nat` is a masquerading router
   with conntrack. Neither is carrier CGNAT, and no result from these scenarios
@@ -24,14 +27,22 @@ the namespaces only carry UDP probes and test traffic between the two peers.
 
 ## Requirements
 
-Linux with root (or `CAP_NET_ADMIN`), `ip` (iproute2), `nft` (nftables), `tc`
-and `awk`. The script installs nothing.
+Linux with root (or `CAP_NET_ADMIN`), `ip` (iproute2), `nft` (nftables), `tc`,
+`awk` and Bash 4.4+. The scripts install nothing. `wsl-probe.sh` checks the
+capabilities; `run-in-netns.sh` runs one command in a disposable namespace.
 
 ## Usage
 
 ```bash
+# Check this Linux environment.
+bash wsl-probe.sh
+
 # Build and tear down one topology.
 bash run.sh restricted_nat
+
+# Run a command in a disposable network namespace.
+CARGO_TARGET_DIR=/root/vs-target \
+  bash run-in-netns.sh 'cargo test --workspace --locked --offline'
 
 # Run a server in the server namespace and a client in the client namespace.
 bash run.sh lossy_path \
@@ -39,9 +50,11 @@ bash run.sh lossy_path \
   'cargo run -q -p vecspear-runtime --example path_migration'
 ```
 
-Commands receive `VS_SCENARIO`, `VS_SERVER_IP`, `VS_SERVER_IPV6`,
-`VS_CLIENT_IP` and `VS_CLIENT_IPV6` in their environment. The optional server
-command is started first and terminated when the client command exits.
+The scenario manifest has columns for family, NAT mode, loss, delay, jitter,
+reordering, a mid-run action and a description. Commands receive `VS_SCENARIO`,
+`VS_SERVER_IP`, `VS_SERVER_IPV6`, `VS_CLIENT_IP` and `VS_CLIENT_IPV6` in their
+environment. The optional server command is started first and terminated when
+the client command exits.
 
 ## Scenarios
 

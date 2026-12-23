@@ -3,8 +3,10 @@
 Status: Phase 1 prototype (loopback, same-host LAN address, IPv6 loopback).
 NAT traversal claims are **not** verified. Round 13 adds NAT behavior discovery
 and connectivity observability; Round 14 adds a bounded multi-peer manager,
-IPv6-first family planning and adaptive cadence. The Linux simulation plan is
-unexecuted on this host. Last updated: 2026-12-23.
+IPv6-first family planning and adaptive cadence; Round 15 adds family-lane
+racing; Round 16 adds coordinated bidirectional racing, pair scheduling and a
+WSL2 Linux namespace run. The Linux matrix is namespace simulation, not carrier
+NAT. Last updated: 2026-12-23.
 
 ## 1. Principles
 
@@ -317,6 +319,56 @@ Release measurement on this host with a dead IPv6 candidate and a live IPv4
 peer (5 samples): sequential p50 318.3 ms / p95 323.1 ms; racing p50 8.1 ms /
 p95 18.2 ms. This proves the loopback mechanism, not NAT traversal improvement.
 
+### Coordinated bidirectional racing (Round 16)
+
+`RaceTicket { lane, ticket }` carries a lane index. With
+`race_tickets`/`peer_race_tickets` configured on both sides and
+`race_families` enabled:
+
+1. Each side binds its planned family lanes and publishes lane-tagged tickets.
+2. Each side collects the peer's tickets and pairs by lane index, not arrival
+   order. A missing lane fails that lane only.
+3. Accept lanes call `accept` on the paired dial ticket; dial lanes call
+   `connect` on the paired accept ticket.
+4. The dial side is the arbiter. The first authenticated dial session sends
+   `VecSpear race selection v1` plus its lane byte, then is adopted.
+5. Accept lanes authenticate independently and read for that selection with a
+   bounded timeout. The selected session is adopted; the rest are closed.
+6. `establish_session` accepts only the current generation and a racing state.
+   A stale lane is closed and recorded.
+
+Replay boundary: a lane's ticket is consumed when that lane authenticates, not
+when the race adopts a winner. Concurrent begins are bounded by the replay
+cache's `max_in_flight` (default 4). A losing authenticated lane leaves its
+entry committed, which is conservative: the ticket cannot be reused. Exactly
+one session is adopted.
+
+### Bounded pair scheduling (Round 16)
+
+`vecspear_connectivity::schedule::PairScheduler` keeps at most 32 targets with a
+10-minute TTL and a 30-second failure cooldown. Successes promote a target,
+repeated recent failures demote it, and stale entries return to neutral.
+`NodeConfig::pair_scheduler` orders already validated targets; it can never add
+an address or bypass ticket checks. Snapshots expose only tracked/promoted/
+demoted counts.
+
+The model test shows the ordering effect. No network-time improvement is
+claimed: the punch still probes every target in a round, so ordering mainly
+changes send order.
+
+### Linux network lab (Round 16)
+
+The matrix was executed on Linux through WSL2 (Ubuntu 26.04, kernel 6.18.26.1)
+inside network namespaces, because this WSL instance's root-namespace loopback
+was broken. VecSpear sessions connected through public IPv4/IPv6, LAN,
+restricted NAT, symmetric-NAT-like masquerade, nested NAT, UDP filtering, loss,
+reordering and high latency. All-inbound UDP blocking failed with a typed punch
+timeout. Address renumbering and one second of temporary filtering broke a long
+exchange; there is no automatic recovery.
+
+This is Linux namespace simulation. It is not carrier CGNAT and not real-device
+field evidence. Details: `docs/linux-lab.md`.
+
 ### Shared UDP socket
 
 One Quinn endpoint can carry several direct connections on one UDP socket;
@@ -373,10 +425,14 @@ window, and probe bytes are a lower bound that excludes QUIC.
 | Connectivity observability | PASS | connectivity unit tests: bounded ring, percentiles, conditional stats, failure classes, CBOR round-trip, no address fields |
 | Multi-peer manager, shared identity | PASS (loopback) | runtime `manager` tests: four concurrent sessions, independent failure, cancellation, removal, reconnect, shutdown |
 | Candidate-pair racing | PASS (loopback mechanism) | runtime tests: racing beats sequential with dead IPv6; lanes bounded; race events; release bench p50 8.1 ms vs 318.3 ms |
+| Bidirectional racing | PASS (loopback; Linux netns) | manager tests: lane-tagged exchange, dial selection, accept adoption, one session, cancellation; replay counters bounded |
+| Adaptive pair scheduling | PASS (unit/model) | scheduler promotion/demotion/TTL/cooldown/order tests; real lane outcomes recorded; no network-time improvement claimed |
 | Shared UDP endpoint (QUIC layer) | PASS (transport only) | four authenticated connections on one endpoint per side; punching not included |
 | IPv6-first plan with IPv4 fallback | PASS (mechanism only) | strategy unit tests and manager tests: IPv6 success, IPv6 timeout then IPv4, IPv6 bind failure then IPv4, bounded exhaustion |
+| Address renumbering during a session | FAIL (typed, no recovery) | long exchange: `message_exchange`, connection lost after the address changed |
+| Temporary one-second UDP filtering | TIMEOUT (no recovery) | long exchange did not recover within the 120 s harness limit |
 | Adaptive cadence from NAT profile/metrics | PASS (unit/manager) | fresh profile changes applied interval and probe cap; metrics can flip family preference; no real-world benefit measured |
-| Linux network simulation matrix | NOT RUN | `scripts/net-sim/`; host is Windows. Only the portable manifest test runs. |
+| Linux network simulation matrix | PASS (subset, WSL2 netns) | public IPv4/IPv6, LAN, NAT modes, filtering, loss, reordering and latency; details in `docs/linux-lab.md` |
 | Socket rebind and path validation | PASS (mechanism only) | runtime `paths` tests: initiator rebind on loopback, ping/pong validation, typed failure; no interface change |
 | Same LAN, IPv4 (same host, LAN interface address) | PASS (limited) | probe run 2026-12-22: direct `192.168.187.1:<port>` session, 90 ms; one device |
 | Same LAN, IPv6 | NOT RUN | no confirmed IPv6 LAN address tested |
@@ -430,24 +486,25 @@ or gate reason, and the raw JSONL. Never pool roles or network classes.
 
 ## 9. Next steps
 
-1. Round 16 (Phase B remainder): per-ack pair adaptation and accept-side
-   coordination for racing, with the Punch V2/V3 wire format and completion
-   evidence unchanged.
-2. Redesign path migration for a possible shared endpoint before implementing
+1. Round 17 (Phase B/C): per-ack pair adaptation and a measured comparison
+   against static ordering, with Punch V2/V3 unchanged.
+2. Turn the recorded address-change and temporary-filter failures into an
+   explicit recovery path (path events, validated rebind or typed reconnect).
+3. Redesign path migration for a possible shared endpoint before implementing
    socket multiplexing; prove pinhole preservation on real NATs (ADR 0029).
-3. Execute the Linux simulation matrix on a Linux host and record every
-   scenario; the scripts exist but have not run here.
-4. Real-device LAN/NAT/CGNAT and Wi-Fi/mobile field testing remains blocked
+4. Extend the Linux matrix to multi-peer races, repeat trials and confidence
+   intervals; WSL2 namespace results are not carrier evidence.
+5. Real-device LAN/NAT/CGNAT and Wi-Fi/mobile field testing remains blocked
    without a second device and carrier network.
-5. Optional port mapping behind explicit consent; see ADR 0011 for the
+6. Optional port mapping behind explicit consent; see ADR 0011 for the
    NAT-PMP/PCP/UPnP evaluation and consent rules (Phase D).
-6. Multi-interface enumeration and multipath remain later phases (R7).
-7. Extend the punch to IPv6 link-local candidates if scope ids are added to
+7. Multi-interface enumeration and multipath remain later phases (R7).
+8. Extend the punch to IPv6 link-local candidates if scope ids are added to
    the ticket format.
 
-The Round 15 manager races bounded family lanes on one identity. Parallel QUIC
-attempts inside one endpoint and multipath remain future work
-(`docs/architecture.md` section 7).
+The Round 16 manager coordinates bidirectional lanes on one identity and closes
+all but one authenticated session. Parallel QUIC attempts inside one endpoint
+and multipath remain future work (`docs/architecture.md` section 7).
 
 ## 10. Reproducible test procedures
 

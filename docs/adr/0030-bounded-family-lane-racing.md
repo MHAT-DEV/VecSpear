@@ -1,6 +1,6 @@
 # ADR 0030: Bounded family-lane racing in the peer manager
 
-Status: accepted (Round 15)
+Status: accepted (Round 15; extended by ADR 0031 and ADR 0032)
 Date: 2026-12-23
 
 ## Context
