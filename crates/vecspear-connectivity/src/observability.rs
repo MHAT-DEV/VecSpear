@@ -138,6 +138,8 @@ pub enum FailureClass {
     NoCandidates,
     /// NAT or firewall policy prevented a path.
     NatRestriction,
+    /// A bounded local resource (queue, channel, permit) was exhausted.
+    Resource,
     /// A packet or frame was malformed.
     Malformed,
     /// The caller cancelled.
@@ -148,7 +150,7 @@ pub enum FailureClass {
 
 impl FailureClass {
     /// Every class, in index order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Timeout,
         Self::Unreachable,
         Self::Rejected,
@@ -156,6 +158,7 @@ impl FailureClass {
         Self::Revoked,
         Self::NoCandidates,
         Self::NatRestriction,
+        Self::Resource,
         Self::Malformed,
         Self::Cancelled,
         Self::Other,
@@ -171,6 +174,7 @@ impl FailureClass {
             Self::Revoked => "revoked",
             Self::NoCandidates => "no-candidates",
             Self::NatRestriction => "nat-restriction",
+            Self::Resource => "resource",
             Self::Malformed => "malformed",
             Self::Cancelled => "cancelled",
             Self::Other => "other",
@@ -360,23 +364,30 @@ pub struct LatencySummary {
     pub mean_us: u64,
 }
 
+/// Bounded latency sample window with nearest-rank summaries.
+///
+/// The window keeps at most its capacity of the newest samples. `summary`
+/// reports the total observation count separately, so a wrapped window is
+/// never mistaken for the full history.
 #[derive(Debug)]
-struct LatencyTracker {
+pub struct LatencyWindow {
     capacity: usize,
     samples: VecDeque<u32>,
     observations: u64,
 }
 
-impl LatencyTracker {
-    fn new(capacity: usize) -> Self {
+impl LatencyWindow {
+    /// Create a window. A zero capacity is treated as one.
+    pub fn new(capacity: usize) -> Self {
         Self {
-            capacity,
+            capacity: capacity.max(1),
             samples: VecDeque::new(),
             observations: 0,
         }
     }
 
-    fn record(&mut self, duration: Duration) {
+    /// Record one duration, evicting the oldest sample when full.
+    pub fn record(&mut self, duration: Duration) {
         let micros = duration.as_micros().min(u128::from(u32::MAX)) as u32;
         self.observations = self.observations.saturating_add(1);
         if self.samples.len() == self.capacity {
@@ -385,7 +396,8 @@ impl LatencyTracker {
         self.samples.push_back(micros);
     }
 
-    fn summary(&self) -> LatencySummary {
+    /// Summarize the retained window.
+    pub fn summary(&self) -> LatencySummary {
         let mut sorted: Vec<u32> = self.samples.iter().copied().collect();
         sorted.sort_unstable();
         let retained = sorted.len() as u32;
@@ -735,10 +747,10 @@ struct MetricsInner {
     recovery: RecoveryStats,
     probes: ProbeStats,
     failures: [u64; FailureClass::ALL.len()],
-    stun_duration: LatencyTracker,
-    punch_duration: LatencyTracker,
-    connection_duration: LatencyTracker,
-    recovery_duration: LatencyTracker,
+    stun_duration: LatencyWindow,
+    punch_duration: LatencyWindow,
+    connection_duration: LatencyWindow,
+    recovery_duration: LatencyWindow,
 }
 
 /// Thread-safe bounded connectivity recorder.
@@ -775,10 +787,10 @@ impl ConnectivityMetrics {
             recovery: RecoveryStats::default(),
             probes: ProbeStats::default(),
             failures: [0; FailureClass::ALL.len()],
-            stun_duration: LatencyTracker::new(config.latency_sample_capacity),
-            punch_duration: LatencyTracker::new(config.latency_sample_capacity),
-            connection_duration: LatencyTracker::new(config.latency_sample_capacity),
-            recovery_duration: LatencyTracker::new(config.latency_sample_capacity),
+            stun_duration: LatencyWindow::new(config.latency_sample_capacity),
+            punch_duration: LatencyWindow::new(config.latency_sample_capacity),
+            connection_duration: LatencyWindow::new(config.latency_sample_capacity),
+            recovery_duration: LatencyWindow::new(config.latency_sample_capacity),
         };
         Ok(Self {
             config,
@@ -888,10 +900,10 @@ impl ConnectivityMetrics {
         inner.recovery = RecoveryStats::default();
         inner.probes = ProbeStats::default();
         inner.failures = [0; FailureClass::ALL.len()];
-        inner.stun_duration = LatencyTracker::new(self.config.latency_sample_capacity);
-        inner.punch_duration = LatencyTracker::new(self.config.latency_sample_capacity);
-        inner.connection_duration = LatencyTracker::new(self.config.latency_sample_capacity);
-        inner.recovery_duration = LatencyTracker::new(self.config.latency_sample_capacity);
+        inner.stun_duration = LatencyWindow::new(self.config.latency_sample_capacity);
+        inner.punch_duration = LatencyWindow::new(self.config.latency_sample_capacity);
+        inner.connection_duration = LatencyWindow::new(self.config.latency_sample_capacity);
+        inner.recovery_duration = LatencyWindow::new(self.config.latency_sample_capacity);
     }
 
     fn started(&self) -> MutexGuard<'_, Instant> {

@@ -2,8 +2,9 @@
 //! Node runtime: binds a UDP socket, issues a pairing ticket, punches, and
 //! establishes one authenticated direct QUIC session.
 //!
-//! One node owns one socket and establishes one session in Phase 1. There is
-//! no relay path: if direct punching or QUIC fails, a typed error is returned.
+//! One node owns one socket and establishes one session. `PeerManager` bounds
+//! several such nodes under one shared identity. There is no relay path: if
+//! direct punching or QUIC fails, a typed error is returned.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
@@ -27,10 +28,24 @@ use vecspear_connectivity::ticket::{
     unix_now, ReplayError, Ticket, TicketError, TicketReplayCache, VerifiedTicket,
 };
 use vecspear_identity::lifecycle::SessionBinding;
-use vecspear_identity::{DeviceId, DeviceKey};
+use vecspear_identity::signer::DeviceSigner;
+use vecspear_identity::{DeviceId, DeviceKey, DevicePublicKey};
 use vecspear_protocol::{Frame, Message, Ping, Pong};
 use vecspear_transport::{
     PeerConnection, QuicTransport, SessionError, TransportConfig, TransportError,
+};
+
+pub mod manager;
+
+pub use manager::{
+    ManagerAggregateSnapshot, NatEvidenceSnapshot, PeerCountersSnapshot, PeerEvent,
+    PeerEventRecord, PeerManager, PeerManagerConfig, PeerManagerError, PeerManagerSnapshot,
+    PeerMode, PeerRegistration, PeerSnapshot, PeerState, StrategySnapshot, DEFAULT_ATTEMPT_TIMEOUT,
+    DEFAULT_COMMAND_CAPACITY, DEFAULT_COMMAND_TIMEOUT, DEFAULT_IPV6_ATTEMPT_TIMEOUT,
+    DEFAULT_MAX_CONCURRENT_ATTEMPTS, DEFAULT_MAX_PAYLOAD, DEFAULT_MAX_PEERS, DEFAULT_PEER_EVENTS,
+    DEFAULT_RETRY_BACKOFF, MAX_ATTEMPTS_PER_PEER, MAX_COMMAND_CAPACITY, MAX_COMMAND_TIMEOUT,
+    MAX_CONCURRENT_ATTEMPTS, MAX_PAYLOAD, MAX_PEERS, MAX_PEER_EVENTS, MAX_RETRY_BACKOFF,
+    MIN_PEER_EVENTS,
 };
 
 /// QUIC transport counters exposed by [`PeerSession::stats`].
@@ -87,8 +102,57 @@ pub use vecspear_connectivity::nat::{
     NatProfile, Observation,
 };
 
+/// Adaptive strategy types re-exported for runtime users.
+pub use vecspear_connectivity::strategy::{
+    AdaptiveStrategyConfig, FamilyPreference, FamilyReason, ProfileStatus, StrategyDecision,
+    StrategyReason,
+};
+
 /// Lifecycle state and close detail of a [`PeerSession`].
 pub use vecspear_transport::{CloseReason, ConnectionStatus};
+
+/// A shareable device identity for one or more nodes.
+///
+/// It wraps a [`DeviceSigner`] in an `Arc`, so a connection manager can build
+/// several nodes with the same identity without exporting or duplicating the
+/// private key. `Debug` shows only the public device id.
+#[derive(Clone)]
+pub struct NodeIdentity(Arc<dyn DeviceSigner>);
+
+impl NodeIdentity {
+    /// Share a software device key.
+    pub fn from_key(key: DeviceKey) -> Self {
+        Self(Arc::new(key))
+    }
+
+    /// Share an existing signer, for example a hardware-backed one.
+    pub fn from_signer(signer: Arc<dyn DeviceSigner>) -> Self {
+        Self(signer)
+    }
+
+    /// Public device id derived from the signer.
+    pub fn device_id(&self) -> DeviceId {
+        self.0.public_key().device_id()
+    }
+
+    /// Public device key derived from the signer.
+    pub fn public_key(&self) -> DevicePublicKey {
+        self.0.public_key()
+    }
+
+    /// The underlying signer.
+    pub fn signer(&self) -> &Arc<dyn DeviceSigner> {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for NodeIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("NodeIdentity")
+            .field(&self.device_id())
+            .finish()
+    }
+}
 
 /// Node configuration.
 #[derive(Debug)]
@@ -99,7 +163,7 @@ pub struct NodeConfig {
     /// Useful when binding a wildcard address on a multi-homed host.
     pub advertise_ip: Option<std::net::IpAddr>,
     /// Device identity.
-    pub identity: DeviceKey,
+    pub identity: NodeIdentity,
     /// STUN servers used to learn the observed mapping.
     pub stun_servers: Vec<SocketAddr>,
     /// Per-STUN-server timeout.
@@ -196,6 +260,15 @@ impl NodeConfig {
     /// assert!(config.stun_servers.is_empty());
     /// ```
     pub fn new(bind_addr: SocketAddr, identity: DeviceKey) -> Self {
+        Self::with_identity(bind_addr, NodeIdentity::from_key(identity))
+    }
+
+    /// Configuration that shares an already-wrapped identity.
+    ///
+    /// Several nodes or a [`PeerManager`] can use clones of the same
+    /// [`NodeIdentity`], so they all authenticate as one device without
+    /// duplicating key material.
+    pub fn with_identity(bind_addr: SocketAddr, identity: NodeIdentity) -> Self {
         Self {
             bind_addr,
             advertise_ip: None,
@@ -533,8 +606,8 @@ impl Node {
             rand::rng().fill_bytes(&mut nonce);
         }
         let now = unix_now();
-        let ticket = Ticket::issue(
-            &config.identity,
+        let ticket = Ticket::issue_with_signer(
+            config.identity.signer().as_ref(),
             valid,
             nonce,
             now,
@@ -788,7 +861,7 @@ impl Node {
                     socket,
                     targets,
                     cookie,
-                    &self.config.identity,
+                    self.config.identity.signer().as_ref(),
                     peer.public_key(),
                     &self.config.punch,
                 )
@@ -881,9 +954,9 @@ impl Node {
         let punch = self.punch_peer(&socket, &targets, cookie, &peer).await?;
 
         let std_socket = socket.into_std()?;
-        let transport = QuicTransport::new(
+        let transport = QuicTransport::new_with_signer(
             std_socket,
-            self.config.identity,
+            Arc::clone(self.config.identity.signer()),
             self.config.transport.clone(),
         )?
         .with_revocation(Arc::clone(&registry));
@@ -994,9 +1067,9 @@ impl Node {
         let punch = self.punch_peer(&socket, &targets, cookie, &peer).await?;
 
         let std_socket = socket.into_std()?;
-        let transport = QuicTransport::new(
+        let transport = QuicTransport::new_with_signer(
             std_socket,
-            self.config.identity,
+            Arc::clone(self.config.identity.signer()),
             self.config.transport.clone(),
         )?
         .with_revocation(Arc::clone(&registry));

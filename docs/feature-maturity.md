@@ -41,7 +41,10 @@ Maturity is never inferred from portability or from an API existing. A row is
 | Failure classification for metrics | Implemented | `NodeError::failure_class`, `FailureClass` | Coarse label; it carries no address and is not a probe. |
 | Revocation of peers and local identity | Implemented, tested | `RevocationRegistry`, `NodeConfig::revoked_peers`, `PeerSession::revocation_exhausted` | In-process only: closes matching live sessions on nodes sharing the registry. No remote notification. |
 | Identity generation binding | Implemented, tested | `NodeConfig::session_binding`, `identity_generation`, `identity_generation_source`, `PeerSession::check_binding`, `NodeError::StaleSession` | In-process check only; the runtime does not read the lifecycle directory, and a bump is observed on the next operation. Not a remote revocation. |
-| Multi-peer on one node | Not implemented | - | One `Node` owns one socket and establishes one session. Run one pair of nodes per session; see `multi_session_process`. |
+| Multi-peer on one node | Not implemented | - | One `Node` owns one socket and establishes one session. `PeerManager` bounds several peers on one identity by owning one node per concurrent attempt. |
+| Multi-peer connection manager | Implemented, tested (loopback) | `PeerManager`, `PeerManagerConfig`, `PeerRegistration`, `PeerState`, `PeerSnapshot`, `PeerManagerSnapshot` | Four concurrent sessions on one shared identity; per-peer failure isolation, cancellation, removal, reconnect, bounded shutdown. No real multi-device evidence. ADR 0027. |
+| IPv6-first family planning | Implemented, tested (loopback) | `plan_families`, `FamilyPreference`, `FamilySelection`; applied by `PeerManager` | At most two families, bounded IPv6 attempt then IPv4 fallback. No claim that IPv6 is always reachable. |
+| Adaptive punch cadence | Partial | `decide`, `AdaptiveStrategyConfig`, `StrategyDecision`, `StrategyEvidence` | Fresh NAT profile and bounded metrics change interval, probe cap and family order. No real-world benefit measured; per-pair adaptation remains. ADR 0028. |
 | Peer discovery in the runtime | Not implemented | - | `Node::connect` takes a `Ticket`. Discovery records exist in connectivity but are not consumed by the runtime; see `discovery_directory`. |
 
 ## 2. Crates and the data plane
@@ -62,6 +65,8 @@ Maturity is never inferred from portability or from an API existing. A row is
 | Identity rotation, backup, restore | Implemented, tested (local) | Journaled and recoverable; no remote notification. |
 | Peer discovery records and directory | Implemented, tested (connectivity) | Bounded records, TTL purge, manual-over-discovered priority. No mDNS socket, no DHT, no runtime wiring. |
 | Candidate pairs and check list | Implemented, tested (connectivity) | Bounded ICE-inspired ordering and state; relay candidates disabled by default and unusable even when allowed. No packets sent. |
+| Adaptive connectivity strategy | Implemented, tested (connectivity) | Pure bounded decision over fresh NAT profile, punch history and family availability. Defaults when evidence is weak; no reachability guarantee. |
+| Shared device identity | Implemented, tested (runtime) | `NodeIdentity` shares one `Arc<dyn DeviceSigner>`; no key clone or seed export. |
 | Group topology planning | Experimental | Bounded plans for fan-out, managed pool, tree and hierarchy; forwarding harness disabled by default and unauthenticated. Not wired to sessions. |
 | C ABI foundation | Experimental | `vecspear-ffi`: version, typed status, error text, opaque public device-id handle. No Kotlin/C#/Swift binding; no platform storage adapter. |
 | Group membership foundation | Implemented, partial | Identity-bound credentials, epochs, replay rejection; no encryption. |
@@ -72,6 +77,7 @@ Maturity is never inferred from portability or from an API existing. A row is
 | Hardware-backed signers | Blocked | No adapter and no hardware. |
 | FFI and language SDKs | Not started | Phase 5. |
 | Relay or forwarding | Out of scope | Deliberate product invariant. |
+| Project licensing | Implemented | MIT OR Apache-2.0 with `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE`; third-party dependencies keep their own licenses. |
 
 ## 3. Examples
 
@@ -92,6 +98,7 @@ and `connectivity_snapshot` examples; both were run.
 | `ticket_errors` | Typed ticket and candidate-policy failures. | Loopback only. |
 | `punch_wire` | V2, V3 and the mixed pair that times out. | Loopback only. |
 | `path_migration` | Initiator socket rebind, path validation, stable-id send and acknowledgement. | Loopback only; no Wi-Fi/mobile transition. |
+| `peer_manager` | Four concurrent sessions on one shared identity, per-peer sends and an aggregate snapshot. | Loopback only; no relay and no multi-device network. |
 | `nat_profile` (connectivity) | Local STUN responders, multiple server configuration, profile states, TTL cache, failure classification and a snapshot. | Loopback has no NAT; filtering is unsupported without a `CHANGE-REQUEST` server. |
 | `connectivity_snapshot` (connectivity) | Bounded event ring, windowed percentiles, conditional statistics, CBOR export. | Synthetic events; no network. |
 

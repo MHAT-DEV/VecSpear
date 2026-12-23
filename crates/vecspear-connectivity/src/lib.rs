@@ -8,6 +8,7 @@ pub mod nat;
 pub mod observability;
 pub mod pair;
 pub mod punch;
+pub mod strategy;
 pub mod stun;
 pub mod ticket;
 
@@ -37,10 +38,10 @@ pub use nat::{
 pub use observability::{
     AddressFamily, CandidateStats, ConnectionStats, ConnectivityEvent, ConnectivityMetrics,
     ConnectivitySnapshot, EventRecord, FailureClass, FailureCount, FamilyStats, LatencySummary,
-    NatDiscoveryClass, NatStats, ObservabilityConfig, ObservabilityError, ProbeStats, PunchStats,
-    RecoveryOutcome, RecoveryStats, StunStats, SuccessStats, TransportKind, DEFAULT_EVENT_CAPACITY,
-    DEFAULT_LATENCY_SAMPLES, MAX_EVENT_CAPACITY, MAX_LATENCY_SAMPLES, MIN_EVENT_CAPACITY,
-    MIN_LATENCY_SAMPLES,
+    LatencyWindow, NatDiscoveryClass, NatStats, ObservabilityConfig, ObservabilityError,
+    ProbeStats, PunchStats, RecoveryOutcome, RecoveryStats, StunStats, SuccessStats, TransportKind,
+    DEFAULT_EVENT_CAPACITY, DEFAULT_LATENCY_SAMPLES, MAX_EVENT_CAPACITY, MAX_LATENCY_SAMPLES,
+    MIN_EVENT_CAPACITY, MIN_LATENCY_SAMPLES,
 };
 pub use pair::{
     classify_io_error, same_address_family, CandidatePair, CheckList, CheckListDiagnostics,
@@ -49,6 +50,13 @@ pub use pair::{
     MAX_ATTEMPTS_PER_PAIR, MAX_IN_PROGRESS, MAX_PAIRS, MAX_PAIR_CANDIDATES,
 };
 pub use punch::{punch, punch_cookie, PunchConfig, PunchError, PunchResult, PunchWire};
+pub use strategy::{
+    decide, plan_families, profile_status, AdaptiveStrategyConfig, FamilyPlan, FamilyPreference,
+    FamilyReason, FamilySelection, ProfileStatus, StrategyDecision, StrategyEvidence,
+    StrategyReason, DEFAULT_MAX_PROBES, DEFAULT_MAX_PROFILE_AGE, DEFAULT_PUNCH_INTERVAL,
+    MAX_PROBES, MAX_PROFILE_AGE, MAX_PUNCH_INTERVAL, MIN_METRIC_ATTEMPTS, MIN_PROBES,
+    MIN_PUNCH_INTERVAL,
+};
 pub use stun::{
     classify_mapping, discover_mapped_address, discover_mapping_behavior, MappingBehavior,
     StunError,

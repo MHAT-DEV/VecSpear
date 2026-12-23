@@ -12,6 +12,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use vecspear_identity::signer::DeviceSigner;
 use vecspear_identity::{DeviceId, DeviceKey, DevicePublicKey, SignatureBytes};
 
 use crate::candidate::{Candidate, CandidatePolicy};
@@ -110,6 +111,22 @@ impl Ticket {
         ttl: Duration,
         policy: &CandidatePolicy,
     ) -> Result<Self, TicketError> {
+        Self::issue_with_signer(key, candidates, nonce, issued_at, ttl, policy)
+    }
+
+    /// Create and sign a ticket with any [`DeviceSigner`].
+    ///
+    /// This is the shared-identity form: several nodes or a connection manager
+    /// can sign tickets with one in-process or hardware-backed signer. The
+    /// nonce rules of [`Ticket::issue`] are unchanged.
+    pub fn issue_with_signer(
+        signer: &dyn DeviceSigner,
+        candidates: Vec<Candidate>,
+        nonce: [u8; 16],
+        issued_at: u64,
+        ttl: Duration,
+        policy: &CandidatePolicy,
+    ) -> Result<Self, TicketError> {
         policy.validate()?;
         if ttl.is_zero() || ttl > MAX_TICKET_TTL {
             return Err(TicketError::BadTtl(ttl));
@@ -137,13 +154,13 @@ impl Ticket {
             .ok_or(TicketError::TimeOverflow)?;
         let body = TicketBody {
             version: TICKET_VERSION,
-            device_public_key: key.public_key(),
+            device_public_key: signer.public_key(),
             nonce,
             issued_at,
             expires_at,
             candidates,
         };
-        let signature = key.sign(&signing_input(&body)?);
+        let signature = signer.sign(&signing_input(&body)?)?;
         Ok(Self { body, signature })
     }
 
@@ -272,6 +289,9 @@ pub enum TicketError {
     /// Signature verification failed.
     #[error(transparent)]
     Identity(#[from] vecspear_identity::IdParseError),
+    /// The device signer could not sign the ticket.
+    #[error(transparent)]
+    Signer(#[from] vecspear_identity::signer::SignerError),
     /// Ticket has no candidates.
     #[error("ticket has no candidates")]
     NoCandidates,

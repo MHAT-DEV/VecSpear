@@ -2,8 +2,9 @@
 
 Status: Phase 1 prototype (loopback, same-host LAN address, IPv6 loopback).
 NAT traversal claims are **not** verified. Round 13 adds NAT behavior discovery
-and connectivity observability; the Linux simulation plan is unexecuted on this
-host. Last updated: 2026-12-23.
+and connectivity observability; Round 14 adds a bounded multi-peer manager,
+IPv6-first family planning and adaptive cadence. The Linux simulation plan is
+unexecuted on this host. Last updated: 2026-12-23.
 
 ## 1. Principles
 
@@ -240,14 +241,64 @@ fallback.
 This is coordinate-and-connect, not relay. No third party carries application
 payload; STUN servers and punch counterparts see address metadata only.
 
-## 5. QUIC handoff
+## 5. Multi-peer manager, IPv6-first planning and adaptive cadence (Round 14)
+
+`vecspear_runtime::PeerManager` owns one shared `NodeIdentity` and a bounded
+registry of peers. Each peer has at most one connection task and one session
+actor. Retries loop inside the bounded task; they never spawn a task per retry.
+
+- Limits: at most 32 registered peers, 8 concurrent network attempts, 5 attempt
+  rounds per peer, 30 s attempt timeout, 5 s retry backoff, 32 queued commands
+  per peer and 1 MiB payload. Defaults are lower (8 peers, 4 attempts, 5 s).
+- Lifecycle: `Registered`, `Connecting`, `Connected`, `Reconnecting`, `Failed`,
+  `Cancelled`, `Closed`, `Removed`.
+- Each attempt creates one `Node` and one UDP socket. A bounded ticket channel
+  lets the application deliver the attempt's local ticket out of band.
+- A failure, timeout or cancellation is per peer. The attempt permit and the
+  socket are dropped; other peers keep running.
+- The session actor serializes `&mut PeerSession` access over a bounded
+  `mpsc` channel. No mutex is held across an await.
+
+### IPv6-first family plan
+
+`strategy::plan_families` returns at most two families:
+
+- only IPv6 candidates -> IPv6;
+- only IPv4 candidates -> IPv4;
+- both -> IPv6 first with IPv4 fallback by default;
+- an observed IPv6 failure history (at least four attempts, zero successes,
+  and IPv4 successes) can put IPv4 first.
+
+The IPv6 attempt uses a shorter bounded timeout (`ipv6_attempt_timeout`,
+default 1.5 s) before IPv4. A failed IPv6 bind, punch or connection does not
+prevent the IPv4 attempt. IPv6 is not claimed to be always superior or
+reachable, and there is no relay fallback.
+
+### Adaptive cadence and ordering
+
+`strategy::decide` is a pure function over a NAT profile with its age, punch
+history and candidate families:
+
+| Evidence | Effect |
+| --- | --- |
+| Absent, stale, inconclusive, unsupported or failed profile | Round 12 defaults: 100 ms interval, 50 probes |
+| Fresh permissive profile (endpoint-independent mapping or filtering) | interval at the floor (25 ms) |
+| Fresh restrictive profile (address-and-port-dependent mapping or filtering) | interval at the ceiling (500 ms), probes at the floor (5) |
+| Low punch success (< 250/1000 after 4 attempts) | interval +50 ms, probes -5, clamped |
+| High punch success (>= 750/1000 after 4 attempts) | interval -25 ms, clamped |
+
+A profile never authorizes a peer, bypasses ticket or QUIC authentication, or
+admits a candidate. It only changes timing and family order. Defaults apply
+when evidence is weak or contradictory.
+
+## 6. QUIC handoff
 
 `QuicTransport::new(std::net::UdpSocket, ...)` uses `quinn::Endpoint::new`, which
 accepts a pre-bound standard UDP socket. The same socket is used for STUN,
 punching and QUIC. If the punch succeeds but QUIC fails, the error is returned;
 no other path is attempted.
 
-## 6. Diagnostics and failure modes
+## 7. Diagnostics and failure modes
 
 | Situation | Result |
 | --- | --- |
@@ -277,7 +328,7 @@ packet/byte counters. Events hold no address or payload; snapshots are
 local-only and can be encoded as CBOR. Percentiles describe the retained sample
 window, and probe bytes are a lower bound that excludes QUIC.
 
-## 7. Test matrix status
+## 8. Test matrix status
 
 | Network class | Status | Evidence |
 | --- | --- | --- |
@@ -285,6 +336,9 @@ window, and probe bytes are a lower bound that excludes QUIC.
 | Same host loopback IPv6 (`::1`) | PASS | runtime test, platform_udp when available, manual two-process run |
 | NAT behavior discovery (mock STUN, loopback) | PASS (mechanism only) | `tests/nat.rs`: mapping, filtering, unsupported, inconclusive, timeout, malformed, wrong source, retries, rate limit, cache, cancellation, IPv6 |
 | Connectivity observability | PASS | connectivity unit tests: bounded ring, percentiles, conditional stats, failure classes, CBOR round-trip, no address fields |
+| Multi-peer manager, shared identity | PASS (loopback) | runtime `manager` tests: four concurrent sessions, independent failure, cancellation, removal, reconnect, shutdown |
+| IPv6-first plan with IPv4 fallback | PASS (mechanism only) | strategy unit tests and manager tests: IPv6 success, IPv6 timeout then IPv4, IPv6 bind failure then IPv4, bounded exhaustion |
+| Adaptive cadence from NAT profile/metrics | PASS (unit/manager) | fresh profile changes applied interval and probe cap; metrics can flip family preference; no real-world benefit measured |
 | Linux network simulation matrix | NOT RUN | `scripts/net-sim/`; host is Windows. Only the portable manifest test runs. |
 | Socket rebind and path validation | PASS (mechanism only) | runtime `paths` tests: initiator rebind on loopback, ping/pong validation, typed failure; no interface change |
 | Same LAN, IPv4 (same host, LAN interface address) | PASS (limited) | probe run 2026-12-22: direct `192.168.187.1:<port>` session, 90 ms; one device |
@@ -298,14 +352,14 @@ window, and probe bytes are a lower bound that excludes QUIC.
 | Firewall-denied inbound | NOT RUN | not reproducible here |
 | Wi-Fi <-> mobile change | NOT RUN | single machine |
 | Sleep/wake/restart/disconnect | NOT RUN | Phase 6 impairment work |
-| Multiple peers | NOT RUN | Phase 3 |
+| Multiple peers | PASS (loopback manager) / NOT RUN (multi-device) | four concurrent sessions under one identity in runtime `manager` tests |
 
 Do not read this as a success rate: no NAT traversal was measured at all. The
 loopback/LAN results only prove the QUIC + auth + framing path and the punch
 state machine on a local network. Packet loss and delay were exercised only
 through loopback UDP relays; they are not a network class.
 
-### 7.1 Planned field-testing matrix
+### 8.1 Planned field-testing matrix
 
 "Expected" is a hypothesis, not a claim. A typed failure is a valid result.
 The per-attempt JSONL record is defined in `docs/testing.md` section 4 and
@@ -337,31 +391,30 @@ Each cell records: network class, role, device/OS, IP family, NAT/firewall
 classification tool and result, attempts, successes, failure kinds, P50/P95/P99
 or gate reason, and the raw JSONL. Never pool roles or network classes.
 
-## 8. Next steps
+## 9. Next steps
 
-1. Round 14 (Phase B): a bounded multi-peer connection manager on one device
-   identity, so one node can own several sessions (R2).
-2. IPv6-first candidate selection with a recorded IPv4 fallback inside the
-   same bounded attempt (R3).
-3. Let the NAT profile influence pair ordering and punch cadence without
-   changing the Punch V2/V3 wire format or completion handshake (R4).
-4. Execute the Linux simulation matrix on a Linux host and record every
+1. Round 15 (Phase B remainder): race and order several candidate pairs inside
+   one attempt (R2/R4), with the Punch V2/V3 wire format and completion evidence
+   unchanged.
+2. Feed observed per-pair acknowledgements back into the bounded strategy
+   instead of only family-level history.
+3. Execute the Linux simulation matrix on a Linux host and record every
    scenario; the scripts exist but have not run here.
-5. Real-device LAN/NAT/CGNAT and Wi-Fi/mobile field testing remains blocked
+4. Real-device LAN/NAT/CGNAT and Wi-Fi/mobile field testing remains blocked
    without a second device and carrier network.
-6. Optional port mapping behind explicit consent; see ADR 0011 for the
+5. Optional port mapping behind explicit consent; see ADR 0011 for the
    NAT-PMP/PCP/UPnP evaluation and consent rules (Phase D).
+6. Multi-interface enumeration and multipath remain later phases (R7).
 7. Extend the punch to IPv6 link-local candidates if scope ids are added to
    the ticket format.
 
-Candidate probing already races all peer candidates per round with
-first-winner cancellation; no separate racing layer is planned. Parallel QUIC
-attempts and connection migration after a punch winner remain future work
+The Round 14 manager already bounds several peers and attempts on one identity.
+Parallel QUIC attempts per candidate and multipath remain future work
 (`docs/architecture.md` section 7).
 
-## 9. Reproducible test procedures
+## 10. Reproducible test procedures
 
-The field procedures in 9.1-9.3 need two physical devices. No two-device run
+The field procedures in 10.1-10.3 need two physical devices. No two-device run
 has been executed in this environment; section 7 states which classes are
 verified. A same-host run can rehearse every command and the report pipeline,
 but it is never NAT evidence (ADR 0013).
@@ -371,7 +424,7 @@ metadata and expectations; they never relax the core. Aggregate one network
 class and device pair at a time (9.4), fill the report template (9.5), and state
 what was not measured (9.6).
 
-### 9.0 Prerequisites and common capture
+### 10.0 Prerequisites and common capture
 
 #### Build and revision
 
@@ -568,7 +621,7 @@ failures starts a new sample; do not tune deadlines mid-sample.
 - Round-4 procedure summary, operator checklist and not-measured list:
   `docs/proposals/field-validation-round4.md`.
 
-### 9.1 Two-device LAN
+### 10.1 Two-device LAN
 
 Both devices are on the same link and no NAT sits between them. Use a wired
 link or a Wi-Fi AP with client isolation off; isolation drops peer traffic and
@@ -658,7 +711,7 @@ Explicitly NOT measured: IPv4 (9.1.1), link-local IPv6, NAT64/464XLAT, any NAT
 traversal, packet loss and jitter, firewall-denied behavior, throughput,
 multi-peer, sleep/wake or migration.
 
-### 9.2 Home NAT (two independent NATs)
+### 10.2 Home NAT (two independent NATs)
 
 Each device is behind its own router on a different network. If both devices
 share a LAN path, the run is not an independent-NAT test: record it and do not
@@ -721,7 +774,7 @@ filtering behavior unless the external tool measured it, packet loss and
 jitter, IPv6 if only IPv4 ran, CGNAT if it is not in the path, port mapping
 (not used), relay, throughput, multi-peer, sleep/wake or migration.
 
-### 9.3 Mobile CGNAT
+### 10.3 Mobile CGNAT
 
 One device is on mobile data or a phone hotspot; the other is on Wi-Fi (or both
 are mobile, explicitly labeled a CGNAT pair). Mobile data and a phone hotspot
@@ -762,7 +815,7 @@ carrier hides it, IPv6 when only IPv4 ran (and the reverse), radio behavior,
 packet loss and jitter, throughput, battery/doze behavior beyond the note,
 relay, multi-peer, sleep/wake or migration.
 
-### 9.4 Aggregating collected JSONL
+### 10.4 Aggregating collected JSONL
 
 Use the `aggregate` binary. It groups attempts by `(network_class, role)` so
 listen and dial are never pooled, and it gates percentiles: P50 needs 5
@@ -805,7 +858,7 @@ result. The interval is the Wilson score interval with `z = 1.96`; the formula
 and reference values are validated in
 `docs/proposals/field-validation-round3.md` section 4.
 
-### 9.5 Required record per network class
+### 10.5 Required record per network class
 
 - Date, device models/OS, address family, network class, router/carrier,
   firewall profile, and how the source revision was identified (not a git
@@ -831,7 +884,7 @@ and reference values are validated in
   off) and notes on anything anomalous (STUN failures, firewall prompts, clock
   skew, doze).
 
-### 9.6 Not measured by a field run (state explicitly)
+### 10.6 Not measured by a field run (state explicitly)
 
 Every report ends with an explicit list. At minimum, unless the run actually
 measured them:

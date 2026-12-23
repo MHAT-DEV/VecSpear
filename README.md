@@ -100,6 +100,10 @@ integrity.
 | Reconnect with capped backoff | IMPLEMENTED, TESTED | `ReconnectPolicy`, `retry_with_backoff`, `connect_with_retry`; retryable errors only, no relay fallback |
 | Candidate-pair ordering | IMPLEMENTED, TESTED | Bounded ICE-inspired check list; heuristic only; relay disabled |
 | Network path state + validated migration | EXPERIMENTAL | Initiator-only QUIC rebind validated by a peer frame; loopback tests; no Wi-Fi/mobile evidence |
+| Multi-peer connection manager | IMPLEMENTED, TESTED (loopback) | `PeerManager`: bounded peers, attempts and commands on one shared `NodeIdentity`; per-peer failure isolation and snapshots |
+| IPv6-first family planning | IMPLEMENTED, TESTED (loopback) | Bounded IPv6 attempt then IPv4 fallback; no claim that IPv6 is always reachable |
+| Adaptive punch cadence | PARTIAL | Fresh NAT profile and bounded metrics change interval, probe cap and family order; no field benefit measured |
+| Shared device identity | IMPLEMENTED, TESTED | `NodeIdentity` shares one signer without cloning or exporting the key |
 | Stable-id resume + bounded dedup | EXPERIMENTAL | `Outbox`, `InboundDedup`; at-least-once, never exactly-once |
 | Group topology planning | EXPERIMENTAL | Bounded fan-out/pool/tree/hierarchy plans; forwarding unauthenticated and not wired |
 | C ABI foundation | EXPERIMENTAL | `vecspear-ffi`; no Kotlin/C#/Swift SDK and no platform storage adapter |
@@ -164,6 +168,7 @@ cargo run -p vecspear-runtime --example discovery_directory
 cargo run -p vecspear-runtime --example ticket_errors
 cargo run -p vecspear-runtime --example punch_wire
 cargo run -p vecspear-runtime --example path_migration
+cargo run -p vecspear-runtime --example peer_manager
 cargo run -p vecspear-connectivity --example nat_profile
 cargo run -p vecspear-connectivity --example connectivity_snapshot
 cargo run -p vecspear-group --example topology_plan
@@ -219,8 +224,9 @@ Details: `docs/security-model.md`, `docs/architecture.md`, ADRs under
 - **Phase A (Round 13)** adaptive connectivity foundation: NAT behavior
   discovery, bounded observability and a Linux simulation plan are implemented;
   the simulation matrix is not executed on this host.
-- **Phase B** direct connectivity intelligence (multi-candidate engine,
-  IPv6-first selection, adaptive punching): partial.
+- **Phase B** direct connectivity intelligence: the bounded multi-peer
+  manager, IPv6-first family plan and adaptive cadence are implemented and
+  loopback-tested (R2-R4); per-pair racing and real-network evidence remain.
 - **Phase C** network mobility: partial (manual validated migration and resume).
 - **Phase D** router assistance (PCP/NAT-PMP/UPnP): planned, disabled by
   default.
@@ -251,9 +257,14 @@ relevant ADR when a decision changes.
 
 ## License
 
-**Licensing is pending owner approval.** No license has been selected and no
-`LICENSE` file exists. Do not assume permission to use or redistribute this
-code until a license is added.
+VecSpear is dual-licensed under **MIT OR Apache-2.0**. You may choose either
+license. The full texts are in [`LICENSE-MIT`](LICENSE-MIT) and
+[`LICENSE-APACHE`](LICENSE-APACHE); attribution details are in
+[`NOTICE`](NOTICE).
+
+Third-party dependencies keep their own licenses. They are not covered by the
+project's dual license; see
+[`docs/release/dependency-licenses.md`](docs/release/dependency-licenses.md).
 
 ## Repository
 

@@ -1,0 +1,9 @@
+VecSpear
+Copyright 2026 MHAT-DEV and VecSpear contributors
+
+This product is dual-licensed under MIT OR Apache-2.0; you may choose either
+license. See LICENSE-MIT and LICENSE-APACHE.
+
+Third-party dependencies are licensed separately and are not covered by the
+project's dual license. Their notices remain in their own packages and are
+inventoried in docs/release/dependency-licenses.md.

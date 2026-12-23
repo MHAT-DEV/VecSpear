@@ -50,6 +50,10 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
+      - name: License declarations
+        shell: pwsh
+        run: ./scripts/check-licenses.ps1
+
       # --all-targets compiles tests, benches and the two-peers example too.
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

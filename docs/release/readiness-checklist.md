@@ -5,6 +5,12 @@ Phase: 1 (two-peer direct connectivity PoC)
 Status: **not release ready.** There is no license, no Git history and no
 real-device LAN/NAT/CGNAT evidence yet.
 
+> Round 14 update (2026-12-23): the license is now **MIT OR Apache-2.0**
+> (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`), and the repository has git
+> history with a GitHub remote. Real-device LAN/NAT/CGNAT evidence is still
+> missing, so this checklist is not release ready. The Round 10 gate counts
+> below are retained as history; current counts are in `docs/testing.md`.
+
 This is the durable summary. The point-in-time reviews are
 `docs/proposals/release-readiness.md` (round 1) and
 `docs/proposals/release-readiness-round2.md` (round 2); dependency licenses are

@@ -1,7 +1,7 @@
 # VecSpear Security Model
 
 Status: Phase 1 prototype. Not audited. Not production-ready.
-Last updated: 2026-12-23 (Round 13).
+Last updated: 2026-12-23 (Round 14).
 
 ## 1. Assets
 
@@ -65,6 +65,10 @@ Last updated: 2026-12-23 (Round 13).
 | T22 | Spoofed or malformed STUN responses during NAT discovery | fresh 96-bit transaction id, source-address check, strict length/attribute parsing, bounded attempts/timeouts, no profile-based authorization | implemented; unauthenticated STUN cannot prove a mapping, and `MESSAGE-INTEGRITY` is never verified |
 | T23 | Telemetry leaks addresses, payload or keys | events carry labels and counters only; no address, payload or key field exists; bounded ring and samples; no sender or automatic export | implemented by construction, tested |
 | T24 | Amplification or abuse through discovery | client-only, one small request per attempt, bounded server list, tests, retries and rate; no discovery server is operated | implemented |
+| T25 | One peer exhausts or blocks the multi-peer manager | per-peer bounded task and actor, bounded command queue, peer and attempt semaphores, per-attempt timeouts, independent failure states, bounded shutdown | implemented; loopback tested, no real-network evidence |
+| T26 | A stale or wrong NAT profile steers punch cadence badly | profile age bound, only fresh measured behavior is used, defaults on weak evidence, interval/probe clamps, no authorization or candidate bypass | partial; no real-world benefit evidence |
+| T27 | Shared identity conflates two peers or duplicates a key | one `Arc<dyn DeviceSigner>`, peer device id verified from the ticket and the QUIC handshake, per-peer sessions | implemented, tested |
+| T28 | Local ticket signaling leaks or grows unbounded | caller-owned bounded channel, one ticket per attempt, no payload, tickets are already bearer documents | partial; the application owns the out-of-band channel |
 
 ## 4. Assumptions
 
@@ -269,6 +273,12 @@ The six parallel agents added:
     payload, but they are only as complete as the events recorded, and
     percentiles describe the retained sample window. External reporting does
     not exist and would need a separate consent and privacy design.
+18. **The multi-peer manager is loopback-tested only.** Four sessions under one
+    identity work on one host. Interface changes, multiple real peers and
+    NAT behavior are not tested.
+19. **Adaptive cadence has no field evidence.** The strategy changes bounded
+    timing and family order; it is not proven to improve traversal and may
+    order the wrong family on a network the profile misdescribes.
 
 ## 6. Key handling rules
 

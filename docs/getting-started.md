@@ -58,6 +58,7 @@ loopback-only; pairing is bounded by the punch and transport timeouts, and
 | `ticket_errors` | Typed ticket and policy failures. |
 | `punch_wire` | Punch V2 vs V3 and the mixed pair with no fallback. |
 | `path_migration` | Initiator socket rebind, validated path, stable-id send and acknowledgement. |
+| `peer_manager` | Four concurrent peer sessions on one shared device identity, per-peer state and an aggregate snapshot. |
 
 ```powershell
 cargo run -p vecspear-runtime --example loopback_direct
@@ -70,6 +71,7 @@ cargo run -p vecspear-runtime --example discovery_directory
 cargo run -p vecspear-runtime --example ticket_errors
 cargo run -p vecspear-runtime --example punch_wire
 cargo run -p vecspear-runtime --example path_migration
+cargo run -p vecspear-runtime --example peer_manager
 ```
 
 Connectivity-only examples (no runtime node):
@@ -203,8 +205,9 @@ boundary.
 ## Runtime limits you will meet
 
 - **One session per node.** `connect`/`accept` consume the `Node` and its
-  socket. For several peers, bind one pair of nodes per session
-  (`multi_session_process`).
+  socket. `PeerManager` bounds several peers on one identity by owning one node
+  per concurrent attempt; it is not a single-socket multiplexer
+  (`multi_session_process`, `peer_manager`).
 - **No peer discovery in the runtime.** The connectivity crate has discovery
   records and a directory, but `Node::connect` takes a `Ticket`. Exchange it
   out of band (`discovery_directory`).
@@ -226,6 +229,8 @@ boundary.
 - `docs/guides/troubleshooting.md` - failure kinds and punch counters.
 - `docs/adr/` - the decisions behind the design.
 - `docs/platform-support.md` - what is implemented, tested or blocked where.
+- `CONTRIBUTING.md` and `docs/release/license-decision.md` - contribution and
+  dual-license policy.
 
 ## Common typed errors
 

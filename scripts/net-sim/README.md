@@ -8,6 +8,9 @@ the namespaces only carry UDP probes and test traffic between the two peers.
 
 - **Not executed on this development host.** The host is Windows; `run.sh`
   requires Linux network namespaces.
+- Round 14 added no scenarios: the multi-peer manager and adaptive strategy are
+  covered by portable Rust tests, and this matrix cannot exercise them without
+  a Linux host. The matrix remains **BLOCKED / NOT EXECUTED**.
 - The portable half is `crates/vecspear-connectivity/tests/simulation_plan.rs`.
   It parses `scenarios.tsv` on every platform and checks the scenario schema,
   bounds and required inventory. It proves the plan is well-formed, not that a

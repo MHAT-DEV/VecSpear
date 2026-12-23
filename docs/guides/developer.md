@@ -24,6 +24,7 @@ cargo build --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
+pwsh -NoProfile -File scripts/check-licenses.ps1
 ```
 
 Focused runs while developing one area:
@@ -33,6 +34,7 @@ cargo test -p vecspear-protocol
 cargo test -p vecspear-transport
 cargo test -p vecspear-runtime
 cargo test -p vecspear-runtime --test lifecycle -- --nocapture
+cargo test -p vecspear-runtime --test manager -- --nocapture
 cargo test --doc -p vecspear-runtime -p vecspear-transport
 ```
 
@@ -63,7 +65,7 @@ cargo run -p vecspear-example-two-peers -- --role dial --dir $dir
 | `vecspear-connectivity` | Candidates, signed tickets, STUN, UDP hole punching (V2/V3), replay policy. |
 | `vecspear-transport` | Direct QUIC endpoint, admission bounds, authenticated peer sessions. |
 | `vecspear-group` | Group/member identity binding, epoch state, replay rejection, topology planning; OpenMLS not integrated. |
-| `vecspear-runtime` | `Node` and `PeerSession`: bind, punch, connect/accept, messaging, path migration and resume helpers. |
+| `vecspear-runtime` | `Node`, `PeerSession` and `PeerManager`: bind, punch, connect/accept, messaging, bounded multi-peer management, path migration and resume helpers. |
 | `vecspear-mailbox` | Optional opaque-ciphertext mailbox storage; never a live relay. |
 | `vecspear-ffi` | C ABI foundation for future language SDKs. |
 | `examples/two-peers` | Two-process demo, JSONL probe output and aggregator. |
@@ -102,12 +104,16 @@ Node::bind            UDP socket, host/STUN candidates, signed ticket
 Node::connect/accept  verify ticket, optional replay begin, punch, hand the
                       same socket to QUIC, authenticate, PeerSession
 PeerSession           framed bidirectional messaging over one QUIC stream
+PeerManager           bounded registry of peers, one node per concurrent
+                      attempt, one session actor per connected peer
 ```
 
 Every stage also feeds the optional bounded `ConnectivityMetrics` recorder;
 `Node::connectivity_snapshot` and `PeerSession::connectivity_snapshot` return
 it. NAT behavior discovery is a separate opt-in probe (`Node::discover_nat_profile`
-or `NatDiscoverer`) that never touches the punch socket.
+or `NatDiscoverer`) that never touches the punch socket. `PeerManager` shares
+one `NodeIdentity` across its attempts and applies the bounded adaptive strategy
+(ADR 0027, ADR 0028).
 
 The detailed data flow is in `docs/architecture.md` section 3. The wire
 formats are in `docs/protocol.md`.
@@ -198,6 +204,19 @@ non-secret hash-derived identifier that is safe to log; it is not a key.
 
 Never log payload bytes, message contents, private keys, seeds or raw exporter
 material.
+
+**The peer manager is bounded and per-peer.** `PeerManager` owns one
+`NodeIdentity` and a bounded registry. Each peer has one connection task and,
+once connected, one session actor. Snapshots (`PeerManager::snapshot`,
+`PeerManager::peer_snapshot`) carry labels, counters, failure classes and
+bounded event rings, never addresses, payloads or keys. A NAT profile only
+changes family order and punch timing; it never authorizes a peer. See ADR 0027
+and ADR 0028.
+
+**Licensing is checked, not assumed.** Project code is MIT OR Apache-2.0.
+`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and every member manifest are checked by
+`scripts/check-licenses.ps1` and `crates/vecspear-core/tests/licensing.rs`.
+Third-party dependencies keep their own licenses.
 
 ## 8. Testing
 

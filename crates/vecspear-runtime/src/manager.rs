@@ -1,0 +1,1746 @@
+//! Bounded multi-peer connection manager.
+//!
+//! One [`PeerManager`] owns one shared [`NodeIdentity`] and a bounded set of
+//! peers. Each peer gets at most one connection task and at most one session
+//! actor, and each network attempt owns its own UDP socket through a fresh
+//! [`Node`]. No identity is duplicated: every node signs through clones of the
+//! same `Arc<dyn DeviceSigner>`.
+//!
+//! The manager is deliberately not a relay. It establishes direct sessions,
+//! hands them to a per-peer actor, and never forwards application payload
+//! between peers.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use vecspear_connectivity::candidate::CandidatePolicy;
+use vecspear_connectivity::nat::{Confidence, NatFiltering, NatMapping, NatProfile};
+use vecspear_connectivity::observability::{
+    AddressFamily, ConnectivityMetrics, ConnectivitySnapshot, FailureClass, LatencySummary,
+    LatencyWindow, ObservabilityConfig,
+};
+use vecspear_connectivity::punch::{PunchConfig, PunchWire};
+use vecspear_connectivity::strategy::{
+    decide, plan_families, profile_status, AdaptiveStrategyConfig, FamilyPreference, FamilyReason,
+    ProfileStatus, StrategyDecision, StrategyEvidence, StrategyReason,
+};
+use vecspear_connectivity::ticket::{unix_now, Ticket, VerifiedTicket};
+use vecspear_identity::DeviceId;
+use vecspear_protocol::{Frame, Message};
+use vecspear_transport::TransportConfig;
+
+use crate::{MessageId, Node, NodeConfig, NodeError, NodeIdentity, PeerSession};
+
+/// Default maximum number of registered peers.
+pub const DEFAULT_MAX_PEERS: usize = 8;
+/// Hard maximum number of registered peers.
+pub const MAX_PEERS: usize = 32;
+/// Default concurrent network attempts.
+pub const DEFAULT_MAX_CONCURRENT_ATTEMPTS: usize = 4;
+/// Hard maximum concurrent network attempts.
+pub const MAX_CONCURRENT_ATTEMPTS: usize = 8;
+/// Default attempts per peer before a typed failure.
+pub const DEFAULT_MAX_ATTEMPTS_PER_PEER: u8 = 3;
+/// Hard maximum attempts per peer.
+pub const MAX_ATTEMPTS_PER_PEER: u8 = 5;
+/// Default timeout for one IPv4/IPv6 attempt.
+pub const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum timeout for one attempt.
+pub const MAX_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default shorter timeout for the IPv6 attempt before IPv4 fallback.
+pub const DEFAULT_IPV6_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Default delay between attempt rounds.
+pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+/// Maximum delay between attempt rounds.
+pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+/// Default timeout for one manager command.
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum timeout for one manager command.
+pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default command channel capacity.
+pub const DEFAULT_COMMAND_CAPACITY: usize = 8;
+/// Maximum command channel capacity.
+pub const MAX_COMMAND_CAPACITY: usize = 32;
+/// Default maximum application payload accepted by the manager.
+pub const DEFAULT_MAX_PAYLOAD: usize = 64 * 1024;
+/// Hard maximum application payload accepted by the manager.
+pub const MAX_PAYLOAD: usize = 1024 * 1024;
+/// Default retained events per peer.
+pub const DEFAULT_PEER_EVENTS: usize = 32;
+/// Smallest retained events per peer.
+pub const MIN_PEER_EVENTS: usize = 8;
+/// Largest retained events per peer.
+pub const MAX_PEER_EVENTS: usize = 256;
+
+/// Role of one managed peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerMode {
+    /// Manager dials the peer.
+    Dial,
+    /// Manager accepts the peer.
+    Accept,
+}
+
+/// Registration data for one peer.
+pub struct PeerRegistration {
+    /// Peer device id. It must match the peer ticket.
+    pub peer_id: DeviceId,
+    /// Peer signed ticket.
+    pub ticket: Ticket,
+    /// Dial or accept.
+    pub mode: PeerMode,
+    /// Local UDP port for attempts. Zero asks for an ephemeral port.
+    pub bind_port: u16,
+    /// Optional bounded channel that receives the manager's local ticket for
+    /// each attempt, so the application can deliver it out of band.
+    pub local_tickets: Option<mpsc::Sender<Ticket>>,
+    /// Optional NAT profile measured for this network. The manager records its
+    /// age and never treats it as a reachability guarantee.
+    pub nat_profile: Option<NatProfile>,
+}
+
+impl PeerRegistration {
+    /// Dial a peer.
+    pub fn dial(peer_id: DeviceId, ticket: Ticket) -> Self {
+        Self {
+            peer_id,
+            ticket,
+            mode: PeerMode::Dial,
+            bind_port: 0,
+            local_tickets: None,
+            nat_profile: None,
+        }
+    }
+
+    /// Accept a peer.
+    pub fn accept(peer_id: DeviceId, ticket: Ticket) -> Self {
+        Self {
+            peer_id,
+            ticket,
+            mode: PeerMode::Accept,
+            bind_port: 0,
+            local_tickets: None,
+            nat_profile: None,
+        }
+    }
+
+    /// Attach a bounded local-ticket channel.
+    pub fn with_local_tickets(mut self, sender: mpsc::Sender<Ticket>) -> Self {
+        self.local_tickets = Some(sender);
+        self
+    }
+
+    /// Attach a NAT profile.
+    pub fn with_nat_profile(mut self, profile: NatProfile) -> Self {
+        self.nat_profile = Some(profile);
+        self
+    }
+
+    /// Use a fixed local UDP port.
+    pub fn with_bind_port(mut self, port: u16) -> Self {
+        self.bind_port = port;
+        self
+    }
+}
+
+/// Connection-manager bounds and node template.
+#[derive(Debug, Clone)]
+pub struct PeerManagerConfig {
+    /// Maximum registered peers.
+    pub max_peers: usize,
+    /// Maximum concurrent network attempts.
+    pub max_concurrent_attempts: usize,
+    /// Attempts per peer before a typed failure.
+    pub max_attempts_per_peer: u8,
+    /// Timeout for one IPv4 attempt.
+    pub attempt_timeout: Duration,
+    /// Timeout for one IPv6 attempt before IPv4 fallback.
+    pub ipv6_attempt_timeout: Duration,
+    /// Delay between attempt rounds.
+    pub retry_backoff: Duration,
+    /// Timeout for one actor command.
+    pub command_timeout: Duration,
+    /// Bounded command channel capacity per peer.
+    pub command_capacity: usize,
+    /// Maximum application payload accepted by the manager.
+    pub max_payload: usize,
+    /// Retained events per peer.
+    pub peer_events: usize,
+    /// Latency samples per peer and aggregate.
+    pub latency_samples: usize,
+    /// Adaptive strategy settings.
+    pub strategy: AdaptiveStrategyConfig,
+    /// Candidate policy for every attempt.
+    pub candidate_policy: CandidatePolicy,
+    /// Punch settings; the strategy may tighten the interval and probe cap.
+    pub punch: PunchConfig,
+    /// Punch wire version.
+    pub punch_wire: PunchWire,
+    /// QUIC transport settings.
+    pub transport: TransportConfig,
+    /// Ticket lifetime for manager-issued tickets.
+    pub ticket_ttl: Duration,
+    /// Aggregate Round 13 recorder retention.
+    pub observability: ObservabilityConfig,
+    /// IPv4 bind address for attempts. `None` binds the unspecified address.
+    pub ipv4_bind_ip: Option<Ipv4Addr>,
+    /// IPv6 bind address for attempts. `None` binds the unspecified address.
+    pub ipv6_bind_ip: Option<Ipv6Addr>,
+}
+
+impl Default for PeerManagerConfig {
+    fn default() -> Self {
+        Self {
+            max_peers: DEFAULT_MAX_PEERS,
+            max_concurrent_attempts: DEFAULT_MAX_CONCURRENT_ATTEMPTS,
+            max_attempts_per_peer: DEFAULT_MAX_ATTEMPTS_PER_PEER,
+            attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
+            ipv6_attempt_timeout: DEFAULT_IPV6_ATTEMPT_TIMEOUT,
+            retry_backoff: DEFAULT_RETRY_BACKOFF,
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+            command_capacity: DEFAULT_COMMAND_CAPACITY,
+            max_payload: DEFAULT_MAX_PAYLOAD,
+            peer_events: DEFAULT_PEER_EVENTS,
+            latency_samples: 128,
+            strategy: AdaptiveStrategyConfig::default(),
+            candidate_policy: CandidatePolicy::default(),
+            punch: PunchConfig::default(),
+            punch_wire: PunchWire::default(),
+            transport: TransportConfig::default(),
+            ticket_ttl: Duration::from_secs(600),
+            observability: ObservabilityConfig::default(),
+            ipv4_bind_ip: None,
+            ipv6_bind_ip: None,
+        }
+    }
+}
+
+impl PeerManagerConfig {
+    /// Reject unusable or unbounded settings.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_peers == 0 || self.max_peers > MAX_PEERS {
+            return Err("max peers out of bounds");
+        }
+        if self.max_concurrent_attempts == 0
+            || self.max_concurrent_attempts > MAX_CONCURRENT_ATTEMPTS
+            || self.max_concurrent_attempts > self.max_peers
+        {
+            return Err("max concurrent attempts out of bounds");
+        }
+        if self.max_attempts_per_peer == 0 || self.max_attempts_per_peer > MAX_ATTEMPTS_PER_PEER {
+            return Err("attempts per peer out of bounds");
+        }
+        if self.attempt_timeout.is_zero() || self.attempt_timeout > MAX_ATTEMPT_TIMEOUT {
+            return Err("attempt timeout out of bounds");
+        }
+        if self.ipv6_attempt_timeout.is_zero() || self.ipv6_attempt_timeout > self.attempt_timeout {
+            return Err("ipv6 attempt timeout out of bounds");
+        }
+        if self.retry_backoff > MAX_RETRY_BACKOFF {
+            return Err("retry backoff out of bounds");
+        }
+        if self.command_timeout.is_zero() || self.command_timeout > MAX_COMMAND_TIMEOUT {
+            return Err("command timeout out of bounds");
+        }
+        if self.command_capacity == 0 || self.command_capacity > MAX_COMMAND_CAPACITY {
+            return Err("command capacity out of bounds");
+        }
+        if self.max_payload == 0 || self.max_payload > MAX_PAYLOAD {
+            return Err("max payload out of bounds");
+        }
+        if !(MIN_PEER_EVENTS..=MAX_PEER_EVENTS).contains(&self.peer_events) {
+            return Err("peer event capacity out of bounds");
+        }
+        if self.latency_samples == 0 || self.latency_samples > 2048 {
+            return Err("latency samples out of bounds");
+        }
+        self.strategy.validate()?;
+        self.candidate_policy
+            .validate()
+            .map_err(|_| "candidate policy invalid")?;
+        self.punch.validate().map_err(|_| "punch config invalid")?;
+        self.transport
+            .validate()
+            .map_err(|_| "transport config invalid")?;
+        self.observability
+            .validate()
+            .map_err(|_| "observability config invalid")?;
+        if self.ticket_ttl.is_zero() {
+            return Err("ticket ttl is zero");
+        }
+        Ok(())
+    }
+}
+
+/// Manager and per-peer failures.
+#[derive(Debug, thiserror::Error)]
+pub enum PeerManagerError {
+    /// Invalid configuration.
+    #[error("invalid peer manager configuration: {0}")]
+    BadConfig(&'static str),
+    /// The manager was shut down.
+    #[error("peer manager is shut down")]
+    Shutdown,
+    /// The peer is already registered.
+    #[error("peer {0} is already registered")]
+    DuplicatePeer(DeviceId),
+    /// The peer is not registered.
+    #[error("unknown peer {0}")]
+    UnknownPeer(DeviceId),
+    /// A peer cannot manage itself.
+    #[error("a manager cannot register its own device id")]
+    SelfPeer,
+    /// The peer ticket names another device.
+    #[error("peer ticket identity does not match the registered peer")]
+    PeerIdentityMismatch,
+    /// Peer capacity is exhausted.
+    #[error("peer capacity {max} reached")]
+    Capacity {
+        /// Configured maximum.
+        max: usize,
+    },
+    /// The peer already has a live attempt or session.
+    #[error("peer {peer_id} is already active in state {state:?}")]
+    AlreadyActive {
+        /// Peer.
+        peer_id: DeviceId,
+        /// Current state.
+        state: PeerState,
+    },
+    /// The peer has no live session.
+    #[error("peer {peer_id} has no live session (state {state:?})")]
+    NotConnected {
+        /// Peer.
+        peer_id: DeviceId,
+        /// Current state.
+        state: PeerState,
+    },
+    /// The bounded command queue is full.
+    #[error("peer command queue is full")]
+    CommandQueueFull,
+    /// A command exceeded its deadline.
+    #[error("peer command timed out")]
+    CommandTimeout,
+    /// The session actor is gone.
+    #[error("peer session actor is gone")]
+    ActorGone,
+    /// A background task failed to stop cleanly.
+    #[error("peer task did not stop cleanly")]
+    TaskFailed,
+    /// The local-ticket channel is full.
+    #[error("local ticket channel is full")]
+    TicketChannelFull,
+    /// A payload exceeds the configured manager limit.
+    #[error("payload {got} exceeds manager limit {limit}")]
+    PayloadTooLarge {
+        /// Actual size.
+        got: usize,
+        /// Configured limit.
+        limit: usize,
+    },
+    /// A node operation failed.
+    #[error(transparent)]
+    Node(#[from] NodeError),
+}
+
+/// Explicit lifecycle state of one managed peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerState {
+    /// Registered, not started.
+    Registered,
+    /// A connection attempt is running.
+    Connecting {
+        /// Attempt number, 1-based.
+        attempt: u8,
+        /// Address family currently attempted.
+        family: AddressFamily,
+    },
+    /// A direct session is established and owned by the peer actor.
+    Connected {
+        /// Selected family.
+        family: AddressFamily,
+    },
+    /// Waiting to retry.
+    Reconnecting {
+        /// Next attempt number, 1-based.
+        attempt: u8,
+    },
+    /// Terminal typed failure.
+    Failed {
+        /// Coarse class.
+        class: FailureClass,
+    },
+    /// Cancelled by the caller.
+    Cancelled,
+    /// Session closed.
+    Closed,
+    /// Removed from the manager.
+    Removed,
+}
+
+impl PeerState {
+    /// Whether the peer has no live task or session.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Failed { .. } | Self::Cancelled | Self::Closed | Self::Removed
+        )
+    }
+
+    /// Stable lowercase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::Connecting { .. } => "connecting",
+            Self::Connected { .. } => "connected",
+            Self::Reconnecting { .. } => "reconnecting",
+            Self::Failed { .. } => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Closed => "closed",
+            Self::Removed => "removed",
+        }
+    }
+}
+
+/// One bounded per-peer event. It carries labels and counts only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerEvent {
+    /// Peer registered.
+    Registered,
+    /// Strategy decision recorded before an attempt.
+    Strategy {
+        /// Profile status used.
+        profile: ProfileStatus,
+        /// Primary reason.
+        reason: StrategyReason,
+        /// Probe interval.
+        interval_ms: u64,
+        /// Probe cap.
+        probes: u32,
+        /// Family preference.
+        family: FamilyPreference,
+    },
+    /// Attempt started.
+    AttemptStarted {
+        /// Attempt number.
+        attempt: u8,
+        /// Family.
+        family: AddressFamily,
+    },
+    /// Attempt finished.
+    AttemptFinished {
+        /// Attempt number.
+        attempt: u8,
+        /// Family.
+        family: AddressFamily,
+        /// Whether a session was established.
+        success: bool,
+        /// Duration.
+        duration_ms: u64,
+        /// Failure class, if any.
+        class: Option<FailureClass>,
+    },
+    /// IPv4 fallback after an IPv6 attempt.
+    FamilyFallback {
+        /// Previous family.
+        from: AddressFamily,
+        /// Next family.
+        to: AddressFamily,
+        /// Why the plan chose this.
+        reason: FamilyReason,
+    },
+    /// Session established.
+    SessionEstablished {
+        /// Selected family.
+        family: AddressFamily,
+    },
+    /// Session actor exited.
+    SessionClosed {
+        /// Final class, if it failed.
+        class: Option<FailureClass>,
+    },
+    /// A retry round was scheduled.
+    ReconnectScheduled {
+        /// Next attempt number.
+        attempt: u8,
+        /// Delay.
+        delay_ms: u64,
+    },
+    /// Cancelled by the caller.
+    Cancelled,
+    /// Removed from the manager.
+    Removed,
+}
+
+/// Timestamped peer event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerEventRecord {
+    /// Milliseconds since the manager started.
+    pub at_ms: u64,
+    /// Event.
+    pub event: PeerEvent,
+}
+
+/// Per-peer counters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerCountersSnapshot {
+    /// Network attempts.
+    pub attempts: u64,
+    /// Established sessions.
+    pub successes: u64,
+    /// Failed attempts.
+    pub failures: u64,
+    /// IPv6 attempts.
+    pub ipv6_attempts: u64,
+    /// IPv6 successes.
+    pub ipv6_successes: u64,
+    /// IPv4 attempts.
+    pub ipv4_attempts: u64,
+    /// IPv4 successes.
+    pub ipv4_successes: u64,
+    /// IPv4 attempts that followed an IPv6 attempt.
+    pub ipv4_fallbacks: u64,
+    /// Cancellations.
+    pub cancellations: u64,
+    /// Retry rounds.
+    pub reconnects: u64,
+    /// Attempt latency.
+    pub latency: LatencySummary,
+}
+
+/// Strategy evidence recorded for a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrategySnapshot {
+    /// Profile status.
+    pub profile_status: ProfileStatus,
+    /// Mapping behavior.
+    pub mapping: Option<NatMapping>,
+    /// Filtering behavior.
+    pub filtering: Option<NatFiltering>,
+    /// Confidence.
+    pub confidence: Option<Confidence>,
+    /// Applied interval.
+    pub punch_interval_ms: u64,
+    /// Applied probe cap.
+    pub max_probes: u32,
+    /// Applied family preference.
+    pub family_preference: FamilyPreference,
+    /// Primary reason.
+    pub reason: StrategyReason,
+}
+
+/// NAT evidence visible in a peer snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NatEvidenceSnapshot {
+    /// Profile status at snapshot time.
+    pub status: ProfileStatus,
+    /// Mapping behavior.
+    pub mapping: Option<NatMapping>,
+    /// Filtering behavior.
+    pub filtering: Option<NatFiltering>,
+    /// Confidence.
+    pub confidence: Option<Confidence>,
+    /// Age in milliseconds, when the clock allows it.
+    pub age_ms: Option<u64>,
+}
+
+/// Bounded per-peer diagnostic snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSnapshot {
+    /// Peer device id (public identity, never a private key).
+    pub peer_id: DeviceId,
+    /// Lifecycle state.
+    pub state: PeerState,
+    /// Counters.
+    pub counters: PeerCountersSnapshot,
+    /// NAT evidence, if a profile was registered.
+    pub nat: Option<NatEvidenceSnapshot>,
+    /// Last strategy decision.
+    pub strategy: Option<StrategySnapshot>,
+    /// Retained events, oldest first.
+    pub recent_events: Vec<PeerEventRecord>,
+}
+
+/// Aggregate manager counters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerAggregateSnapshot {
+    /// Registered peers over time.
+    pub registered: u64,
+    /// Removed peers over time.
+    pub removed: u64,
+    /// Network attempts.
+    pub attempts: u64,
+    /// Established sessions.
+    pub successes: u64,
+    /// Failed attempts.
+    pub failures: u64,
+    /// IPv4 fallbacks.
+    pub fallbacks: u64,
+    /// Cancellations.
+    pub cancellations: u64,
+    /// Attempt latency.
+    pub latency: LatencySummary,
+}
+
+/// Manager-wide bounded snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerManagerSnapshot {
+    /// Registered peers.
+    pub peers: usize,
+    /// Peers with a live session.
+    pub connected: usize,
+    /// Peers attempting or reconnecting.
+    pub connecting: usize,
+    /// Peers in a failed state.
+    pub failed: usize,
+    /// Aggregate counters.
+    pub aggregate: ManagerAggregateSnapshot,
+    /// Round 13 aggregate connectivity snapshot.
+    pub connectivity: ConnectivitySnapshot,
+    /// Per-peer snapshots.
+    pub peer_snapshots: Vec<PeerSnapshot>,
+}
+
+#[derive(Debug)]
+struct PeerCounters {
+    attempts: u64,
+    successes: u64,
+    failures: u64,
+    ipv6_attempts: u64,
+    ipv6_successes: u64,
+    ipv4_attempts: u64,
+    ipv4_successes: u64,
+    ipv4_fallbacks: u64,
+    cancellations: u64,
+    reconnects: u64,
+    latency: LatencyWindow,
+}
+
+impl PeerCounters {
+    fn new(latency_samples: usize) -> Self {
+        Self {
+            attempts: 0,
+            successes: 0,
+            failures: 0,
+            ipv6_attempts: 0,
+            ipv6_successes: 0,
+            ipv4_attempts: 0,
+            ipv4_successes: 0,
+            ipv4_fallbacks: 0,
+            cancellations: 0,
+            reconnects: 0,
+            latency: LatencyWindow::new(latency_samples),
+        }
+    }
+
+    fn snapshot(&self) -> PeerCountersSnapshot {
+        PeerCountersSnapshot {
+            attempts: self.attempts,
+            successes: self.successes,
+            failures: self.failures,
+            ipv6_attempts: self.ipv6_attempts,
+            ipv6_successes: self.ipv6_successes,
+            ipv4_attempts: self.ipv4_attempts,
+            ipv4_successes: self.ipv4_successes,
+            ipv4_fallbacks: self.ipv4_fallbacks,
+            cancellations: self.cancellations,
+            reconnects: self.reconnects,
+            latency: self.latency.summary(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PeerRuntime {
+    state: PeerState,
+    counters: PeerCounters,
+    strategy: Option<StrategySnapshot>,
+    events: VecDeque<PeerEventRecord>,
+    command: Option<mpsc::Sender<PeerCommand>>,
+    cancel: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+    actor: Option<JoinHandle<()>>,
+}
+
+impl PeerRuntime {
+    fn new(config: &PeerManagerConfig) -> Self {
+        Self {
+            state: PeerState::Registered,
+            counters: PeerCounters::new(config.latency_samples),
+            strategy: None,
+            events: VecDeque::new(),
+            command: None,
+            cancel: None,
+            task: None,
+            actor: None,
+        }
+    }
+}
+
+struct PeerSlot {
+    peer_id: DeviceId,
+    ticket: Ticket,
+    verified: VerifiedTicket,
+    mode: PeerMode,
+    bind_port: u16,
+    local_tickets: Option<mpsc::Sender<Ticket>>,
+    nat_profile: Option<NatProfile>,
+    runtime: Mutex<PeerRuntime>,
+    event_capacity: usize,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl PeerSlot {
+    fn lock(&self) -> MutexGuard<'_, PeerRuntime> {
+        self.runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push_event(&self, runtime: &mut PeerRuntime, at_ms: u64, event: PeerEvent) {
+        if runtime.events.len() == self.event_capacity {
+            runtime.events.pop_front();
+        }
+        runtime.events.push_back(PeerEventRecord { at_ms, event });
+    }
+}
+
+#[derive(Debug)]
+struct Aggregate {
+    registered: u64,
+    removed: u64,
+    attempts: u64,
+    successes: u64,
+    failures: u64,
+    fallbacks: u64,
+    cancellations: u64,
+    latency: LatencyWindow,
+}
+
+impl Aggregate {
+    fn new(latency_samples: usize) -> Self {
+        Self {
+            registered: 0,
+            removed: 0,
+            attempts: 0,
+            successes: 0,
+            failures: 0,
+            fallbacks: 0,
+            cancellations: 0,
+            latency: LatencyWindow::new(latency_samples),
+        }
+    }
+
+    fn snapshot(&self) -> ManagerAggregateSnapshot {
+        ManagerAggregateSnapshot {
+            registered: self.registered,
+            removed: self.removed,
+            attempts: self.attempts,
+            successes: self.successes,
+            failures: self.failures,
+            fallbacks: self.fallbacks,
+            cancellations: self.cancellations,
+            latency: self.latency.summary(),
+        }
+    }
+}
+
+struct PeerManagerInner {
+    identity: NodeIdentity,
+    config: PeerManagerConfig,
+    peers: Mutex<BTreeMap<DeviceId, Arc<PeerSlot>>>,
+    slots: Arc<Semaphore>,
+    attempts: Arc<Semaphore>,
+    metrics: Arc<ConnectivityMetrics>,
+    aggregate: Mutex<Aggregate>,
+    started: Instant,
+    shutting_down: AtomicBool,
+}
+
+impl PeerManagerInner {
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    }
+
+    fn aggregate(&self) -> MutexGuard<'_, Aggregate> {
+        self.aggregate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Bounded multi-peer connection manager.
+pub struct PeerManager {
+    inner: Arc<PeerManagerInner>,
+}
+
+impl std::fmt::Debug for PeerManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerManager")
+            .field("device_id", &self.inner.identity.device_id())
+            .field(
+                "peers",
+                &self.inner.peers.lock().map(|map| map.len()).unwrap_or(0),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl PeerManager {
+    /// Build a manager over one shared identity.
+    pub fn new(
+        identity: NodeIdentity,
+        config: PeerManagerConfig,
+    ) -> Result<Self, PeerManagerError> {
+        config.validate().map_err(PeerManagerError::BadConfig)?;
+        let metrics = Arc::new(
+            ConnectivityMetrics::new(config.observability)
+                .map_err(|_| PeerManagerError::BadConfig("observability config invalid"))?,
+        );
+        let slots = Arc::new(Semaphore::new(config.max_peers));
+        let attempts = Arc::new(Semaphore::new(config.max_concurrent_attempts));
+        let latency_samples = config.latency_samples;
+        Ok(Self {
+            inner: Arc::new(PeerManagerInner {
+                identity,
+                config,
+                peers: Mutex::new(BTreeMap::new()),
+                slots,
+                attempts,
+                metrics,
+                aggregate: Mutex::new(Aggregate::new(latency_samples)),
+                started: Instant::now(),
+                shutting_down: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// The shared identity used by every attempt.
+    pub fn identity(&self) -> &NodeIdentity {
+        &self.inner.identity
+    }
+
+    /// Aggregate connectivity recorder.
+    pub fn connectivity_metrics(&self) -> Arc<ConnectivityMetrics> {
+        Arc::clone(&self.inner.metrics)
+    }
+
+    /// Register one peer.
+    pub fn register(&self, registration: PeerRegistration) -> Result<(), PeerManagerError> {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(PeerManagerError::Shutdown);
+        }
+        if registration.peer_id == self.inner.identity.device_id() {
+            return Err(PeerManagerError::SelfPeer);
+        }
+        let verified = registration
+            .ticket
+            .verify(&self.inner.config.candidate_policy, unix_now())
+            .map_err(|error| PeerManagerError::Node(error.into()))?;
+        if verified.device_id() != registration.peer_id {
+            return Err(PeerManagerError::PeerIdentityMismatch);
+        }
+        let mut peers = self.lock_peers();
+        if peers.contains_key(&registration.peer_id) {
+            return Err(PeerManagerError::DuplicatePeer(registration.peer_id));
+        }
+        let permit = self.inner.slots.clone().try_acquire_owned().map_err(|_| {
+            PeerManagerError::Capacity {
+                max: self.inner.config.max_peers,
+            }
+        })?;
+        let slot = Arc::new(PeerSlot {
+            peer_id: registration.peer_id,
+            ticket: registration.ticket,
+            verified,
+            mode: registration.mode,
+            bind_port: registration.bind_port,
+            local_tickets: registration.local_tickets,
+            nat_profile: registration.nat_profile,
+            runtime: Mutex::new(PeerRuntime::new(&self.inner.config)),
+            _slot: permit,
+            event_capacity: self.inner.config.peer_events,
+        });
+        {
+            let mut runtime = slot.lock();
+            slot.push_event(&mut runtime, self.inner.now_ms(), PeerEvent::Registered);
+        }
+        peers.insert(registration.peer_id, slot);
+        self.inner.aggregate().registered += 1;
+        Ok(())
+    }
+
+    /// Start connection attempts for a registered peer.
+    pub async fn start(&self, peer_id: DeviceId) -> Result<(), PeerManagerError> {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(PeerManagerError::Shutdown);
+        }
+        let slot = self.slot(peer_id)?;
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        {
+            let mut runtime = slot.lock();
+            if runtime.command.is_some()
+                || matches!(
+                    runtime.state,
+                    PeerState::Connecting { .. }
+                        | PeerState::Connected { .. }
+                        | PeerState::Reconnecting { .. }
+                )
+            {
+                return Err(PeerManagerError::AlreadyActive {
+                    peer_id,
+                    state: runtime.state,
+                });
+            }
+            if let Some(task) = runtime.task.take() {
+                if !task.is_finished() {
+                    runtime.task = Some(task);
+                    return Err(PeerManagerError::AlreadyActive {
+                        peer_id,
+                        state: runtime.state,
+                    });
+                }
+            }
+            runtime.cancel = Some(cancel_tx);
+            let family = if slot.verified.candidates().iter().any(|c| c.addr.is_ipv6()) {
+                AddressFamily::Ipv6
+            } else {
+                AddressFamily::Ipv4
+            };
+            runtime.state = PeerState::Connecting { attempt: 1, family };
+        }
+        let task = tokio::spawn(run_peer(
+            Arc::clone(&self.inner),
+            Arc::clone(&slot),
+            cancel_rx,
+        ));
+        slot.lock().task = Some(task);
+        Ok(())
+    }
+
+    /// Current state of a registered peer.
+    pub fn peer_state(&self, peer_id: DeviceId) -> Option<PeerState> {
+        self.lock_peers()
+            .get(&peer_id)
+            .map(|slot| slot.lock().state)
+    }
+
+    /// Cancel an in-flight attempt and close any session.
+    ///
+    /// The peer stays registered and keeps its capacity slot until
+    /// [`PeerManager::remove`] or [`PeerManager::shutdown`].
+    pub async fn cancel(&self, peer_id: DeviceId) -> Result<(), PeerManagerError> {
+        let slot = self.slot(peer_id)?;
+        self.stop_slot(&slot, PeerState::Cancelled).await;
+        Ok(())
+    }
+
+    /// Remove a peer and release its resources.
+    pub async fn remove(&self, peer_id: DeviceId) -> Result<(), PeerManagerError> {
+        let slot = self.slot(peer_id)?;
+        self.stop_slot(&slot, PeerState::Removed).await;
+        self.lock_peers().remove(&peer_id);
+        self.inner.aggregate().removed += 1;
+        Ok(())
+    }
+
+    /// Stop every peer and refuse new work.
+    pub async fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
+        let slots: Vec<Arc<PeerSlot>> = {
+            let mut peers = self.lock_peers();
+            std::mem::take(&mut *peers).into_values().collect()
+        };
+        for slot in slots {
+            self.inner.aggregate().removed += 1;
+            self.stop_slot(&slot, PeerState::Closed).await;
+        }
+    }
+
+    /// Send one message through a managed session.
+    pub async fn send(
+        &self,
+        peer_id: DeviceId,
+        payload: &[u8],
+    ) -> Result<MessageId, PeerManagerError> {
+        self.check_payload(payload.len())?;
+        let (reply, response) = oneshot::channel();
+        self.command(
+            peer_id,
+            PeerCommand::Send {
+                payload: payload.to_vec(),
+                reply,
+            },
+        )
+        .await?;
+        match timeout(self.inner.config.command_timeout, response).await {
+            Ok(reply) => reply.map_err(|_| PeerManagerError::ActorGone)?,
+            Err(_) => Err(PeerManagerError::CommandTimeout),
+        }
+    }
+
+    /// Receive one frame from a managed session.
+    pub async fn recv(&self, peer_id: DeviceId) -> Result<Frame, PeerManagerError> {
+        let (reply, response) = oneshot::channel();
+        self.command(peer_id, PeerCommand::Recv { reply }).await?;
+        match timeout(self.inner.config.command_timeout, response).await {
+            Ok(reply) => reply.map_err(|_| PeerManagerError::ActorGone)?,
+            Err(_) => Err(PeerManagerError::CommandTimeout),
+        }
+    }
+
+    /// Send one message and wait for the next message frame.
+    pub async fn exchange(
+        &self,
+        peer_id: DeviceId,
+        payload: &[u8],
+    ) -> Result<Message, PeerManagerError> {
+        self.check_payload(payload.len())?;
+        let (reply, response) = oneshot::channel();
+        self.command(
+            peer_id,
+            PeerCommand::Exchange {
+                payload: payload.to_vec(),
+                reply,
+            },
+        )
+        .await?;
+        match timeout(self.inner.config.command_timeout, response).await {
+            Ok(reply) => reply.map_err(|_| PeerManagerError::ActorGone)?,
+            Err(_) => Err(PeerManagerError::CommandTimeout),
+        }
+    }
+
+    /// Close one managed session gracefully.
+    pub async fn close(
+        &self,
+        peer_id: DeviceId,
+        code: u16,
+        reason: &str,
+    ) -> Result<(), PeerManagerError> {
+        let (reply, response) = oneshot::channel();
+        self.command(
+            peer_id,
+            PeerCommand::Close {
+                code,
+                reason: reason.to_string(),
+                reply,
+            },
+        )
+        .await?;
+        match timeout(self.inner.config.command_timeout, response).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(PeerManagerError::ActorGone),
+            Err(_) => Err(PeerManagerError::CommandTimeout),
+        }
+    }
+
+    /// Per-peer snapshot.
+    pub fn peer_snapshot(&self, peer_id: DeviceId) -> Option<PeerSnapshot> {
+        let slot = self.lock_peers().get(&peer_id).cloned()?;
+        Some(self.snapshot_slot(&slot))
+    }
+
+    /// Aggregate and per-peer snapshot.
+    pub fn snapshot(&self) -> PeerManagerSnapshot {
+        let slots: Vec<Arc<PeerSlot>> = self.lock_peers().values().cloned().collect();
+        let peers_detail: Vec<PeerSnapshot> =
+            slots.iter().map(|slot| self.snapshot_slot(slot)).collect();
+        let connected = peers_detail
+            .iter()
+            .filter(|peer| matches!(peer.state, PeerState::Connected { .. }))
+            .count();
+        let connecting = peers_detail
+            .iter()
+            .filter(|peer| {
+                matches!(
+                    peer.state,
+                    PeerState::Connecting { .. } | PeerState::Reconnecting { .. }
+                )
+            })
+            .count();
+        let failed = peers_detail
+            .iter()
+            .filter(|peer| matches!(peer.state, PeerState::Failed { .. }))
+            .count();
+        PeerManagerSnapshot {
+            peers: peers_detail.len(),
+            connected,
+            connecting,
+            failed,
+            aggregate: self.inner.aggregate().snapshot(),
+            connectivity: self.inner.metrics.snapshot(),
+            peer_snapshots: peers_detail,
+        }
+    }
+
+    fn snapshot_slot(&self, slot: &PeerSlot) -> PeerSnapshot {
+        let runtime = slot.lock();
+        let nat = slot.nat_profile.as_ref().map(|profile| {
+            let age = profile_age(profile);
+            NatEvidenceSnapshot {
+                status: profile_status(
+                    Some(profile),
+                    age,
+                    self.inner.config.strategy.max_profile_age,
+                ),
+                mapping: profile.mapping.known().copied(),
+                filtering: profile.filtering.known().copied(),
+                confidence: Some(profile.confidence),
+                age_ms: age.map(|age| age.as_millis().min(u128::from(u64::MAX)) as u64),
+            }
+        });
+        PeerSnapshot {
+            peer_id: slot.peer_id,
+            state: runtime.state,
+            counters: runtime.counters.snapshot(),
+            nat,
+            strategy: runtime.strategy,
+            recent_events: runtime.events.iter().copied().collect(),
+        }
+    }
+
+    async fn command(
+        &self,
+        peer_id: DeviceId,
+        command: PeerCommand,
+    ) -> Result<(), PeerManagerError> {
+        let sender = {
+            let slot = self.slot(peer_id)?;
+            let runtime = slot.lock();
+            match (runtime.state, runtime.command.clone()) {
+                (PeerState::Connected { .. }, Some(sender)) => sender,
+                (state, _) => return Err(PeerManagerError::NotConnected { peer_id, state }),
+            }
+        };
+        match timeout(self.inner.config.command_timeout, sender.send(command)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(PeerManagerError::ActorGone),
+            Err(_) => Err(PeerManagerError::CommandQueueFull),
+        }
+    }
+
+    fn check_payload(&self, len: usize) -> Result<(), PeerManagerError> {
+        if len > self.inner.config.max_payload {
+            return Err(PeerManagerError::PayloadTooLarge {
+                got: len,
+                limit: self.inner.config.max_payload,
+            });
+        }
+        Ok(())
+    }
+
+    fn slot(&self, peer_id: DeviceId) -> Result<Arc<PeerSlot>, PeerManagerError> {
+        self.lock_peers()
+            .get(&peer_id)
+            .cloned()
+            .ok_or(PeerManagerError::UnknownPeer(peer_id))
+    }
+
+    fn lock_peers(&self) -> MutexGuard<'_, BTreeMap<DeviceId, Arc<PeerSlot>>> {
+        self.inner
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn stop_slot(&self, slot: &Arc<PeerSlot>, final_state: PeerState) {
+        let (cancel, mut task, mut actor, command) = {
+            let mut runtime = slot.lock();
+            (
+                runtime.cancel.take(),
+                runtime.task.take(),
+                runtime.actor.take(),
+                runtime.command.take(),
+            )
+        };
+        if let Some(cancel) = cancel {
+            let _ = cancel.send(());
+        }
+        if let Some(command) = command.clone() {
+            let (reply, _response) = oneshot::channel();
+            let _ = command.try_send(PeerCommand::Shutdown { reply });
+        }
+        if let Some(task) = task.as_mut() {
+            if timeout(Duration::from_secs(2), &mut *task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        if let Some(actor) = actor.as_mut() {
+            if timeout(Duration::from_secs(2), &mut *actor).await.is_err() {
+                actor.abort();
+                let _ = actor.await;
+            }
+        }
+        let mut runtime = slot.lock();
+        if !matches!(runtime.state, PeerState::Removed) {
+            runtime.state = final_state;
+        }
+        runtime.command = None;
+        if final_state == PeerState::Removed {
+            runtime.events.clear();
+        }
+        runtime.cancel = None;
+    }
+}
+
+impl Drop for PeerManager {
+    fn drop(&mut self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
+        let peers = match self.inner.peers.lock() {
+            Ok(peers) => peers,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for slot in peers.values() {
+            let mut runtime = slot.lock();
+            if let Some(task) = runtime.task.take() {
+                task.abort();
+            }
+            if let Some(actor) = runtime.actor.take() {
+                actor.abort();
+            }
+            runtime.command = None;
+            runtime.cancel = None;
+        }
+    }
+}
+
+/// One peer command handled by the session actor.
+enum PeerCommand {
+    Send {
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<MessageId, PeerManagerError>>,
+    },
+    Recv {
+        reply: oneshot::Sender<Result<Frame, PeerManagerError>>,
+    },
+    Exchange {
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<Message, PeerManagerError>>,
+    },
+    Close {
+        code: u16,
+        reason: String,
+        reply: oneshot::Sender<()>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+fn profile_age(profile: &NatProfile) -> Option<Duration> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now_ms = now.as_millis().min(u128::from(u64::MAX)) as u64;
+    now_ms
+        .checked_sub(profile.observed_at_unix_ms)
+        .map(Duration::from_millis)
+}
+
+fn strategy_for(inner: &PeerManagerInner, slot: &PeerSlot) -> StrategyDecision {
+    let runtime = slot.lock();
+    let has_ipv6 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv6());
+    let has_ipv4 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv4());
+    let evidence = StrategyEvidence {
+        profile: slot.nat_profile.as_ref(),
+        profile_age: slot.nat_profile.as_ref().and_then(profile_age),
+        punch_attempts: runtime.counters.attempts,
+        punch_successes: runtime.counters.successes,
+        ipv6_attempts: runtime.counters.ipv6_attempts,
+        ipv6_successes: runtime.counters.ipv6_successes,
+        ipv4_attempts: runtime.counters.ipv4_attempts,
+        ipv4_successes: runtime.counters.ipv4_successes,
+        has_ipv6,
+        has_ipv4,
+    };
+    decide(&evidence, &inner.config.strategy)
+}
+
+fn node_config(
+    inner: &PeerManagerInner,
+    slot: &PeerSlot,
+    family: AddressFamily,
+    strategy: &StrategyDecision,
+) -> NodeConfig {
+    let ip = match family {
+        AddressFamily::Ipv4 => {
+            IpAddr::V4(inner.config.ipv4_bind_ip.unwrap_or(Ipv4Addr::UNSPECIFIED))
+        }
+        AddressFamily::Ipv6 => {
+            IpAddr::V6(inner.config.ipv6_bind_ip.unwrap_or(Ipv6Addr::UNSPECIFIED))
+        }
+    };
+    let mut config =
+        NodeConfig::with_identity(SocketAddr::new(ip, slot.bind_port), inner.identity.clone());
+    config.candidate_policy = inner.config.candidate_policy;
+    config.punch = inner.config.punch;
+    // The adaptive interval must still satisfy PunchConfig's own validation.
+    config.punch.timeout = config.punch.timeout.max(strategy.punch_interval);
+    config.punch.probe_interval = strategy.punch_interval.min(config.punch.timeout);
+    config.punch.max_probes_per_candidate = strategy.max_probes_per_candidate;
+    config.punch_wire = inner.config.punch_wire;
+    config.transport = inner.config.transport.clone();
+    config.ticket_ttl = inner.config.ticket_ttl;
+    config
+}
+
+fn record_attempt_started(
+    inner: &PeerManagerInner,
+    slot: &PeerSlot,
+    attempt: u8,
+    family: AddressFamily,
+    strategy: &StrategyDecision,
+) {
+    let mut runtime = slot.lock();
+    runtime.state = PeerState::Connecting { attempt, family };
+    runtime.counters.attempts = runtime.counters.attempts.saturating_add(1);
+    match family {
+        AddressFamily::Ipv4 => {
+            runtime.counters.ipv4_attempts = runtime.counters.ipv4_attempts.saturating_add(1)
+        }
+        AddressFamily::Ipv6 => {
+            runtime.counters.ipv6_attempts = runtime.counters.ipv6_attempts.saturating_add(1)
+        }
+    }
+    let snapshot = StrategySnapshot {
+        profile_status: strategy.profile_status,
+        mapping: strategy.mapping,
+        filtering: strategy.filtering,
+        confidence: strategy.confidence,
+        punch_interval_ms: strategy
+            .punch_interval
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64,
+        max_probes: strategy.max_probes_per_candidate,
+        family_preference: strategy.family_preference,
+        reason: strategy.reason,
+    };
+    runtime.strategy = Some(snapshot);
+    slot.push_event(
+        &mut runtime,
+        inner.now_ms(),
+        PeerEvent::Strategy {
+            profile: strategy.profile_status,
+            reason: strategy.reason,
+            interval_ms: snapshot.punch_interval_ms,
+            probes: snapshot.max_probes,
+            family: snapshot.family_preference,
+        },
+    );
+    slot.push_event(
+        &mut runtime,
+        inner.now_ms(),
+        PeerEvent::AttemptStarted { attempt, family },
+    );
+    let mut aggregate = inner.aggregate();
+    aggregate.attempts = aggregate.attempts.saturating_add(1);
+}
+
+fn record_attempt_finished(
+    inner: &PeerManagerInner,
+    slot: &PeerSlot,
+    attempt: u8,
+    family: AddressFamily,
+    duration: Duration,
+    outcome: Result<(), FailureClass>,
+) {
+    let mut runtime = slot.lock();
+    runtime.counters.latency.record(duration);
+    let class = outcome.err();
+    match class {
+        Some(_) => {
+            runtime.counters.failures = runtime.counters.failures.saturating_add(1);
+            let mut aggregate = inner.aggregate();
+            aggregate.failures = aggregate.failures.saturating_add(1);
+            aggregate.latency.record(duration);
+        }
+        None => {
+            runtime.counters.successes = runtime.counters.successes.saturating_add(1);
+            match family {
+                AddressFamily::Ipv4 => {
+                    runtime.counters.ipv4_successes =
+                        runtime.counters.ipv4_successes.saturating_add(1)
+                }
+                AddressFamily::Ipv6 => {
+                    runtime.counters.ipv6_successes =
+                        runtime.counters.ipv6_successes.saturating_add(1)
+                }
+            }
+            let mut aggregate = inner.aggregate();
+            aggregate.successes = aggregate.successes.saturating_add(1);
+            aggregate.latency.record(duration);
+        }
+    }
+    slot.push_event(
+        &mut runtime,
+        inner.now_ms(),
+        PeerEvent::AttemptFinished {
+            attempt,
+            family,
+            success: class.is_none(),
+            duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
+            class,
+        },
+    );
+}
+
+fn record_fallback(
+    inner: &PeerManagerInner,
+    slot: &PeerSlot,
+    from: AddressFamily,
+    to: AddressFamily,
+    reason: FamilyReason,
+) {
+    let mut runtime = slot.lock();
+    runtime.counters.ipv4_fallbacks = runtime.counters.ipv4_fallbacks.saturating_add(1);
+    {
+        let mut aggregate = inner.aggregate();
+        aggregate.fallbacks = aggregate.fallbacks.saturating_add(1);
+    }
+    slot.push_event(
+        &mut runtime,
+        inner.now_ms(),
+        PeerEvent::FamilyFallback { from, to, reason },
+    );
+}
+
+fn set_failed(slot: &PeerSlot, class: FailureClass) {
+    let mut runtime = slot.lock();
+    runtime.state = PeerState::Failed { class };
+}
+
+async fn run_peer(
+    inner: Arc<PeerManagerInner>,
+    slot: Arc<PeerSlot>,
+    mut cancel: oneshot::Receiver<()>,
+) {
+    let mut attempt = 0u8;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let strategy = strategy_for(&inner, &slot);
+        let has_ipv6 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv6());
+        let has_ipv4 = slot.verified.candidates().iter().any(|c| c.addr.is_ipv4());
+        let families = plan_families(has_ipv6, has_ipv4, strategy.family_preference);
+        if families.plan.as_slice().is_empty() {
+            set_failed(&slot, FailureClass::NoCandidates);
+            return;
+        }
+        let mut tried_ipv6 = false;
+        for family in families.plan.as_slice() {
+            if *family == AddressFamily::Ipv4 && tried_ipv6 {
+                record_fallback(
+                    &inner,
+                    &slot,
+                    AddressFamily::Ipv6,
+                    AddressFamily::Ipv4,
+                    families.reason,
+                );
+            }
+            if *family == AddressFamily::Ipv6 {
+                tried_ipv6 = true;
+            }
+            let permit = tokio::select! {
+                _ = &mut cancel => {
+                    let mut runtime = slot.lock();
+                    runtime.state = PeerState::Cancelled;
+                    runtime.counters.cancellations = runtime.counters.cancellations.saturating_add(1);
+                    {
+                        let mut aggregate = inner.aggregate();
+                        aggregate.cancellations = aggregate.cancellations.saturating_add(1);
+                    }
+                    slot.push_event(&mut runtime, inner.now_ms(), PeerEvent::Cancelled);
+                    return;
+                }
+                permit = Arc::clone(&inner.attempts).acquire_owned() => permit,
+            };
+            let Ok(permit) = permit else {
+                set_failed(&slot, FailureClass::Other);
+                return;
+            };
+            let duration_timeout = if *family == AddressFamily::Ipv6 {
+                inner.config.ipv6_attempt_timeout
+            } else {
+                inner.config.attempt_timeout
+            };
+            let config = node_config(&inner, &slot, *family, &strategy);
+            let started = Instant::now();
+            record_attempt_started(&inner, &slot, attempt, *family, &strategy);
+            let node = match Node::bind_with_metrics(config, Arc::clone(&inner.metrics)).await {
+                Ok(node) => node,
+                Err(error) => {
+                    drop(permit);
+                    record_attempt_finished(
+                        &inner,
+                        &slot,
+                        attempt,
+                        *family,
+                        started.elapsed(),
+                        Err(error.failure_class()),
+                    );
+                    continue;
+                }
+            };
+            if let Some(sender) = &slot.local_tickets {
+                if sender.try_send(node.ticket().clone()).is_err() {
+                    drop(permit);
+                    record_attempt_finished(
+                        &inner,
+                        &slot,
+                        attempt,
+                        *family,
+                        started.elapsed(),
+                        Err(FailureClass::Resource),
+                    );
+                    set_failed(&slot, FailureClass::Resource);
+                    return;
+                }
+            }
+            let peer_ticket = slot.ticket.clone();
+            let outcome = tokio::select! {
+                _ = &mut cancel => {
+                    drop(permit);
+                    let mut runtime = slot.lock();
+                    runtime.state = PeerState::Cancelled;
+                    runtime.counters.cancellations = runtime.counters.cancellations.saturating_add(1);
+                    {
+                        let mut aggregate = inner.aggregate();
+                        aggregate.cancellations = aggregate.cancellations.saturating_add(1);
+                    }
+                    slot.push_event(&mut runtime, inner.now_ms(), PeerEvent::Cancelled);
+                    return;
+                }
+                result = timeout(duration_timeout, async {
+                    match slot.mode {
+                        PeerMode::Dial => node.connect(&peer_ticket).await,
+                        PeerMode::Accept => node.accept(&peer_ticket).await,
+                    }
+                }) => result,
+            };
+            drop(permit);
+            match outcome {
+                Ok(Ok(session)) => {
+                    record_attempt_finished(
+                        &inner,
+                        &slot,
+                        attempt,
+                        *family,
+                        started.elapsed(),
+                        Ok(()),
+                    );
+                    establish_session(&inner, &slot, session, *family).await;
+                    return;
+                }
+                Ok(Err(error)) => {
+                    record_attempt_finished(
+                        &inner,
+                        &slot,
+                        attempt,
+                        *family,
+                        started.elapsed(),
+                        Err(error.failure_class()),
+                    );
+                }
+                Err(_) => {
+                    record_attempt_finished(
+                        &inner,
+                        &slot,
+                        attempt,
+                        *family,
+                        started.elapsed(),
+                        Err(FailureClass::Timeout),
+                    );
+                }
+            }
+        }
+        if attempt >= inner.config.max_attempts_per_peer {
+            set_failed(&slot, FailureClass::Timeout);
+            return;
+        }
+        {
+            let mut runtime = slot.lock();
+            runtime.state = PeerState::Reconnecting {
+                attempt: attempt.saturating_add(1),
+            };
+            runtime.counters.reconnects = runtime.counters.reconnects.saturating_add(1);
+            slot.push_event(
+                &mut runtime,
+                inner.now_ms(),
+                PeerEvent::ReconnectScheduled {
+                    attempt: attempt.saturating_add(1),
+                    delay_ms: inner
+                        .config
+                        .retry_backoff
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
+                },
+            );
+        }
+        tokio::select! {
+            _ = &mut cancel => {
+                let mut runtime = slot.lock();
+                runtime.state = PeerState::Cancelled;
+                runtime.counters.cancellations = runtime.counters.cancellations.saturating_add(1);
+                {
+                    let mut aggregate = inner.aggregate();
+                    aggregate.cancellations = aggregate.cancellations.saturating_add(1);
+                }
+                slot.push_event(&mut runtime, inner.now_ms(), PeerEvent::Cancelled);
+                return;
+            }
+            _ = tokio::time::sleep(inner.config.retry_backoff) => {}
+        }
+    }
+}
+
+async fn establish_session(
+    inner: &Arc<PeerManagerInner>,
+    slot: &Arc<PeerSlot>,
+    session: PeerSession,
+    family: AddressFamily,
+) {
+    let (command_tx, command_rx) = mpsc::channel(inner.config.command_capacity);
+    {
+        let mut runtime = slot.lock();
+        runtime.state = PeerState::Connected { family };
+        runtime.command = Some(command_tx);
+        slot.push_event(
+            &mut runtime,
+            inner.now_ms(),
+            PeerEvent::SessionEstablished { family },
+        );
+    }
+    let actor = tokio::spawn(session_actor(
+        Arc::clone(inner),
+        Arc::clone(slot),
+        session,
+        command_rx,
+    ));
+    slot.lock().actor = Some(actor);
+}
+
+async fn session_actor(
+    inner: Arc<PeerManagerInner>,
+    slot: Arc<PeerSlot>,
+    session: PeerSession,
+    mut commands: mpsc::Receiver<PeerCommand>,
+) {
+    let mut session = Some(session);
+    let mut failure: Option<FailureClass> = None;
+    let command_timeout = inner.config.command_timeout;
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { break };
+                match command {
+                    PeerCommand::Send { payload, reply } => {
+                        let Some(live) = session.as_mut() else {
+                            let _ = reply.send(Err(PeerManagerError::ActorGone));
+                            continue;
+                        };
+                        let result = match timeout(command_timeout, live.send_message(&payload)).await {
+                            Ok(Ok(id)) => Ok(id),
+                            Ok(Err(error)) => {
+                                failure = Some(error.failure_class());
+                                Err(PeerManagerError::Node(error))
+                            }
+                            Err(_) => Err(PeerManagerError::CommandTimeout),
+                        };
+                        let closed = live.is_closed();
+                        if result.is_ok() {
+                            failure = None;
+                        }
+                        let _ = reply.send(result);
+                        if closed { break; }
+                    }
+                    PeerCommand::Recv { reply } => {
+                        let Some(live) = session.as_mut() else {
+                            let _ = reply.send(Err(PeerManagerError::ActorGone));
+                            continue;
+                        };
+                        let result = match timeout(command_timeout, live.recv_frame()).await {
+                            Ok(Ok(frame)) => Ok(frame),
+                            Ok(Err(error)) => {
+                                failure = Some(error.failure_class());
+                                Err(PeerManagerError::Node(error))
+                            }
+                            Err(_) => Err(PeerManagerError::CommandTimeout),
+                        };
+                        let closed = live.is_closed();
+                        if result.is_ok() {
+                            failure = None;
+                        }
+                        let _ = reply.send(result);
+                        if closed { break; }
+                    }
+                    PeerCommand::Exchange { payload, reply } => {
+                        let Some(live) = session.as_mut() else {
+                            let _ = reply.send(Err(PeerManagerError::ActorGone));
+                            continue;
+                        };
+                        let result = match timeout(command_timeout, live.exchange(&payload)).await {
+                            Ok(Ok(message)) => Ok(message),
+                            Ok(Err(error)) => {
+                                failure = Some(error.failure_class());
+                                Err(PeerManagerError::Node(error))
+                            }
+                            Err(_) => Err(PeerManagerError::CommandTimeout),
+                        };
+                        let closed = live.is_closed();
+                        if result.is_ok() {
+                            failure = None;
+                        }
+                        let _ = reply.send(result);
+                        if closed { break; }
+                    }
+                    PeerCommand::Close { code, reason, reply } => {
+                        if let Some(live) = session.take() {
+                            let _ = timeout(Duration::from_secs(1), live.close(code, &reason)).await;
+                        }
+                        let _ = reply.send(());
+                        break;
+                    }
+                    PeerCommand::Shutdown { reply } => {
+                        if let Some(live) = session.take() {
+                            let _ = timeout(Duration::from_secs(1), live.close(0, "manager shutdown")).await;
+                        }
+                        let _ = reply.send(());
+                        break;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if session.as_ref().is_none_or(PeerSession::is_closed) {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(live) = session.take() {
+        let _ = timeout(
+            Duration::from_secs(1),
+            live.close(0, "manager session ended"),
+        )
+        .await;
+    }
+    let mut runtime = slot.lock();
+    if !matches!(runtime.state, PeerState::Cancelled | PeerState::Removed) {
+        runtime.state = match failure {
+            Some(class) => PeerState::Failed { class },
+            None => PeerState::Closed,
+        };
+    }
+    runtime.command = None;
+    slot.push_event(
+        &mut runtime,
+        inner.now_ms(),
+        PeerEvent::SessionClosed { class: failure },
+    );
+}

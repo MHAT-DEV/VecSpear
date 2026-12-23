@@ -4,11 +4,12 @@
 core\
 **Primary implementation:** Rust\
 **Initial release target:** Direct-only MVP\
-**Status:** Round 13 complete: Adaptive NAT behavior discovery, bounded
-connectivity observability and a reproducible simulation plan. See section 12
-for the authoritative Adaptive Direct Connectivity roadmap and section 16 for
-the progress log. Real NAT/CGNAT, field and Linux matrix evidence remain
-blocked.
+**Status:** Round 14 complete: bounded multi-peer connection manager on one
+shared device identity, IPv6-first family planning with IPv4 fallback,
+conservative adaptive punch cadence, per-peer observability and dual licensing
+(MIT OR Apache-2.0). See section 12 for the authoritative Adaptive Direct
+Connectivity roadmap and section 16 for the progress log. Real NAT/CGNAT,
+field and Linux matrix evidence remain blocked.
 
 ## 1. Vision
 
@@ -401,9 +402,9 @@ real-world NAT or platform claim.
 | R8 | Connectivity observability and measurement | A + all | 13 | **IMPLEMENTED** (bounded, local-only) |
 | - | Reproducible network simulation foundation | A / F | 13 | **PARTIAL** (Linux scripts written, not executed here) |
 | - | Baseline connectivity metrics | A / F | 13 | **PARTIAL** (loopback baseline only) |
-| R2 | Multi-candidate direct connectivity engine | B | 14 | **PARTIAL** (check list; one session per node) |
-| R3 | IPv4/IPv6 dual-stack and IPv6-first selection | B | 14 | **PARTIAL** (family fitting; no selection policy) |
-| R4 | Adaptive UDP hole punching | B | 15 | **PARTIAL** (Punch V2/V3 exist; not adaptive) |
+| R2 | Multi-candidate direct connectivity engine | B | 14 | **PARTIAL** (bounded multi-peer manager implemented; per-attempt pair racing remains) |
+| R3 | IPv4/IPv6 dual-stack and IPv6-first selection | B | 14 | **IMPLEMENTED** (bounded IPv6-first attempt with IPv4 fallback in the manager) |
+| R4 | Adaptive UDP hole punching | B | 14-15 | **PARTIAL** (family ordering and cadence adapt from profile/metrics; per-pair ordering and real-network evidence remain) |
 | R5 | QUIC path migration and recovery | C | 16 | **PARTIAL** (manual initiator migration + resume) |
 | R6 | PCP, NAT-PMP and UPnP IGD | D | 17 | **PLANNED** (evaluated in ADR 0011) |
 | R7 | Multi-interface connectivity | E | 18 | **PLANNED** (multipath also not implemented) |
@@ -475,6 +476,14 @@ Acceptance: at least four concurrent sessions on one device identity in a
 bounded test; IPv6-first selection with a recorded IPv4 fallback; no change to
 V2/V3 interoperability tests; metrics show attempts, selected family and
 conditional success; no relay dependency appears.
+
+Round 14 progress: the four-session, shared-identity test passes on loopback;
+the IPv6-first plan has a bounded IPv6 timeout and an IPv4 fallback (tested with
+a forced IPv6 bind failure and an IPv6 punch timeout); a fresh NAT profile
+changes the applied interval and probe cap, and recorded IPv6 failures can flip
+the family preference. Remaining for R2/R4: racing several candidate pairs
+inside one attempt, per-pair ordering driven by observed acks, and any
+real-network evidence.
 
 ### 12.4 Phase C --- Network Mobility
 
@@ -771,13 +780,16 @@ acceptance criteria have been tested and evidenced.**
 
 ## 16. Implementation Progress
 
-**Current status (Round 13):** Phase A of the Adaptive Direct Connectivity
-roadmap is implemented: typed NAT behavior discovery, bounded local-only
-connectivity observability and a simulation plan. Punch V2/V3 are unchanged.
-Direct connectivity is still proven only on loopback and the same-host LAN
-address; real NAT/CGNAT, Wi-Fi/mobile, Linux matrix and cross-platform evidence
-remain blocked. OpenMLS group encryption remains blocked. The detailed
-round-by-round log follows.
+**Current status (Round 14):** Phase A of the Adaptive Direct Connectivity
+roadmap is implemented, and Phase B has its first real slice: a bounded
+multi-peer connection manager on one shared device identity, IPv6-first family
+planning with a bounded IPv4 fallback, and conservative adaptive punch cadence
+driven by NAT profile and metrics. Per-peer observability and dual licensing
+(MIT OR Apache-2.0) are in place. Punch V2/V3 are unchanged. Direct connectivity
+is still proven only on loopback and the same-host LAN address; real
+NAT/CGNAT, Wi-Fi/mobile, Linux matrix and cross-platform evidence remain
+blocked. OpenMLS group encryption remains blocked. The detailed round-by-round
+log follows.
 
 ### Session 2026-12-22 - Phase 0 complete, Phase 1 PoC implemented
 
@@ -1873,4 +1885,61 @@ Explicitly not done:
 
 Phase A of the Adaptive Direct Connectivity roadmap is complete with the
 simulation and field parts blocked. Phase B is next.
+
+### Session 2026-12-23 (nineteenth session) - Multi-peer manager, IPv6-first, adaptive cadence and dual license (round 14)
+
+Lead-run gates:
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`: exit 0.
+- `cargo test --workspace --locked`: 823 passed, 0 failed, 1 ignored.
+- `cargo test --workspace --locked --offline`: 823 passed, 0 failed, 1 ignored.
+- `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked --offline`: exit 0.
+- `cargo audit --no-fetch`: exit 0; no vulnerability.
+- `pwsh -NoProfile -File scripts/check-licenses.ps1`: passed.
+- Linux simulation matrix: BLOCKED / NOT EXECUTED (Windows host, no Linux environment).
+
+Completed:
+- [x] Shared identity (ADR 0027): `NodeIdentity` wraps `Arc<dyn DeviceSigner>`;
+      `NodeConfig::new` keeps the `DeviceKey` shorthand and
+      `NodeConfig::with_identity` shares one identity. `Ticket::issue_with_signer`.
+      No key export or duplicate identity.
+- [x] Multi-peer manager (R2, ADR 0027): bounded peer registry, per-peer
+      connection task and session actor, explicit lifecycle states,
+      registration, start, cancel, remove, reconnect, typed errors, bounded
+      command channel, attempt and peer semaphores, ticket signaling channel,
+      bounded shutdown and cleanup. Four concurrent loopback sessions under one
+      manager identity are tested.
+- [x] IPv6-first family planning (R3, ADR 0028): at most two families, IPv6
+      first when available, shorter bounded IPv6 timeout, IPv4 fallback, no
+      invented family and no relay. Tested for IPv6 success, IPv6 punch timeout
+      then IPv4, IPv6 bind failure then IPv4 and bounded exhaustion.
+- [x] Adaptive cadence and family ordering (R4, ADR 0028): pure bounded
+      strategy over fresh/stale/inconclusive/unsupported/failed profiles and
+      punch metrics. Fresh permissive evidence shortens the interval; fresh
+      restrictive evidence lengthens it and lowers the probe cap; weak evidence
+      keeps defaults; observed IPv6 failures can flip family preference after a
+      minimum sample. Applied by the manager and tested.
+- [x] Per-peer observability: bounded events and counters per peer, aggregate
+      snapshot, family and strategy labels, conditional family statistics,
+      failure classes, latency summaries and privacy checks. No address,
+      payload, key or credential is recorded.
+- [x] Dual licensing: MIT OR Apache-2.0, `LICENSE-MIT`, `LICENSE-APACHE`,
+      `NOTICE`, workspace and member metadata, README, CONTRIBUTING, license
+      decision record, CI check and Rust licensing tests. Single-author history
+      verified. Third-party licenses remain separate.
+- [x] ADR 0027 and ADR 0028; one `peer_manager` example.
+
+Explicitly not done:
+- The Linux simulation matrix was not executed; no Linux environment is available.
+- Real NAT/CGNAT/firewall, Wi-Fi/mobile continuity and two-device evidence remain
+  blocked.
+- Per-pair candidate racing and per-pair ordering inside one attempt are still
+  open (R2/R4).
+- Router assistance, interface enumeration and multipath remain planned (R6/R7).
+- No OpenMLS group encryption, language SDK or non-Windows vault.
+- CLA/DCO and trademark policy remain undecided.
+
+Round 14 makes the R2/R3/R4 mechanisms real on loopback; it does not prove better
+NAT traversal. Round 15 should target per-pair racing/ordering with Punch
+V2/V3 unchanged, then run the Linux matrix on a real Linux host.
 

@@ -5,8 +5,9 @@ pending real-device LAN/NAT/CGNAT evidence. Phase 2 identity is locally
 accepted. Phase 3 group foundation and the Round 12 topology, path, mailbox and
 ABI foundations are implemented; group encryption and language SDKs are not.
 Round 13 adds Phase A of the Adaptive Direct Connectivity roadmap: NAT behavior
-discovery, bounded observability and a Linux simulation plan. Last updated:
-2026-12-23.
+discovery, bounded observability and a Linux simulation plan. Round 14 adds the
+bounded multi-peer manager, IPv6-first family planning, adaptive cadence and
+dual licensing. Last updated: 2026-12-23.
 
 ## 1. Invariants
 
@@ -40,10 +41,10 @@ review cover that gap.
 | planned.md layer | Phase 1 crate | Status |
 | --- | --- | --- |
 | Public API | `vecspear-runtime` | `Node`, `PeerSession` |
-| Runtime | `vecspear-runtime` | Tokio-based, one session per node, explicit punch wire selection |
-| Identity | `vecspear-identity` | Ed25519 device key/id, `DeviceSigner`, encrypted `KeyStore` (v2 AEAD; DPAPI key on Windows), lifecycle rotation/revocation |
+| Runtime | `vecspear-runtime` | Tokio-based, one session per node, explicit punch wire selection; `PeerManager` bounds several peers and attempts on one shared identity |
+| Identity | `vecspear-identity` | Ed25519 device key/id, `DeviceSigner`, encrypted `KeyStore` (v2 AEAD; DPAPI key on Windows), lifecycle rotation/revocation; `NodeIdentity` shares one signer without cloning the key |
 | Discovery | `vecspear-connectivity` (tickets, peer directory) | Out-of-band signed tickets; bounded discovery records and directory (no mDNS/DHT transport, not yet consumed by the runtime) |
-| Connectivity | `vecspear-connectivity` | candidates, STUN, typed NAT behavior discovery, bounded local observability, UDP hole punching (V2 default, authenticated V3 opt-in), ticket replay policy |
+| Connectivity | `vecspear-connectivity` | candidates, STUN, typed NAT behavior discovery, bounded local observability, adaptive strategy, UDP hole punching (V2 default, authenticated V3 opt-in), ticket replay policy |
 | Transport | `vecspear-transport` | direct QUIC (quinn), framed streams, reliable messaging layer, bounded incoming and established-session resources |
 | Security | `vecspear-transport` + `vecspear-protocol` | session-bound Ed25519 auth through `DeviceSigner`; MLS later |
 | Group engine | `vecspear-group` | Foundation only: identity-bound credentials, epoch state, replay rejection; OpenMLS not integrated |
@@ -199,6 +200,8 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
    them: peers still need an out-of-band ticket exchange, and a discovery
    record is a hint, never authentication.
 4. **One session per node.** The socket is consumed by the first session.
+   `PeerManager` works around this by owning one bounded `Node` per concurrent
+   peer attempt; it is not multiplexing one socket.
 5. **TLS verifier accepts any certificate.** Authentication depends entirely on
    the VecSpear auth exchange; a bug there is a full MITM. This is recorded in
    the threat model.
@@ -250,3 +253,13 @@ SQLite (Phase 4), UniFFI/cbindgen (Phase 5).
     baseline exists yet.
 20. **The simulation matrix is unexecuted.** The Linux scripts have not run on
     this Windows host, and local namespace NATs are not carrier CGNAT.
+21. **Multi-peer means several nodes, not one multiplexed socket.** The manager
+    bounds peers and concurrent attempts, but each attempt costs a socket and a
+    task. It is not a single-endpoint session multiplexer (ADR 0027).
+22. **The adaptive strategy is a heuristic over weak evidence.** A fresh NAT
+    profile only adjusts interval, probe cap and family order within bounds;
+    stale or contradictory evidence keeps defaults. No test shows better
+    real-world traversal (ADR 0028).
+23. **`NodeConfig::identity` type changed** from `DeviceKey` to `NodeIdentity`.
+    `NodeConfig::new` still accepts a `DeviceKey`, but external code that names
+    the field type breaks. Pre-1.0, no semver promise.

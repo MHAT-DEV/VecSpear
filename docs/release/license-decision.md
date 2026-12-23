@@ -1,10 +1,33 @@
 # License decision
 
-Status: **OWNER DECISION - no license has been chosen.**
-This document only lays out realistic options and their consequences; it makes no
-recommendation.
+Status: **DECIDED (Round 14): MIT OR Apache-2.0.** The owner requested the
+dual license. Users may choose either license; they do not comply with both.
 
-Current state:
+Decision record (2026-12-23):
+
+- Repository history shows one author identity, `MHAT-DEV
+  <29307350+MHAT-DEV@users.noreply.github.com>`, so the current project code has
+  a single ownership chain and can be relicensed by the owner. No other
+  contributor's work is present in the git history.
+- Project code, examples and the C ABI are `MIT OR Apache-2.0`.
+- Third-party dependencies keep their own licenses and are not covered by the
+  project license. The inventory in `docs/release/dependency-licenses.md`
+  remains the third-party record.
+- `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE` exist. Every workspace member
+  inherits `license.workspace = true`.
+- Source files carry no SPDX headers. The existing repository convention has no
+  per-file headers, so the manifest metadata and the three root files are the
+  single declaration. New files should not invent a different convention.
+- Still open: CLA/DCO policy for future contributions, trademark policy and
+  whether a future specification uses the same license. These do not block the
+  current code license.
+
+The earlier option analysis is retained below as history.
+
+This document only lays out realistic options and their consequences; the
+original text made no recommendation.
+
+Original current state (before the decision):
 
 - No `LICENSE` file exists.
 - `Cargo.toml` has no `license` field in `[workspace.package]`; `publish = false`.
@@ -74,7 +97,10 @@ decision.
 
 ## Follow-up after the owner decides
 
-- Add the `LICENSE` file(s) and, for Apache-2.0, a `NOTICE` if needed.
-- Set `license = "..."` in `[workspace.package]` (manifest change, not done here).
-- Update `README.md` and `planned.md` (not done here).
-- Re-run `scripts/license-inventory.ps1` if dependencies change.
+Completed in Round 14:
+
+- [x] Add the `LICENSE` file(s) and, for Apache-2.0, a `NOTICE` if needed.
+- [x] Set `license = "MIT OR Apache-2.0"` in `[workspace.package]` and every member.
+- [x] Update `README.md`, `NOTICE` and `planned.md`.
+- [ ] Re-run `scripts/license-inventory.ps1` if dependencies change.
+- [ ] Decide CLA/DCO and trademark policy.

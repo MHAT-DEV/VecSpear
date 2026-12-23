@@ -1,6 +1,6 @@
 # VecSpear Testing
 
-Last executed: 2026-12-23 (Round 13; earlier recorded runs are retained below).
+Last executed: 2026-12-23 (Round 14; earlier recorded runs are retained below).
 Environment: Windows 11 (10.0.26200), Rust 1.99.1 stable, x86_64-pc-windows-msvc,
 single host. `192.168.187.1` is the LAN interface used for the recorded
 same-host LAN-address run; other virtual adapters exist. Commands run from the
@@ -12,19 +12,21 @@ repository root unless stated otherwise.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+pwsh -NoProfile -File scripts/check-licenses.ps1
 ```
 
-All three pass at integration (Lead-run). `cargo test --workspace`:
-**795 passed, 0 failed, 1 ignored** (the ignored test is the punch completion
+All checks pass at integration (Lead-run). `cargo test --workspace`:
+**823 passed, 0 failed, 1 ignored** (the ignored test is the punch completion
 benchmark). `cargo test --workspace --locked` and `--locked --offline` give the
 same result. `cargo doc --workspace --no-deps --locked --offline` with
-`RUSTDOCFLAGS=-D warnings` and `cargo audit --no-fetch` also pass.
+`RUSTDOCFLAGS=-D warnings`, `cargo audit --no-fetch` and the license script also
+pass.
 
 ## 2. Automated test inventory
 
 | Package | Binary | Tests | Result |
 | --- | --- | --- | --- |
-| vecspear-connectivity | lib | 95 (1 ignored bench) | pass |
+| vecspear-connectivity | lib | 107 (1 ignored bench) | pass |
 | vecspear-connectivity | tests/discovery.rs | 19 | pass |
 | vecspear-connectivity | tests/nat.rs | 12 | pass |
 | vecspear-connectivity | tests/no_payload_path.rs | 2 | pass |
@@ -41,6 +43,7 @@ same result. `cargo doc --workspace --no-deps --locked --offline` with
 | vecspear-connectivity | tests/replay_lifecycle.rs | 18 | pass |
 | vecspear-connectivity | tests/simulation_plan.rs | 3 | pass |
 | vecspear-core | lib | 4 | pass |
+| vecspear-core | tests/licensing.rs | 2 | pass |
 | vecspear-ffi | lib | 2 | pass |
 | vecspear-ffi | tests/abi.rs | 11 | pass |
 | vecspear-identity | lib | 37 | pass |
@@ -57,6 +60,7 @@ same result. `cargo doc --workspace --no-deps --locked --offline` with
 | vecspear-runtime | tests/identity_persistence.rs | 2 | pass |
 | vecspear-runtime | tests/identity_session.rs | 18 | pass |
 | vecspear-runtime | tests/lifecycle.rs | 14 | pass |
+| vecspear-runtime | tests/manager.rs | 14 | pass |
 | vecspear-runtime | tests/paths.rs | 6 | pass |
 | vecspear-runtime | tests/reliability.rs | 7 | pass |
 | vecspear-runtime | tests/resilience.rs | 15 | pass |
@@ -86,7 +90,7 @@ same result. `cargo doc --workspace --no-deps --locked --offline` with
 | vecspear-example-two-peers | tests/two_process.rs | 1 | pass |
 | doc-tests (all crates) | - | 3 | pass |
 
-Total: **795 automated tests, 0 failed, 1 ignored**.
+Total: **823 automated tests, 0 failed, 1 ignored**.
 
 ## 3. Coverage added or strengthened
 
@@ -151,6 +155,25 @@ Round 13 (NAT discovery, observability, simulation plan):
   and no address field in any event or snapshot.
 - **Simulation plan**: unique and bounded scenarios, required network matrix,
   and a documentation check that nested NAT is never called carrier CGNAT.
+
+Round 14 (multi-peer manager, adaptive strategy, licensing):
+
+- **Strategy**: Round 12 defaults without evidence; permissive and restrictive
+  profile effects; mapping-only evidence; stale, inconclusive, unsupported and
+  failed fallback; low/high success adjustments; observed IPv6 failures flip
+  family order but keep fallback; bounded family plans; configuration bounds;
+  no reachability claim from a profile.
+- **Peer manager**: four concurrent sessions under one shared identity;
+  duplicate registration and capacity; independent peer failure; cancellation
+  and attempt-slot release; IPv6 success; IPv6 punch timeout then IPv4; IPv6 bind
+  failure then IPv4; bounded fallback exhaustion; reconnection after failure;
+  repeated start; NAT profile changing applied cadence; bounded/private
+  aggregate snapshot; `Send + Sync`.
+- **Licensing**: both license texts, `NOTICE`, workspace declaration, every
+  member inheriting the workspace license, README declaration and preserved
+  third-party inventory.
+- **Example**: `peer_manager` runs four loopback sessions and an aggregate
+  snapshot.
 
 Connectivity and identity hardening (later sessions):
 
@@ -460,7 +483,7 @@ lines are counted and cause exit code 1.
 
 ### Workspace
 
-`cargo test --workspace`: 795 passed, 0 failed, 1 ignored (Lead-run integration;
+`cargo test --workspace`: 823 passed, 0 failed, 1 ignored (Lead-run integration;
 `--locked` and `--locked --offline` give the same result and the inventory above
 sums to the total).
 
