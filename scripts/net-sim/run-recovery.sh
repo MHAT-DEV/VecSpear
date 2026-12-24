@@ -30,14 +30,19 @@ TICKET_DIR="${VS_TICKET_DIR:-/tmp/vs-tickets}"
 }
 
 rm -rf "$TICKET_DIR"
-mkdir -p "$TICKET_DIR"
+mkdir -p "$TICKET_DIR/phase"
+PHASE_LOG="$TICKET_DIR/phase/dial.phase"
+SERVER_PHASE_LOG="$TICKET_DIR/phase/listen.phase"
+rm -f "$PHASE_LOG" "$SERVER_PHASE_LOG"
+export VS_PHASE_LOG="$PHASE_LOG"
+export VS_PHASE_TIMEOUT="${VS_PHASE_TIMEOUT:-8}"
 
 COMMON=(--bind 0.0.0.0:0 --dir "$TICKET_DIR" --attempts "$ATTEMPTS" --recovery
     --attempt-delay-ms "$DELAY_MS" --messages 2 --punch-secs 3
     --connect-secs 5 --handshake-secs 5 --wait-secs 20)
 
-CLIENT_CMD="$BIN --role dial ${COMMON[*]}"
-SERVER_CMD="$BIN --role listen ${COMMON[*]}"
+CLIENT_CMD="$BIN --role dial ${COMMON[*]} --phase-log $PHASE_LOG"
+SERVER_CMD="$BIN --role listen ${COMMON[*]} --phase-log $SERVER_PHASE_LOG"
 if [[ -n "${VS_JSON_OUT:-}" ]]; then
     mkdir -p "$VS_JSON_OUT"
     CLIENT_CMD+=" --json-out $VS_JSON_OUT/dial.jsonl"

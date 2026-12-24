@@ -1,25 +1,34 @@
-name	family	nat	loss_percent	delay_ms	jitter_ms	reorder_percent	action	description
-public_ipv4	ipv4	none	0	0	0	0	none	Two hosts on one routed segment, no NAT.
-public_ipv6	ipv6	none	0	0	0	0	none	Same segment over IPv6 ULA addresses.
-lan	ipv4	none	0	2	0	0	none	Low-latency LAN with no NAT.
-restricted_nat	ipv4	restricted	0	0	0	0	none	Masquerading router with connection tracking; approximately port-restricted cone.
-symmetric_nat	ipv4	symmetric	0	0	0	0	none	Masquerade with fully random port allocation; approximates address-and-port-dependent mapping.
-cgnat_nested	ipv4	cgnat	0	0	0	0	none	Two stacked masquerading routers. NOT a carrier CGNAT.
-udp_filter	ipv4	filter	0	0	0	0	none	Forwarding router drops unsolicited inbound UDP to the client; tracked replies still pass.
-udp_block	ipv4	block	0	0	0	0	none	All inbound UDP to the client is dropped; a negative connectivity control.
-lossy_path	ipv4	none	10	30	5	0	none	Ten percent loss with 30 ms delay and 5 ms jitter.
-reordered_path	ipv4	none	0	20	5	25	none	Twenty-five percent packet reordering with delay and jitter.
-mobile_latency	ipv4	none	2	80	20	0	none	High latency and jitter with light loss.
-address_change	ipv4	none	0	5	0	0	renumber_client	The client address is renumbered mid-run.
-address_change_both	ipv4	none	0	5	0	0	renumber_both	Both peer addresses are renumbered mid-run.
-temporary_filter	ipv4	none	0	5	0	0	filter_temporary	Inbound UDP to the client is dropped for one second mid-run.
-address_change_repeated	ipv4	none	0	5	0	0	renumber_client_repeated	The client address is renumbered twice mid-run.
-temporary_filter_long	ipv4	none	0	5	0	0	filter_temporary_long	Inbound UDP to the client is dropped for three seconds mid-run.
-temporary_filter_repeated	ipv4	none	0	5	0	0	filter_temporary_repeated	Two separate one-second inbound UDP filters mid-run.
-multi_peer_mixed	ipv4	none	0	5	0	0	none	Multi-peer mixed-condition stress; driven by the runtime stress test, not two-peers.
-recovery_renumber_client	ipv4	none	0	5	0	0	renumber_client	Two-peers recovery rounds; the client address is renumbered mid-run.
-recovery_renumber_both	ipv4	none	0	5	0	0	renumber_both	Two-peers recovery rounds; both addresses are renumbered mid-run.
-recovery_temporary_filter	ipv4	none	0	5	0	0	filter_temporary_long	Two-peers recovery rounds; inbound UDP is dropped for three seconds mid-run.
-recovery_filter_repeated	ipv4	none	0	5	0	0	filter_temporary_repeated	Two-peers recovery rounds under two separate inbound UDP filters.
-recovery_lossy_path	ipv4	none	10	30	5	0	none	Two-peers recovery rounds over loss, delay and jitter.
-recovery_renumber_client_slow	ipv4	none	0	300	20	0	renumber_client	Two-peers recovery rounds; high latency, client renumbered mid-run.
+name	family	nat	loss_percent	delay_ms	jitter_ms	reorder_percent	action	trigger_phase	description
+public_ipv4	ipv4	none	0	0	0	0	none	none	Two hosts on one routed segment, no NAT.
+public_ipv6	ipv6	none	0	0	0	0	none	none	Same segment over IPv6 ULA addresses.
+lan	ipv4	none	0	2	0	0	none	none	Low-latency LAN with no NAT.
+restricted_nat	ipv4	restricted	0	0	0	0	none	none	Masquerading router with connection tracking; approximately port-restricted cone.
+symmetric_nat	ipv4	symmetric	0	0	0	0	none	none	Masquerade with fully random port allocation; approximates address-and-port-dependent mapping.
+cgnat_nested	ipv4	cgnat	0	0	0	0	none	none	Two stacked masquerading routers. NOT a carrier CGNAT.
+udp_filter	ipv4	filter	0	0	0	0	none	none	Forwarding router drops unsolicited inbound UDP to the client; tracked replies still pass.
+udp_block	ipv4	block	0	0	0	0	none	none	All inbound UDP to the client is dropped; a negative connectivity control.
+lossy_path	ipv4	none	10	30	5	0	none	none	Ten percent loss with 30 ms delay and 5 ms jitter.
+reordered_path	ipv4	none	0	20	5	25	none	none	Twenty-five percent packet reordering with delay and jitter.
+mobile_latency	ipv4	none	2	80	20	0	none	none	High latency and jitter with light loss.
+address_change	ipv4	none	0	5	0	0	renumber_client	none	The client address is renumbered mid-run.
+address_change_both	ipv4	none	0	5	0	0	renumber_both	none	Both peer addresses are renumbered mid-run.
+temporary_filter	ipv4	none	0	5	0	0	filter_temporary	none	Inbound UDP to the client is dropped for one second mid-run.
+address_change_repeated	ipv4	none	0	5	0	0	renumber_client_repeated	none	The client address is renumbered twice mid-run.
+temporary_filter_long	ipv4	none	0	5	0	0	filter_temporary_long	none	Inbound UDP to the client is dropped for three seconds mid-run.
+temporary_filter_repeated	ipv4	none	0	5	0	0	filter_temporary_repeated	none	Two separate one-second inbound UDP filters mid-run.
+multi_peer_mixed	ipv4	none	0	5	0	0	none	none	Multi-peer mixed-condition stress; driven by the runtime stress test, not two-peers.
+recovery_renumber_client	ipv4	none	0	5	0	0	renumber_client	none	Two-peers recovery rounds; the client address is renumbered mid-run.
+recovery_renumber_both	ipv4	none	0	5	0	0	renumber_both	none	Two-peers recovery rounds; both addresses are renumbered mid-run.
+recovery_temporary_filter	ipv4	none	0	5	0	0	filter_temporary_long	none	Two-peers recovery rounds; inbound UDP is dropped for three seconds mid-run.
+recovery_filter_repeated	ipv4	none	0	5	0	0	filter_temporary_repeated	none	Two-peers recovery rounds under two separate inbound UDP filters.
+recovery_lossy_path	ipv4	none	10	30	5	0	none	none	Two-peers recovery rounds over loss, delay and jitter.
+recovery_renumber_client_slow	ipv4	none	0	300	20	0	renumber_client	none	Two-peers recovery rounds; high latency, client renumbered mid-run.
+phase_renumber_punch	ipv4	none	0	5	0	0	renumber_both	punch-started	Both addresses are renumbered when the dialer reports punch started.
+phase_renumber_quic	ipv4	none	0	5	0	0	renumber_both	quic-started	Both addresses are renumbered when the QUIC handshake starts.
+phase_blackhole_punch	ipv4	none	0	5	0	0	udp_blackhole	punch-started	All forwarding UDP is blackholed for two seconds during punching.
+phase_filter_after_ack	ipv4	none	0	5	0	0	filter_temporary	punch-ack	Inbound UDP to the client is filtered for one second after punch acknowledgement.
+phase_loss_handshake	ipv4	none	0	5	0	0	impair_handshake	quic-started	Loss, delay and jitter are applied to the client link during the QUIC handshake.
+phase_interface_flap	ipv4	none	0	5	0	0	interface_flap	quic-started	The client interface is brought down and restored during the QUIC handshake.
+phase_repeated_changes	ipv4	none	0	5	0	0	renumber_client_repeated	punch-started	The client address is renumbered twice after punching starts.
+recovery_multi_peer	ipv4	none	0	5	0	0	simultaneous_multi_peer	none	Simultaneous multi-peer recovery; driven by the runtime manager stress test, not the single-pair driver.
+recovery_under_pressure	ipv4	none	0	5	0	0	pressure_recovery	none	Recovery under attempt-permit pressure; driven by the runtime manager stress test, not the single-pair driver.

@@ -246,6 +246,22 @@ renumber() {
     ip -n "$namespace" addr del "${old}/24" dev "$device"
 }
 
+# Wait until the two-peers phase log contains the named AttemptPhase marker.
+# The log is written live from ConnectivityMetrics attempt phases; each line is
+# "<attempt>\t<phase>". Returns non-zero when the marker is not observed in time.
+wait_for_phase() {
+    local phase=$1 log=$2 timeout_s=${3:-8}
+    [[ -n "$log" ]] || return 2
+    local deadline=$((SECONDS + timeout_s))
+    while (( SECONDS <= deadline )); do
+        if [[ -f "$log" ]] && awk -F $'\t' -v p="$phase" '$NF == p { found=1 } END { exit found ? 0 : 1 }' "$log" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.01
+    done
+    return 1
+}
+
 apply_action() {
     local action=$1 nat=$2
     local server_old=10.20.0.2
@@ -305,6 +321,36 @@ EOF
                 sleep 1
             done
             ;;
+        udp_blackhole)
+            ip netns exec "$NS_R1" nft -f - <<'EOF'
+table ip vstempfilter {
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        meta l4proto udp drop
+    }
+}
+EOF
+            sleep 2
+            ip netns exec "$NS_R1" nft delete table ip vstempfilter
+            ;;
+        impair_handshake)
+            ip netns exec "$NS_CLIENT" tc qdisc replace dev vs-ca root \
+                netem loss 15% delay 40ms 15ms
+            sleep 2
+            ip netns exec "$NS_CLIENT" tc qdisc del dev vs-ca root 2>/dev/null || true
+            ;;
+        interface_flap)
+            ip -n "$NS_CLIENT" link set vs-ca down
+            sleep 1
+            ip -n "$NS_CLIENT" link set vs-ca up
+            # A link bounce flushes routes in the client namespace.
+            ip -n "$NS_CLIENT" route replace default via 10.10.0.1
+            ip -n "$NS_CLIENT" -6 route replace default via fd00:a::1 2>/dev/null || true
+            ;;
+        simultaneous_multi_peer|pressure_recovery)
+            echo "error: action $action requires the multi-peer runtime harness, not two-peers" >&2
+            return 1
+            ;;
         renumber_client_repeated)
             renumber "$NS_CLIENT" vs-ca 10.10.0.2 10.10.0.3
             sleep 1
@@ -312,6 +358,7 @@ EOF
             ;;
         *)
             echo "error: unknown action $action" >&2
+            return 1
             ;;
     esac
 }
@@ -330,12 +377,12 @@ main() {
         echo "error: unknown scenario $scenario (see scenarios.tsv)" >&2
         exit 1
     }
-    IFS=$'\t' read -r name family nat loss delay jitter reorder action description <<<"$row"
+    IFS=$'\t' read -r name family nat loss delay jitter reorder action trigger_phase description <<<"$row"
 
     build_topology "$nat" "$family"
     apply_impairment "$loss" "$delay" "$jitter" "$reorder"
 
-    echo "scenario: $name ($family, nat=$nat, loss=${loss}%, delay=${delay}ms, jitter=${jitter}ms, reorder=${reorder}%, action=$action)"
+    echo "scenario: $name ($family, nat=$nat, loss=${loss}%, delay=${delay}ms, jitter=${jitter}ms, reorder=${reorder}%, action=$action, trigger=${trigger_phase:-none})"
     echo "  $description"
     echo "  client: $CLIENT_IP / $CLIENT_IPV6"
     echo "  server: $SERVER_EXPORT / $SERVER_IPV6"
@@ -365,8 +412,19 @@ main() {
                 VS_CLIENT_IPV6="$CLIENT_IPV6" \
                 bash -c "$client_command" &
             local client_pid=$!
-            sleep 1
-            apply_action "$action" "$nat"
+            local observed=0
+            if [[ "${trigger_phase:-none}" != none ]]; then
+                if [[ -n "${VS_PHASE_LOG:-}" ]] && wait_for_phase "$trigger_phase" "$VS_PHASE_LOG" "${VS_PHASE_TIMEOUT:-8}"; then
+                    observed=1
+                fi
+                echo "PHASE_TRIGGER scenario=$name phase=$trigger_phase observed=$observed"
+                if [[ "$observed" != 1 ]]; then
+                    sleep 1
+                fi
+            else
+                sleep 1
+            fi
+            apply_action "$action" "$nat" || echo "error: action $action failed" >&2
             wait "$client_pid" || client_rc=$?
         else
             ip netns exec "$NS_CLIENT" env \

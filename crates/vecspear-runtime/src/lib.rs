@@ -40,14 +40,18 @@ use vecspear_transport::{
 pub mod manager;
 
 pub use manager::{
-    ManagerAggregateSnapshot, NatEvidenceSnapshot, PeerCountersSnapshot, PeerEvent,
-    PeerEventRecord, PeerManager, PeerManagerConfig, PeerManagerError, PeerManagerSnapshot,
-    PeerMode, PeerRegistration, PeerSnapshot, PeerState, RaceTicket, StrategySnapshot,
-    DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_COMMAND_CAPACITY, DEFAULT_COMMAND_TIMEOUT,
-    DEFAULT_IPV6_ATTEMPT_TIMEOUT, DEFAULT_MAX_CONCURRENT_ATTEMPTS, DEFAULT_MAX_PAYLOAD,
-    DEFAULT_MAX_PEERS, DEFAULT_PEER_EVENTS, DEFAULT_RETRY_BACKOFF, MAX_ATTEMPTS_PER_PEER,
-    MAX_COMMAND_CAPACITY, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_ATTEMPTS, MAX_PAYLOAD, MAX_PEERS,
-    MAX_PEER_EVENTS, MAX_RETRY_BACKOFF, MIN_PEER_EVENTS,
+    AdoptionRejectReason, AttemptCancelReason, AttemptDiagnostic, AttemptOutcome, AttemptStage,
+    AttemptSummary, AttemptTimeout, ManagerAggregateSnapshot, NatEvidenceSnapshot,
+    PathChangeReason, PathChangeSummary, PeerCountersSnapshot, PeerEvent, PeerEventRecord,
+    PeerManager, PeerManagerConfig, PeerManagerError, PeerManagerSnapshot, PeerMode,
+    PeerRegistration, PeerSnapshot, PeerState, RaceTicket, StrategySnapshot,
+    DEFAULT_ATTEMPT_DIAGNOSTICS, DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_COMMAND_CAPACITY,
+    DEFAULT_COMMAND_TIMEOUT, DEFAULT_IPV6_ATTEMPT_TIMEOUT, DEFAULT_MAX_CONCURRENT_ATTEMPTS,
+    DEFAULT_MAX_PATH_RESTARTS, DEFAULT_MAX_PAYLOAD, DEFAULT_MAX_PEERS, DEFAULT_PEER_EVENTS,
+    DEFAULT_RETRY_BACKOFF, DEFAULT_RETRY_JITTER_PERMILLE, MAX_ATTEMPTS_PER_PEER,
+    MAX_ATTEMPT_DIAGNOSTICS, MAX_COMMAND_CAPACITY, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_ATTEMPTS,
+    MAX_PATH_RESTARTS, MAX_PAYLOAD, MAX_PEERS, MAX_PEER_EVENTS, MAX_RETRY_BACKOFF,
+    MAX_RETRY_JITTER_PERMILLE, MIN_PEER_EVENTS,
 };
 
 /// QUIC transport counters exposed by [`PeerSession::stats`].
@@ -259,6 +263,14 @@ pub struct NodeConfig {
     /// default, which keeps the static [`NodeConfig::identity_generation`]
     /// snapshot behavior unchanged.
     pub identity_generation_source: Option<Arc<AtomicU64>>,
+    /// Optional bounded phase channel for one connection attempt.
+    ///
+    /// When set, [`Node::connect`] and [`Node::accept`] report coarse
+    /// [`AttemptPhase`] transitions through this sender. Sends are
+    /// non-blocking and best effort: a full channel drops the phase instead of
+    /// delaying the attempt. Phases carry no addresses, payloads, keys or
+    /// credentials; they are local diagnostics only. `None` by default.
+    pub attempt_phases: Option<tokio::sync::mpsc::Sender<AttemptPhase>>,
 }
 
 impl NodeConfig {
@@ -305,6 +317,7 @@ impl NodeConfig {
             session_binding: None,
             identity_generation: 0,
             identity_generation_source: None,
+            attempt_phases: None,
         }
     }
 
@@ -1026,6 +1039,7 @@ impl Node {
         let verify_started = Instant::now();
         let peer = self.verify_ticket(peer_ticket)?;
         self.check_admission(&peer)?;
+        note_attempt_phase(&self.config, AttemptPhase::TicketVerified);
         let ticket_verify = verify_started.elapsed();
         let replay = self.config.replay.clone();
         let attempt = match &replay {
@@ -1035,7 +1049,13 @@ impl Node {
         let socket = self.socket.take().ok_or(NodeError::SocketConsumed)?;
         let cookie = punch_cookie(&self.verified, &peer);
         let targets = self.punch_targets(&peer, lane)?;
+        note_attempt_phase(&self.config, AttemptPhase::CandidatePrepared);
+        note_attempt_phase(&self.config, AttemptPhase::PunchStarted);
         let punch = self.punch_peer(&socket, &targets, cookie, &peer).await?;
+        if punch.acks_received > 0 {
+            note_attempt_phase(&self.config, AttemptPhase::PunchAcknowledged);
+        }
+        note_attempt_phase(&self.config, AttemptPhase::PunchCompleted);
 
         let std_socket = socket.into_std()?;
         let transport = QuicTransport::new_with_signer(
@@ -1044,6 +1064,7 @@ impl Node {
             self.config.transport.clone(),
         )?
         .with_revocation(Arc::clone(&registry));
+        note_attempt_phase(&self.config, AttemptPhase::QuicStarted);
         let connection_started = Instant::now();
         let connection = match transport.connect(punch.peer_addr, peer.device_id()).await {
             Ok(connection) => connection,
@@ -1060,6 +1081,7 @@ impl Node {
                 return Err(error.into());
             }
         };
+        note_attempt_phase(&self.config, AttemptPhase::QuicConnected);
         let timings = connection.timings();
         if let Some(attempt) = attempt {
             attempt.commit();
@@ -1083,6 +1105,7 @@ impl Node {
             Arc::clone(&metrics),
         ) {
             Ok(session) => {
+                note_attempt_phase(&self.config, AttemptPhase::Authenticated);
                 metrics.record(ConnectivityEvent::ConnectionFinished {
                     duration_ms,
                     success: true,
@@ -1139,6 +1162,7 @@ impl Node {
         let verify_started = Instant::now();
         let peer = self.verify_ticket(peer_ticket)?;
         self.check_admission(&peer)?;
+        note_attempt_phase(&self.config, AttemptPhase::TicketVerified);
         let ticket_verify = verify_started.elapsed();
         let replay = self.config.replay.clone();
         let attempt = match &replay {
@@ -1148,7 +1172,13 @@ impl Node {
         let socket = self.socket.take().ok_or(NodeError::SocketConsumed)?;
         let cookie = punch_cookie(&self.verified, &peer);
         let targets = self.punch_targets(&peer, None)?;
+        note_attempt_phase(&self.config, AttemptPhase::CandidatePrepared);
+        note_attempt_phase(&self.config, AttemptPhase::PunchStarted);
         let punch = self.punch_peer(&socket, &targets, cookie, &peer).await?;
+        if punch.acks_received > 0 {
+            note_attempt_phase(&self.config, AttemptPhase::PunchAcknowledged);
+        }
+        note_attempt_phase(&self.config, AttemptPhase::PunchCompleted);
 
         let std_socket = socket.into_std()?;
         let transport = QuicTransport::new_with_signer(
@@ -1157,6 +1187,7 @@ impl Node {
             self.config.transport.clone(),
         )?
         .with_revocation(Arc::clone(&registry));
+        note_attempt_phase(&self.config, AttemptPhase::QuicStarted);
         let connection_started = Instant::now();
         let connection = match transport.accept(peer.device_id()).await {
             Ok(connection) => connection,
@@ -1173,6 +1204,7 @@ impl Node {
                 return Err(error.into());
             }
         };
+        note_attempt_phase(&self.config, AttemptPhase::QuicConnected);
         let timings = connection.timings();
         if let Some(attempt) = attempt {
             attempt.commit();
@@ -1196,6 +1228,7 @@ impl Node {
             Arc::clone(&connectivity),
         ) {
             Ok(session) => {
+                note_attempt_phase(&self.config, AttemptPhase::Authenticated);
                 connectivity.record(ConnectivityEvent::ConnectionFinished {
                     duration_ms,
                     success: true,
@@ -1215,6 +1248,13 @@ impl Node {
                 Err(error)
             }
         }
+    }
+}
+
+/// Best-effort phase report for one attempt. Never blocks or allocates.
+fn note_attempt_phase(config: &NodeConfig, phase: AttemptPhase) {
+    if let Some(tx) = &config.attempt_phases {
+        let _ = tx.try_send(phase);
     }
 }
 
@@ -1277,6 +1317,48 @@ fn open_session(
         deferred: VecDeque::new(),
         _registration: registration,
     })
+}
+
+/// Coarse stage of one direct connection attempt.
+///
+/// Reported through [`NodeConfig::attempt_phases`] when a caller opts in.
+/// The set is deliberately small and closed: it describes progress, never an
+/// address, payload, key or credential. A failed attempt is described by the
+/// returned [`NodeError`]; these values only say how far it got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AttemptPhase {
+    /// The peer ticket was verified and admission checks passed.
+    TicketVerified,
+    /// Punch targets were validated for the selected family.
+    CandidatePrepared,
+    /// UDP hole punching started.
+    PunchStarted,
+    /// The peer acknowledged the punch.
+    PunchAcknowledged,
+    /// The punch handshake completed.
+    PunchCompleted,
+    /// QUIC connect/handshake started.
+    QuicStarted,
+    /// The QUIC connection is established.
+    QuicConnected,
+    /// VecSpear authentication completed.
+    Authenticated,
+}
+
+impl AttemptPhase {
+    /// Stable lower-case label used by diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TicketVerified => "ticket",
+            Self::CandidatePrepared => "candidate",
+            Self::PunchStarted => "punch-started",
+            Self::PunchAcknowledged => "punch-ack",
+            Self::PunchCompleted => "punch-completed",
+            Self::QuicStarted => "quic-started",
+            Self::QuicConnected => "quic-connected",
+            Self::Authenticated => "authenticated",
+        }
+    }
 }
 
 /// Measured phases of one successful direct session.
@@ -2986,6 +3068,51 @@ mod tests {
         match accepted.recv_frame().await.unwrap() {
             Frame::Message(message) => assert_eq!(message.payload, b"ok"),
             other => panic!("unexpected {other:?}"),
+        }
+        accepted.close(0, "done").await;
+        connected.close(0, "done").await;
+    }
+
+    #[tokio::test]
+    async fn attempt_phase_channel_reports_ordered_live_phases() {
+        let mut a_config = config(21, loopback());
+        let mut b_config = config(22, loopback());
+        let (a_tx, a_rx) = tokio::sync::mpsc::channel(16);
+        let (b_tx, b_rx) = tokio::sync::mpsc::channel(16);
+        a_config.attempt_phases = Some(a_tx);
+        b_config.attempt_phases = Some(b_tx);
+        let a = Node::bind(a_config).await.expect("a");
+        let b = Node::bind(b_config).await.expect("b");
+        let a_ticket = a.ticket().clone();
+        let b_ticket = b.ticket().clone();
+        let (accepted, connected) = tokio::join!(a.accept(&b_ticket), b.connect(&a_ticket));
+        let accepted = accepted.expect("accept");
+        let connected = connected.expect("connect");
+
+        for mut rx in [a_rx, b_rx] {
+            let mut phases = Vec::new();
+            while let Ok(phase) = rx.try_recv() {
+                phases.push(phase);
+            }
+            for required in [
+                AttemptPhase::TicketVerified,
+                AttemptPhase::CandidatePrepared,
+                AttemptPhase::PunchStarted,
+                AttemptPhase::PunchAcknowledged,
+                AttemptPhase::PunchCompleted,
+                AttemptPhase::QuicStarted,
+                AttemptPhase::QuicConnected,
+                AttemptPhase::Authenticated,
+            ] {
+                assert!(
+                    phases.contains(&required),
+                    "missing {required:?} in {phases:?}"
+                );
+            }
+            assert!(
+                phases.windows(2).all(|pair| pair[0] <= pair[1]),
+                "phase order regressed: {phases:?}"
+            );
         }
         accepted.close(0, "done").await;
         connected.close(0, "done").await;

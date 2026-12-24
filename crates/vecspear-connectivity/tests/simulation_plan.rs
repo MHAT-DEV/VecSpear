@@ -18,6 +18,7 @@ struct Scenario {
     jitter_ms: u32,
     reorder_percent: u32,
     action: String,
+    trigger_phase: String,
     description: String,
 }
 
@@ -37,12 +38,12 @@ fn scenarios() -> Vec<Scenario> {
     let header = lines.next().expect("manifest header");
     assert_eq!(
         header,
-        "name\tfamily\tnat\tloss_percent\tdelay_ms\tjitter_ms\treorder_percent\taction\tdescription"
+        "name\tfamily\tnat\tloss_percent\tdelay_ms\tjitter_ms\treorder_percent\taction\ttrigger_phase\tdescription"
     );
     let mut parsed = Vec::new();
     for (index, line) in lines.enumerate() {
         let fields: Vec<&str> = line.split('\t').collect();
-        assert_eq!(fields.len(), 9, "line {}: {line}", index + 2);
+        assert_eq!(fields.len(), 10, "line {}: {line}", index + 2);
         parsed.push(Scenario {
             name: fields[0].to_string(),
             family: fields[1].to_string(),
@@ -52,7 +53,8 @@ fn scenarios() -> Vec<Scenario> {
             jitter_ms: fields[5].parse().expect("jitter ms"),
             reorder_percent: fields[6].parse().expect("reorder percent"),
             action: fields[7].to_string(),
-            description: fields[8].to_string(),
+            trigger_phase: fields[8].to_string(),
+            description: fields[9].to_string(),
         });
     }
     parsed
@@ -97,6 +99,11 @@ fn manifest_is_unique_and_bounded() {
                     | "filter_temporary"
                     | "filter_temporary_long"
                     | "filter_temporary_repeated"
+                    | "udp_blackhole"
+                    | "impair_handshake"
+                    | "interface_flap"
+                    | "simultaneous_multi_peer"
+                    | "pressure_recovery"
             ),
             "{}",
             scenario.action
@@ -107,6 +114,26 @@ fn manifest_is_unique_and_bounded() {
         assert!(scenario.reorder_percent <= 100);
         if scenario.reorder_percent > 0 {
             assert!(scenario.delay_ms > 0, "reordering needs delay");
+        }
+        assert!(
+            matches!(
+                scenario.trigger_phase.as_str(),
+                "none"
+                    | "ticket"
+                    | "candidate"
+                    | "punch-started"
+                    | "punch-ack"
+                    | "punch-completed"
+                    | "quic-started"
+                    | "quic-connected"
+                    | "authenticated"
+            ),
+            "{} trigger_phase {}",
+            scenario.name,
+            scenario.trigger_phase
+        );
+        if scenario.trigger_phase != "none" {
+            assert_ne!(scenario.action, "none", "{}", scenario.name);
         }
         assert!(!scenario.description.is_empty());
     }
@@ -132,6 +159,15 @@ fn manifest_covers_the_required_matrix() {
         "temporary_filter",
         "recovery_renumber_both",
         "recovery_temporary_filter",
+        "phase_renumber_punch",
+        "phase_renumber_quic",
+        "phase_blackhole_punch",
+        "phase_filter_after_ack",
+        "phase_loss_handshake",
+        "phase_interface_flap",
+        "phase_repeated_changes",
+        "recovery_multi_peer",
+        "recovery_under_pressure",
     ] {
         assert!(names.contains(required), "missing {required}");
     }
@@ -180,4 +216,17 @@ fn documentation_does_not_claim_carrier_equivalence() {
         .expect("simulation runner");
     assert!(runner.contains("scenarios.tsv"));
     assert!(runner.contains("netns"));
+    assert!(runner.contains("wait_for_phase"));
+    assert!(runner.contains("PHASE_TRIGGER"));
+    assert!(runner.contains("udp_blackhole"));
+    assert!(runner.contains("impair_handshake"));
+    assert!(runner.contains("interface_flap"));
+    let matrix = std::fs::read_to_string(repository_path("scripts/net-sim/run-recovery-matrix.sh"))
+        .expect("simulation matrix runner");
+    assert!(matrix.contains("RESULT scenario="));
+    assert!(matrix.contains("status=SKIP"));
+    assert!(readme.contains("PHASE_TRIGGER"));
+    let harness = std::fs::read_to_string(repository_path("examples/two-peers/src/main.rs"))
+        .expect("two-peers harness");
+    assert!(harness.contains("phase_log"));
 }

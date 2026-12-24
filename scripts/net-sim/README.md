@@ -24,6 +24,13 @@ the namespaces only carry UDP probes and test traffic between the two peers.
 - The portable half is `crates/vecspear-connectivity/tests/simulation_plan.rs`.
   It parses `scenarios.tsv` on every platform and checks the scenario schema,
   bounds and required inventory.
+- Round 22 was re-executed on 2026-12-24 in the same WSL2 environment: all 13
+  two-peers recovery and phase-triggered rows passed, each of the 7 phase rows
+  with `observed=1`, and `recovery_multi_peer` / `recovery_under_pressure`
+  were recorded as `SKIP` because they belong to the runtime manager stress
+  harness. `phase_renumber_punch` and `recovery_renumber_client_slow` recorded
+  a `quic` phase timeout before a later attempt succeeded. VMware was not
+  executed in Round 22 and no VMware result is claimed.
 - A local namespace topology is an approximation. `symmetric_nat` uses
   nftables `masquerade fully-random`; `restricted_nat` is a masquerading router
   with conntrack. Neither is carrier CGNAT, and no result from these scenarios
@@ -55,10 +62,18 @@ bash run.sh lossy_path \
 ```
 
 The scenario manifest has columns for family, NAT mode, loss, delay, jitter,
-reordering, a mid-run action and a description. Commands receive `VS_SCENARIO`,
-`VS_SERVER_IP`, `VS_SERVER_IPV6`, `VS_CLIENT_IP` and `VS_CLIENT_IPV6` in their
-environment. The optional server command is started first and terminated when
-the client command exits.
+reordering, a mid-run action, a trigger phase and a description. Commands
+receive `VS_SCENARIO`, `VS_SERVER_IP`, `VS_SERVER_IPV6`, `VS_CLIENT_IP` and
+`VS_CLIENT_IPV6` in their environment. The optional server command is started
+first and terminated when the client command exits.
+
+For `trigger_phase` rows the driver reads `VS_PHASE_LOG`, which the two-peers
+harness writes live from attempt phase events (`<attempt>\t<phase>` per line),
+and applies the action only after that phase appears. It prints
+`PHASE_TRIGGER scenario=<name> phase=<phase> observed=<0|1>`; a missing marker
+is bounded by `VS_PHASE_TIMEOUT` (default 8 seconds) and recorded as a failed
+trigger. The harness records the failing attempt phase and the recovery
+outcome in its existing summary.
 
 ## Scenarios
 
@@ -86,6 +101,34 @@ bash run.sh recovery_renumber_both \
 The row's action runs one second after the client starts, so the renumber or
 filter lands between recovery rounds. These are namespace simulations, not
 carrier or Wi-Fi/mobile evidence.
+
+### Phase-triggered rows
+
+`phase_*` rows use the same two-peers harness with `--phase-log` and a
+`trigger_phase` value:
+
+| Scenario | Action | Trigger |
+| --- | --- | --- |
+| `phase_renumber_punch` | renumber both peers | `punch-started` |
+| `phase_renumber_quic` | renumber both peers | `quic-started` |
+| `phase_blackhole_punch` | drop all forwarding UDP for 2 s | `punch-started` |
+| `phase_filter_after_ack` | temporary inbound UDP filter | `punch-ack` |
+| `phase_loss_handshake` | loss/delay/jitter on the client link | `quic-started` |
+| `phase_interface_flap` | client link down then up | `quic-started` |
+| `phase_repeated_changes` | renumber the client twice | `punch-started` |
+
+`run-recovery.sh` creates a per-run phase directory, passes separate phase logs
+to the dialer and listener, and exports the dialer log as `VS_PHASE_LOG`.
+`run-recovery-matrix.sh` runs the recovery and phase rows and prints one line
+per scenario:
+
+```text
+RESULT scenario=<name> status=<PASS|FAIL|SKIP> observed_phase=<0|1|n/a> failed_phases=<...> summary=...
+```
+
+`recovery_multi_peer` and `recovery_under_pressure` are runtime manager stress
+rows: the single-pair driver has no topology for them, so the matrix records
+them as `SKIP` and points to the `vecspear-runtime` manager stress tests.
 
 ## Address plan
 

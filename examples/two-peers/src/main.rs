@@ -137,6 +137,12 @@ struct Args {
     /// or filter the path.
     #[arg(long, default_value_t = 0)]
     attempt_delay_ms: u64,
+    /// Append live attempt phases to this file (`attempt<TAB>phase` per line).
+    ///
+    /// The net-sim scripts use it to act during a named phase instead of
+    /// guessing with sleeps. No address or secret is written.
+    #[arg(long)]
+    phase_log: Option<PathBuf>,
     /// Messages sent in each direction per attempt.
     #[arg(long, default_value_t = 3)]
     messages: u32,
@@ -860,6 +866,26 @@ async fn run_attempt(
     config.transport.connect_timeout = Duration::from_secs(args.connect_secs);
     config.transport.handshake_timeout = Duration::from_secs(args.handshake_secs);
     config.replay = Some(replay.clone());
+    if let Some(path) = args.phase_log.clone() {
+        let (phase_tx, mut phase_rx) = tokio::sync::mpsc::channel(16);
+        config.attempt_phases = Some(phase_tx);
+        let attempt_no = attempt;
+        tokio::spawn(async move {
+            use std::io::Write as _;
+            let mut file = match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(_) => return,
+            };
+            while let Some(phase) = phase_rx.recv().await {
+                let _ = writeln!(file, "{attempt_no}\t{}", phase.as_str());
+                let _ = file.flush();
+            }
+        });
+    }
 
     let mut phases = Phases::default();
     let node = match Node::bind(config).await {

@@ -975,6 +975,177 @@ Implementation order: this plan, git synchronization, Windows adapter seams
 and tests, recovery trial matrix, cross-environment routing probe, V3 evidence,
 platform readiness docs, persistence docs, verification, commit.
 
+### 12.16 Round 22 plan --- Path resilience, diagnostics and scalability
+
+Status: COMPLETE on 2026-12-24, continuing Round 21 at commit `1de4361`.
+Historical sections above are retained unchanged.
+
+Results recorded for this round:
+
+- Path resilience: a per-peer path epoch and watch cancel in-flight
+  prepare/bind, punch, QUIC connect/handshake, authentication and adoption,
+  close all lanes and sockets, enforce `max_path_restarts`, and re-check
+  generation and the explicit attempt epoch under the slot lock before adoption.
+  Deterministic tests cover invalidation during punch, before adoption, stale
+  generation/epoch rejection, restart budgets, cancellation and fresh-ticket
+  recovery. A normal reconnect after a stale `Reconnecting` state now resumes
+  rather than exiting its attempt loop.
+- Diagnostics: bounded per-attempt ring plus saturating `AttemptSummary`,
+  explicit path epoch, lane and bounded phase/timeout/adoption/cancel fields,
+  success metrics from `SessionMetrics`; snapshots and diagnostics carry no
+  addresses, payloads or secrets. `NodeConfig::attempt_phases` emits ordered
+  live `AttemptPhase` events and the two-peers example writes them to
+  `--phase-log`.
+- Scale measurement on this Windows host (loopback, 4 worker threads, one-time
+  smoke labelled `smoke`): 2, 4, 8, 16 and 32 peers connected 100% with
+  one lane and one attempt per connection; 32 peers used about 7.43 MB peak
+  heap, 7.24 MB steady heap, 192 alive tasks, 64 UDP sockets, 342-byte encoded
+  tickets, 8448 total queue capacity, 0 queue rejections, and about 320 ms for
+  one peer's fresh-ticket recovery while the other 31 sessions stayed up.
+  Three repeated trials per size also passed; later 32-peer trials settled near
+  1.6-1.8 MB heap. These are host-local measurements, not capacity claims.
+  IPv6 loopback smoke passed.
+- Network simulation in WSL2 Ubuntu 26.04 (kernel 6.18.26.1) on 2026-12-24:
+  all 13 two-peers recovery and phase-triggered rows passed; all 7 phase
+  triggers reported `observed=1`; `phase_renumber_punch` and
+  `recovery_renumber_client_slow` recorded a `quic` phase timeout before a later
+  attempt succeeded. `recovery_multi_peer` and `recovery_under_pressure` were
+  recorded `SKIP` (runtime manager stress harness, not the single-pair driver).
+  VMware was not executed and is not claimed.
+- Gates on Windows: `cargo fmt --check`, strict Clippy all targets, workspace
+  tests (including doc tests), Rustdoc with `-D warnings`, licenses and
+  `cargo audit` passed. The seven-job CI workflow structure is preserved and
+  the documentation job now sets `RUSTDOCFLAGS=-D warnings`. Linux WSL2 build
+  and the matrix run succeeded; remote GitHub Actions results are not claimed.
+
+
+Goal: make an in-flight attempt react correctly when the network changes,
+record bounded per-attempt evidence for every terminal path, and measure what
+the manager actually uses at 2, 4, 8, 16 and 32 peers. Reliability and correct
+lifecycle behavior outrank feature count.
+
+Dependencies:
+- Round 21 recovery tickets, generation checks, bounded race lanes, OS network
+  event adapters and the Linux net-sim lab are the base. No new external crate
+  is planned; memory and CPU are read from the OS or a test allocator.
+- Direct P2P payload transport only; QUIC-first; no relay, TURN or proxy.
+  Punch V2/V3 wire compatibility, DeviceIdentity, revocation, replay
+  protection and generation checks stay unchanged.
+
+#### A (P0) --- In-flight path recovery
+
+The manager learns about path changes through a bounded per-peer epoch that
+is bumped by network events (address change, interface loss/restoration,
+degraded path). An attempt captures the epoch when it starts and is cancelled
+when the epoch moves:
+- candidate preparation and bind;
+- UDP punch and punch acknowledgement;
+- QUIC connect/handshake;
+- VecSpear authentication;
+- session adoption.
+
+Rules:
+- Cancelling an attempt aborts every lane and closes its socket; a cancelled
+  attempt can never adopt a session. Adoption re-checks generation *and*
+  epoch under the slot lock.
+- A path change does not bump the recovery generation. It discards a fresh
+  ticket that was issued for the old path (a new authenticated ticket is
+  required for the next attempt) and is retried with bounded, jittered
+  backoff.
+- Path restarts have their own small budget (`max_path_restarts`) so network
+  flaps cannot loop forever, and they never bypass `max_attempts`.
+- Punch timeout and QUIC handshake timeout stay distinct in the recorded
+  evidence, even though both map to the existing `Timeout` failure class.
+- Retry jitter is derived from peer id, generation, attempt and epoch, so
+  retries are bounded and peers do not retry in lockstep.
+- Existing V2/V3 punch behavior is untouched: this is lifecycle handling
+  around an attempt, not a wire change.
+
+Acceptance: deterministic tests for invalidation during punch, during QUIC
+handshake and before adoption; a stale epoch/generation cannot replace a
+newer session; repeated path changes stop at the budget; punch and handshake
+timeouts are distinguishable in diagnostics; V2/V3 tests still pass.
+
+#### B (P0) --- Per-attempt diagnostics
+
+Add a bounded local attempt log plus aggregate counters per peer and for the
+manager snapshot. Each terminal record carries only non-secret fields:
+- peer id and attempt number, recovery generation, lane index and lane count;
+- candidate family (IPv4/IPv6) and terminal phase
+  (ticket, candidate, punch, punch-ack, QUIC connect, QUIC handshake,
+  authentication, adoption, resource, other);
+- punch timeout class and counters (probes/acks) when a punch timed out;
+- QUIC/authentication timeout kinds;
+- adoption accepted/rejected reason;
+- cancellation/recovery reason;
+- outcome and duration; for success, punch/QUIC/auth durations and punch
+  packet counters from `SessionMetrics`.
+
+Never recorded: raw IP addresses, payload bytes, private keys, credentials or
+error strings from a peer. The history is a fixed-capacity ring
+(default 32 per peer, 0 disables history, hard cap 256); counters are fixed
+size. Recording happens under the existing slot lock without I/O, awaits or
+allocation beyond the ring push, so connection timing is not materially
+changed.
+
+Acceptance: every terminal and cancellation variant is covered by a
+deterministic test; a snapshot contains no address or secret; the ring and
+counters stay bounded under repeated failures.
+
+#### C (P1) --- Scalability and resource instrumentation
+
+Extend the manager stress coverage to 2, 4, 8, 16 and 32 peers and report:
+peak and steady-state heap, wall time/CPU, alive tasks, active sockets, active
+lanes, attempts per connection, ticket overhead, recovery latency, success
+and timeout rates, queue capacity used and rejected operations. One-time
+smoke runs are labelled separately from repeated trials. Local simulation is
+not evidence of production capacity.
+
+Acceptance: one repeatable test entry point prints a table per peer count;
+bounds (peers, lanes, queues, sockets) are asserted; the default test suite
+stays fast and deterministic, with larger runs opt-in or ignored by default.
+
+#### D (P1) --- Network recovery matrix
+
+Extend the net-sim manifest and driver with phase-triggered actions:
+renumber during punch, renumber during QUIC handshake, UDP blackhole during
+punch, filtering after punch acknowledgement, loss/jitter during handshake,
+interface loss and restoration, repeated changes, simultaneous multi-peer
+recovery and recovery under resource pressure. The two-peers harness writes a
+live phase marker (derived from connectivity metrics) so the script acts in
+the intended phase; each run records the exact phase that failed and whether
+recovery succeeded.
+
+Acceptance: every scenario has a manifest row, a bounded duration and a
+recorded PASS/FAIL/SKIP with the observed phase. WSL2 runs use the netns
+wrapper; VMware is only claimed when it actually ran there.
+
+#### E (P1) --- CI reliability
+
+Keep the repaired seven-job CI structure (fmt, build on Linux+Windows, clippy
+on Linux+Windows, test on Linux+Windows, docs, audit, licenses). Linux and
+Windows stay required. Strict Clippy (`-D warnings`) and Rustdoc
+(`-D warnings`) stay. No macOS job is added. New deterministic tests join the
+existing test job; environment-dependent stress and net-sim scenarios stay
+out of CI or behind an explicit ignore. No `continue-on-error`.
+
+Acceptance: all seven jobs pass on both platforms; no new job and no masked
+failure.
+
+Non-negotiable invariants: direct P2P payload transport only; QUIC-first; no
+relay/TURN/proxy; no silent downgrade; Punch V2/V3 compatibility; preserved
+DeviceIdentity, revocation, replay and generation checks; typed errors,
+bounded resources and cancellation safety; no homemade cryptography; no
+unsupported platform or network claims.
+
+Deferred: adaptive Punch V3, shared-socket punching, multipath, router
+assistance and relay infrastructure. Only investigated if current evidence
+shows a concrete need.
+
+Implementation order: this plan section, attempt epoch and cancellation,
+diagnostics, focused tests, scalability instrumentation, net-sim matrix,
+Windows/WSL2 verification, planned.md status, commit.
+
 ## 12A. Legacy product phase plan (superseded; retained for history)
 
 ### Phase 0 --- Repository and Architecture Foundation

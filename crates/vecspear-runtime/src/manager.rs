@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 use vecspear_connectivity::candidate::{Candidate, CandidatePolicy};
@@ -25,7 +25,7 @@ use vecspear_connectivity::observability::{
     AddressFamily, ConnectivityMetrics, ConnectivitySnapshot, FailureClass, LatencySummary,
     LatencyWindow, ObservabilityConfig,
 };
-use vecspear_connectivity::punch::{PunchConfig, PunchWire};
+use vecspear_connectivity::punch::{PunchConfig, PunchError, PunchTimeoutClass, PunchWire};
 use vecspear_connectivity::recovery::{
     RecoveryTicketBook, RecoveryTicketConfig, RecoveryTicketError, RecoveryTicketGrant,
     RecoveryTicketMetrics,
@@ -42,9 +42,13 @@ use vecspear_transport::resume::{DedupOutcome, InboundDedup, OutboundState, Outb
 use vecspear_transport::TransportConfig;
 
 use crate::{
-    MessageId, Node, NodeConfig, NodeError, NodeIdentity, PathPolicy, PeerSession, ReconnectPolicy,
+    AttemptPhase, MessageId, Node, NodeConfig, NodeError, NodeIdentity, PathPolicy, PeerSession,
+    ReconnectPolicy,
 };
-use vecspear_transport::{CloseReason, PathDiagnostics, PathEvent, PathFailureKind, PathState};
+use vecspear_transport::{
+    CloseReason, NetworkEvent, PathDiagnostics, PathEvent, PathFailureKind, PathState,
+    TransportError,
+};
 
 /// Default maximum number of registered peers.
 pub const DEFAULT_MAX_PEERS: usize = 8;
@@ -68,6 +72,18 @@ pub const DEFAULT_IPV6_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(200);
 /// Maximum delay between attempt rounds.
 pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+/// Default number of in-flight attempts that may be restarted after a path change.
+pub const DEFAULT_MAX_PATH_RESTARTS: u8 = 4;
+/// Hard maximum path restarts per connection run.
+pub const MAX_PATH_RESTARTS: u8 = 16;
+/// Default retry jitter, in permille of the base delay (±20%).
+pub const DEFAULT_RETRY_JITTER_PERMILLE: u32 = 200;
+/// Maximum retry jitter, in permille of the base delay (±100%).
+pub const MAX_RETRY_JITTER_PERMILLE: u32 = 1000;
+/// Default number of per-peer attempt diagnostics kept in memory.
+pub const DEFAULT_ATTEMPT_DIAGNOSTICS: usize = 32;
+/// Hard maximum number of per-peer attempt diagnostics.
+pub const MAX_ATTEMPT_DIAGNOSTICS: usize = 256;
 /// Default timeout for one manager command.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum timeout for one manager command.
@@ -372,6 +388,21 @@ pub struct PeerManagerConfig {
     pub ipv6_attempt_timeout: Duration,
     /// Delay between attempt rounds.
     pub retry_backoff: Duration,
+    /// Maximum number of attempts restarted because the network path changed.
+    ///
+    /// A path restart also consumes the attempt budget, so flaps are bounded
+    /// twice. `0` stops treating path changes as a reason to restart.
+    pub max_path_restarts: u8,
+    /// Retry jitter in permille of the base delay (`0` disables, `1000` = ±100%).
+    ///
+    /// Jitter is derived from peer id, generation, attempt and path epoch so
+    /// peers do not retry in lockstep and tests stay deterministic.
+    pub retry_jitter_permille: u32,
+    /// Per-peer attempt diagnostic history capacity (`0` disables history).
+    ///
+    /// Aggregate counters are always kept, are fixed size, and never contain
+    /// addresses, payloads, keys or credentials.
+    pub attempt_diagnostics: usize,
     /// Timeout for one actor command.
     pub command_timeout: Duration,
     /// Bounded command channel capacity per peer.
@@ -436,6 +467,9 @@ impl Default for PeerManagerConfig {
             attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
             ipv6_attempt_timeout: DEFAULT_IPV6_ATTEMPT_TIMEOUT,
             retry_backoff: DEFAULT_RETRY_BACKOFF,
+            max_path_restarts: DEFAULT_MAX_PATH_RESTARTS,
+            retry_jitter_permille: DEFAULT_RETRY_JITTER_PERMILLE,
+            attempt_diagnostics: DEFAULT_ATTEMPT_DIAGNOSTICS,
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             max_payload: DEFAULT_MAX_PAYLOAD,
@@ -485,6 +519,15 @@ impl PeerManagerConfig {
         }
         if self.retry_backoff > MAX_RETRY_BACKOFF {
             return Err("retry backoff out of bounds");
+        }
+        if self.max_path_restarts > MAX_PATH_RESTARTS {
+            return Err("path restarts out of bounds");
+        }
+        if self.retry_jitter_permille > MAX_RETRY_JITTER_PERMILLE {
+            return Err("retry jitter out of bounds");
+        }
+        if self.attempt_diagnostics > MAX_ATTEMPT_DIAGNOSTICS {
+            return Err("attempt diagnostics out of bounds");
         }
         if self.command_timeout.is_zero() || self.command_timeout > MAX_COMMAND_TIMEOUT {
             return Err("command timeout out of bounds");
@@ -839,6 +882,11 @@ pub enum PeerEvent {
         /// Family of the discarded attempt.
         family: AddressFamily,
     },
+    /// A network path change invalidated in-flight work for this peer.
+    PathInvalidated {
+        /// Kind of change; never an address.
+        reason: PathChangeReason,
+    },
     /// A fresh recovery ticket was accepted for the current generation.
     RecoveryTicketAccepted {
         /// Recovery generation it is bound to.
@@ -939,6 +987,371 @@ pub struct PeerEventRecord {
     pub event: PeerEvent,
 }
 
+/// Terminal phase of one managed connection attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptStage {
+    /// Ticket verification, replay or revocation.
+    Ticket,
+    /// Candidate preparation or socket bind.
+    Candidate,
+    /// UDP punch.
+    Punch,
+    /// Punch acknowledgement/handshake.
+    PunchAck,
+    /// QUIC connect.
+    QuicConnect,
+    /// QUIC handshake.
+    QuicHandshake,
+    /// VecSpear authentication.
+    Authentication,
+    /// Session adoption by the manager.
+    Adoption,
+    /// Local resource limit or queue.
+    Resource,
+    /// Anything else.
+    Other,
+}
+
+impl AttemptStage {
+    /// Stable lower-case label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ticket => "ticket",
+            Self::Candidate => "candidate",
+            Self::Punch => "punch",
+            Self::PunchAck => "punch-ack",
+            Self::QuicConnect => "quic-connect",
+            Self::QuicHandshake => "quic-handshake",
+            Self::Authentication => "authentication",
+            Self::Adoption => "adoption",
+            Self::Resource => "resource",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Timeout that ended an attempt, when the terminal cause was a deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptTimeout {
+    /// UDP punch deadline.
+    Punch,
+    /// Punch deadline after the peer was heard but before completion.
+    PunchAck,
+    /// QUIC connect deadline.
+    QuicConnect,
+    /// QUIC handshake deadline.
+    QuicHandshake,
+    /// VecSpear authentication deadline.
+    Authentication,
+}
+
+impl AttemptTimeout {
+    /// Stable lower-case label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Punch => "punch",
+            Self::PunchAck => "punch-ack",
+            Self::QuicConnect => "quic-connect",
+            Self::QuicHandshake => "quic-handshake",
+            Self::Authentication => "authentication",
+        }
+    }
+}
+
+/// Why an attempt stopped before its own result arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptCancelReason {
+    /// Application cancel or remove.
+    Requested,
+    /// Manager shutdown.
+    Shutdown,
+    /// A network path change invalidated the attempt.
+    PathChanged,
+    /// A newer attempt or generation superseded it.
+    Superseded,
+    /// A sibling lane won the race.
+    RaceLost,
+    /// The recovery round exhausted its budget.
+    RecoveryAbandoned,
+}
+
+impl AttemptCancelReason {
+    /// Stable lower-case label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Shutdown => "shutdown",
+            Self::PathChanged => "path-changed",
+            Self::Superseded => "superseded",
+            Self::RaceLost => "race-lost",
+            Self::RecoveryAbandoned => "recovery-abandoned",
+        }
+    }
+}
+
+/// How one attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    /// A session was adopted.
+    Succeeded,
+    /// A non-timeout failure.
+    Failed,
+    /// A deadline expired.
+    TimedOut,
+    /// Cancelled by the caller or a path change.
+    Cancelled,
+    /// Discarded because its generation was no longer current.
+    Stale,
+    /// Discarded because the path epoch moved.
+    Invalidated,
+}
+
+impl AttemptOutcome {
+    /// Stable lower-case label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed-out",
+            Self::Cancelled => "cancelled",
+            Self::Stale => "stale",
+            Self::Invalidated => "invalidated",
+        }
+    }
+}
+
+/// Why a completed session was rejected during adoption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptionRejectReason {
+    /// The recovery generation moved on.
+    StaleGeneration,
+    /// The network path epoch moved on.
+    StalePath,
+    /// The peer was no longer connecting, racing or recovering.
+    NotCurrent,
+}
+
+impl AdoptionRejectReason {
+    /// Stable lower-case label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StaleGeneration => "stale-generation",
+            Self::StalePath => "stale-path",
+            Self::NotCurrent => "not-current",
+        }
+    }
+}
+
+/// One bounded, non-secret attempt record.
+///
+/// It never carries an address, payload, key, credential or peer error string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptDiagnostic {
+    /// Peer this attempt belonged to.
+    pub peer_id: DeviceId,
+    /// One-based attempt number inside the current generation.
+    pub attempt: u8,
+    /// Recovery generation at attempt start.
+    pub generation: u64,
+    /// Path epoch at attempt start.
+    pub path_epoch: u64,
+    /// Race lane index, when the attempt ran in a race.
+    pub lane: Option<u8>,
+    /// Number of lanes in the race (`1` for a single attempt).
+    pub lanes: u8,
+    /// Candidate family, when known.
+    pub family: Option<AddressFamily>,
+    /// Terminal phase.
+    pub stage: AttemptStage,
+    /// Timeout kind, when the terminal cause was a deadline.
+    pub timeout: Option<AttemptTimeout>,
+    /// Punch timeout class, when punching timed out.
+    pub punch_timeout: Option<PunchTimeoutClass>,
+    /// Punch probes sent before the terminal event.
+    pub punch_probes_sent: u32,
+    /// Punch probes received before the terminal event.
+    pub punch_probes_received: u32,
+    /// Punch ACKs received before the terminal event.
+    pub punch_acks_received: u32,
+    /// Adoption result, for attempts that reached adoption.
+    pub adoption: Option<Result<(), AdoptionRejectReason>>,
+    /// Cancellation reason, when the attempt was cancelled.
+    pub cancel: Option<AttemptCancelReason>,
+    /// Terminal outcome.
+    pub outcome: AttemptOutcome,
+    /// Total attempt duration.
+    pub duration_ms: u64,
+    /// Punch duration on success.
+    pub punch_ms: u64,
+    /// QUIC duration on success.
+    pub quic_ms: u64,
+    /// Authentication duration on success.
+    pub auth_ms: u64,
+}
+
+/// Fixed-size aggregate of attempt diagnostics for one peer or the manager.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttemptSummary {
+    /// Terminal attempt records captured.
+    pub recorded: u64,
+    /// Attempts adopted.
+    pub succeeded: u64,
+    /// Non-timeout failures.
+    pub failed: u64,
+    /// Deadline expiries.
+    pub timed_out: u64,
+    /// Caller or path cancellations.
+    pub cancelled: u64,
+    /// Stale-generation discards.
+    pub stale: u64,
+    /// Path-epoch invalidations.
+    pub invalidated: u64,
+    /// Punch timeouts.
+    pub punch_timeouts: u64,
+    /// Punch timeouts after the peer was heard.
+    pub punch_ack_timeouts: u64,
+    /// QUIC connect timeouts.
+    pub quic_connect_timeouts: u64,
+    /// QUIC handshake timeouts.
+    pub quic_handshake_timeouts: u64,
+    /// Authentication timeouts.
+    pub authentication_timeouts: u64,
+    /// Sessions adopted.
+    pub adopted: u64,
+    /// Sessions rejected during adoption.
+    pub adoption_rejected: u64,
+    /// Attempts restarted after a path change.
+    pub path_restarts: u64,
+    /// Path restarts dropped after exhausting their budget.
+    pub path_restarts_exhausted: u64,
+    /// Retry delays that applied jitter.
+    pub jittered_retries: u64,
+    /// Highest race lane count observed.
+    pub max_lanes: u8,
+    /// Sum of punch durations on success.
+    pub punch_ms_total: u64,
+    /// Sum of QUIC durations on success.
+    pub quic_ms_total: u64,
+    /// Sum of authentication durations on success.
+    pub auth_ms_total: u64,
+}
+
+impl AttemptSummary {
+    fn record(&mut self, diagnostic: &AttemptDiagnostic) {
+        self.recorded = self.recorded.saturating_add(1);
+        match diagnostic.outcome {
+            AttemptOutcome::Succeeded => self.succeeded = self.succeeded.saturating_add(1),
+            AttemptOutcome::Failed => self.failed = self.failed.saturating_add(1),
+            AttemptOutcome::TimedOut => self.timed_out = self.timed_out.saturating_add(1),
+            AttemptOutcome::Cancelled => self.cancelled = self.cancelled.saturating_add(1),
+            AttemptOutcome::Stale => self.stale = self.stale.saturating_add(1),
+            AttemptOutcome::Invalidated => self.invalidated = self.invalidated.saturating_add(1),
+        }
+        match diagnostic.timeout {
+            Some(AttemptTimeout::Punch) => {
+                self.punch_timeouts = self.punch_timeouts.saturating_add(1)
+            }
+            Some(AttemptTimeout::PunchAck) => {
+                self.punch_ack_timeouts = self.punch_ack_timeouts.saturating_add(1);
+            }
+            Some(AttemptTimeout::QuicConnect) => {
+                self.quic_connect_timeouts = self.quic_connect_timeouts.saturating_add(1);
+            }
+            Some(AttemptTimeout::QuicHandshake) => {
+                self.quic_handshake_timeouts = self.quic_handshake_timeouts.saturating_add(1);
+            }
+            Some(AttemptTimeout::Authentication) => {
+                self.authentication_timeouts = self.authentication_timeouts.saturating_add(1);
+            }
+            None => {}
+        }
+        match diagnostic.adoption {
+            Some(Ok(())) => self.adopted = self.adopted.saturating_add(1),
+            Some(Err(_)) => self.adoption_rejected = self.adoption_rejected.saturating_add(1),
+            None => {}
+        }
+        self.max_lanes = self.max_lanes.max(diagnostic.lanes);
+        self.punch_ms_total = self.punch_ms_total.saturating_add(diagnostic.punch_ms);
+        self.quic_ms_total = self.quic_ms_total.saturating_add(diagnostic.quic_ms);
+        self.auth_ms_total = self.auth_ms_total.saturating_add(diagnostic.auth_ms);
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.recorded = self.recorded.saturating_add(other.recorded);
+        self.succeeded = self.succeeded.saturating_add(other.succeeded);
+        self.failed = self.failed.saturating_add(other.failed);
+        self.timed_out = self.timed_out.saturating_add(other.timed_out);
+        self.cancelled = self.cancelled.saturating_add(other.cancelled);
+        self.stale = self.stale.saturating_add(other.stale);
+        self.invalidated = self.invalidated.saturating_add(other.invalidated);
+        self.punch_timeouts = self.punch_timeouts.saturating_add(other.punch_timeouts);
+        self.punch_ack_timeouts = self
+            .punch_ack_timeouts
+            .saturating_add(other.punch_ack_timeouts);
+        self.quic_connect_timeouts = self
+            .quic_connect_timeouts
+            .saturating_add(other.quic_connect_timeouts);
+        self.quic_handshake_timeouts = self
+            .quic_handshake_timeouts
+            .saturating_add(other.quic_handshake_timeouts);
+        self.authentication_timeouts = self
+            .authentication_timeouts
+            .saturating_add(other.authentication_timeouts);
+        self.adopted = self.adopted.saturating_add(other.adopted);
+        self.adoption_rejected = self
+            .adoption_rejected
+            .saturating_add(other.adoption_rejected);
+        self.path_restarts = self.path_restarts.saturating_add(other.path_restarts);
+        self.path_restarts_exhausted = self
+            .path_restarts_exhausted
+            .saturating_add(other.path_restarts_exhausted);
+        self.jittered_retries = self.jittered_retries.saturating_add(other.jittered_retries);
+        self.max_lanes = self.max_lanes.max(other.max_lanes);
+        self.punch_ms_total = self.punch_ms_total.saturating_add(other.punch_ms_total);
+        self.quic_ms_total = self.quic_ms_total.saturating_add(other.quic_ms_total);
+        self.auth_ms_total = self.auth_ms_total.saturating_add(other.auth_ms_total);
+    }
+}
+
+/// One observed network-path change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathChangeReason {
+    /// An interface address was added or removed.
+    AddressChanged,
+    /// An interface or route was lost.
+    InterfaceLost,
+    /// An interface or route returned.
+    InterfaceRestored,
+    /// The path still works but degraded.
+    Degraded,
+    /// The event source resynchronized after losing events.
+    Resynchronized,
+}
+
+impl PathChangeReason {
+    /// Stable lower-case label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AddressChanged => "address-changed",
+            Self::InterfaceLost => "interface-lost",
+            Self::InterfaceRestored => "interface-restored",
+            Self::Degraded => "degraded",
+            Self::Resynchronized => "resynchronized",
+        }
+    }
+}
+
+/// Result of feeding one network event to the manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathChangeSummary {
+    /// Reason derived from the event.
+    pub reason: PathChangeReason,
+    /// Peers whose in-flight attempt epoch was bumped.
+    pub peers: usize,
+    /// New epoch value applied to those peers.
+    pub epoch: u64,
+}
+
 /// Per-peer counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerCountersSnapshot {
@@ -979,6 +1392,10 @@ pub struct PeerCountersSnapshot {
     pub recovery_tickets_accepted: u64,
     /// Fresh recovery tickets rejected.
     pub recovery_tickets_rejected: u64,
+    /// OS network changes observed for this peer.
+    pub path_changes: u64,
+    /// Bounded attempt diagnostics aggregate.
+    pub attempt_summary: AttemptSummary,
     /// Reliable messages written to a session.
     pub reliable_sends: u64,
     /// Reliable messages rewritten after a session loss.
@@ -1042,6 +1459,12 @@ pub struct PeerSnapshot {
     pub strategy: Option<StrategySnapshot>,
     /// Retained events, oldest first.
     pub recent_events: Vec<PeerEventRecord>,
+    /// Bounded recent attempt diagnostics, oldest first.
+    pub recent_attempts: Vec<AttemptDiagnostic>,
+    /// Current path epoch; it moves when an OS network change is observed.
+    pub path_epoch: u64,
+    /// Last observed network change, if any.
+    pub last_path_change: Option<PathChangeReason>,
 }
 
 /// One application message accepted by the reliable receive path.
@@ -1137,6 +1560,10 @@ pub struct ManagerAggregateSnapshot {
     pub recovery_failures: u64,
     /// Attempt latency.
     pub latency: LatencySummary,
+    /// Commands rejected because a peer queue was full.
+    pub queue_rejections: u64,
+    /// Aggregated attempt diagnostics across all peers.
+    pub attempt_summary: AttemptSummary,
 }
 
 /// Manager-wide bounded snapshot.
@@ -1150,6 +1577,12 @@ pub struct PeerManagerSnapshot {
     pub connecting: usize,
     /// Peers in a failed state.
     pub failed: usize,
+    /// Attempts currently inside a connecting, racing or recovering loop.
+    pub active_attempts: u64,
+    /// Lanes currently in a connecting, racing or recovering loop.
+    pub active_lanes: usize,
+    /// Concurrency slots currently held by attempts or sessions.
+    pub attempt_slots_in_use: usize,
     /// Aggregate counters.
     pub aggregate: ManagerAggregateSnapshot,
     /// Round 13 aggregate connectivity snapshot.
@@ -1180,6 +1613,8 @@ struct PeerCounters {
     path_migration_failures: u64,
     recovery_tickets_accepted: u64,
     recovery_tickets_rejected: u64,
+    path_changes: u64,
+    attempt_summary: AttemptSummary,
     reliable_sends: u64,
     reliable_resends: u64,
     acknowledgements: u64,
@@ -1208,6 +1643,8 @@ impl PeerCounters {
             path_migration_failures: 0,
             recovery_tickets_accepted: 0,
             recovery_tickets_rejected: 0,
+            path_changes: 0,
+            attempt_summary: AttemptSummary::default(),
             reliable_sends: 0,
             reliable_resends: 0,
             acknowledgements: 0,
@@ -1236,6 +1673,8 @@ impl PeerCounters {
             path_migration_failures: self.path_migration_failures,
             recovery_tickets_accepted: self.recovery_tickets_accepted,
             recovery_tickets_rejected: self.recovery_tickets_rejected,
+            path_changes: self.path_changes,
+            attempt_summary: self.attempt_summary,
             reliable_sends: self.reliable_sends,
             reliable_resends: self.reliable_resends,
             acknowledgements: self.acknowledgements,
@@ -1252,6 +1691,12 @@ struct PeerRuntime {
     counters: PeerCounters,
     strategy: Option<StrategySnapshot>,
     events: VecDeque<PeerEventRecord>,
+    attempts: VecDeque<AttemptDiagnostic>,
+    last_path_change: Option<PathChangeReason>,
+    attempt_epoch: u64,
+    attempt_number: u8,
+    attempt_lanes: u8,
+    cancel_reason: Option<AttemptCancelReason>,
     command: Option<mpsc::Sender<PeerCommand>>,
     cancel: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
@@ -1266,6 +1711,12 @@ impl PeerRuntime {
             counters: PeerCounters::new(config.latency_samples),
             strategy: None,
             events: VecDeque::new(),
+            attempts: VecDeque::new(),
+            last_path_change: None,
+            attempt_epoch: 0,
+            attempt_number: 0,
+            attempt_lanes: 1,
+            cancel_reason: None,
             command: None,
             cancel: None,
             task: None,
@@ -1295,6 +1746,9 @@ struct PeerSlot {
     inbound: Mutex<InboundDedup>,
     runtime: Mutex<PeerRuntime>,
     event_capacity: usize,
+    attempt_capacity: usize,
+    path_epoch: watch::Sender<u64>,
+    recovery_notify: tokio::sync::Notify,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -1335,6 +1789,31 @@ impl PeerSlot {
         }
         runtime.events.push_back(PeerEventRecord { at_ms, event });
     }
+
+    fn push_attempt(&self, runtime: &mut PeerRuntime, diagnostic: AttemptDiagnostic) {
+        runtime.counters.attempt_summary.record(&diagnostic);
+        if self.attempt_capacity == 0 {
+            return;
+        }
+        if runtime.attempts.len() == self.attempt_capacity {
+            runtime.attempts.pop_front();
+        }
+        runtime.attempts.push_back(diagnostic);
+    }
+
+    fn path_epoch(&self) -> u64 {
+        *self.path_epoch.borrow()
+    }
+
+    fn bump_path_epoch(&self) -> u64 {
+        let next = self.path_epoch().wrapping_add(1);
+        let _ = self.path_epoch.send_replace(next);
+        next
+    }
+
+    fn subscribe_path(&self) -> watch::Receiver<u64> {
+        self.path_epoch.subscribe()
+    }
 }
 
 #[derive(Debug)]
@@ -1349,6 +1828,7 @@ struct Aggregate {
     recoveries: u64,
     recovery_successes: u64,
     recovery_failures: u64,
+    queue_rejections: u64,
     latency: LatencyWindow,
 }
 
@@ -1365,6 +1845,7 @@ impl Aggregate {
             recoveries: 0,
             recovery_successes: 0,
             recovery_failures: 0,
+            queue_rejections: 0,
             latency: LatencyWindow::new(latency_samples),
         }
     }
@@ -1381,6 +1862,8 @@ impl Aggregate {
             recoveries: self.recoveries,
             recovery_successes: self.recovery_successes,
             recovery_failures: self.recovery_failures,
+            queue_rejections: self.queue_rejections,
+            attempt_summary: AttemptSummary::default(),
             latency: self.latency.summary(),
         }
     }
@@ -1521,6 +2004,9 @@ impl PeerManager {
             runtime: Mutex::new(PeerRuntime::new(&self.inner.config)),
             _slot: permit,
             event_capacity: self.inner.config.peer_events,
+            attempt_capacity: self.inner.config.attempt_diagnostics,
+            path_epoch: watch::channel(0).0,
+            recovery_notify: tokio::sync::Notify::new(),
         });
         {
             let mut runtime = slot.lock();
@@ -1728,6 +2214,45 @@ impl PeerManager {
         }
     }
 
+    /// Feed an externally detected OS network change into in-flight attempts.
+    ///
+    /// The runtime does not watch OS interfaces by itself: an adapter or the
+    /// application polls a [`NetworkEventSource`](vecspear_transport::NetworkEventSource)
+    /// and forwards events here. Every non-terminal peer gets a new path epoch;
+    /// attempts that started on an older epoch are cancelled, their lanes are
+    /// aborted and a fresh authenticated ticket is required before the next
+    /// recovery attempt. The recovery generation is not changed, so replay and
+    /// generation checks keep working. Only the event kind is recorded, never
+    /// an address.
+    pub fn note_network_event(&self, event: NetworkEvent) -> PathChangeSummary {
+        let reason = path_change_reason(&event);
+        let peers = self.lock_peers();
+        let mut changed = 0usize;
+        let mut epoch = 0u64;
+        for slot in peers.values() {
+            let mut runtime = slot.lock();
+            if runtime.state.is_terminal() {
+                continue;
+            }
+            runtime.last_path_change = Some(reason);
+            runtime.counters.path_changes = runtime.counters.path_changes.saturating_add(1);
+            slot.push_event(
+                &mut runtime,
+                self.inner.now_ms(),
+                PeerEvent::PathInvalidated { reason },
+            );
+            // Bump while the runtime lock is held so adoption cannot observe
+            // the old epoch after this event.
+            epoch = slot.bump_path_epoch();
+            changed = changed.saturating_add(1);
+        }
+        PathChangeSummary {
+            reason,
+            peers: changed,
+            epoch,
+        }
+    }
+
     /// Feed an externally detected path change into a connected peer.
     ///
     /// The runtime does not watch OS interfaces. A platform adapter or the
@@ -1899,6 +2424,14 @@ impl PeerManager {
         Some(self.snapshot_slot(&slot))
     }
 
+    /// Bounded attempt diagnostics for one peer, oldest first.
+    pub fn attempt_diagnostics(&self, peer_id: DeviceId) -> Option<Vec<AttemptDiagnostic>> {
+        let slot = self.lock_peers().get(&peer_id).cloned()?;
+        let runtime = slot.lock();
+        let attempts: Vec<AttemptDiagnostic> = runtime.attempts.iter().copied().collect();
+        Some(attempts)
+    }
+
     /// Aggregate and per-peer snapshot.
     pub fn snapshot(&self) -> PeerManagerSnapshot {
         let slots: Vec<Arc<PeerSlot>> = self.lock_peers().values().cloned().collect();
@@ -1924,12 +2457,45 @@ impl PeerManager {
             .iter()
             .filter(|peer| matches!(peer.state, PeerState::Failed { .. }))
             .count();
+        let mut aggregate = self.inner.aggregate().snapshot();
+        for peer in &peers_detail {
+            aggregate
+                .attempt_summary
+                .merge(&peer.counters.attempt_summary);
+        }
+        let active_attempts = peers_detail
+            .iter()
+            .filter(|peer| {
+                matches!(
+                    peer.state,
+                    PeerState::Connecting { .. }
+                        | PeerState::Racing { .. }
+                        | PeerState::Recovering { .. }
+                )
+            })
+            .count() as u64;
+        let active_lanes = peers_detail
+            .iter()
+            .map(|peer| match peer.state {
+                PeerState::Racing { lanes, .. } => usize::from(lanes),
+                PeerState::Connecting { .. } | PeerState::Recovering { .. } => 1,
+                _ => 0,
+            })
+            .sum();
+        let attempt_slots_in_use = self
+            .inner
+            .config
+            .max_concurrent_attempts
+            .saturating_sub(self.inner.attempts.available_permits());
         PeerManagerSnapshot {
             peers: peers_detail.len(),
             connected,
             connecting,
             failed,
-            aggregate: self.inner.aggregate().snapshot(),
+            active_attempts,
+            active_lanes,
+            attempt_slots_in_use,
+            aggregate,
             connectivity: self.inner.metrics.snapshot(),
             pair_scheduling: self
                 .inner
@@ -1964,6 +2530,9 @@ impl PeerManager {
             nat,
             strategy: runtime.strategy,
             recent_events: runtime.events.iter().copied().collect(),
+            recent_attempts: runtime.attempts.iter().copied().collect(),
+            path_epoch: slot.path_epoch(),
+            last_path_change: runtime.last_path_change,
         }
     }
 
@@ -1983,7 +2552,11 @@ impl PeerManager {
         match timeout(self.inner.config.command_timeout, sender.send(command)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(PeerManagerError::ActorGone),
-            Err(_) => Err(PeerManagerError::CommandQueueFull),
+            Err(_) => {
+                let mut aggregate = self.inner.aggregate();
+                aggregate.queue_rejections = aggregate.queue_rejections.saturating_add(1);
+                Err(PeerManagerError::CommandQueueFull)
+            }
         }
     }
 
@@ -2015,6 +2588,10 @@ impl PeerManager {
         let (cancel, mut task, mut actor, command) = {
             let mut runtime = slot.lock();
             runtime.generation = runtime.generation.wrapping_add(1);
+            runtime.cancel_reason = Some(match final_state {
+                PeerState::Closed => AttemptCancelReason::Shutdown,
+                _ => AttemptCancelReason::Requested,
+            });
             (
                 runtime.cancel.take(),
                 runtime.task.take(),
@@ -2190,6 +2767,8 @@ fn accept_recovery_ticket(
                 inner.now_ms(),
                 PeerEvent::RecoveryTicketAccepted { generation: bound },
             );
+            drop(runtime);
+            slot.recovery_notify.notify_one();
             Ok(bound)
         }
         Err(error) => {
@@ -2206,6 +2785,111 @@ fn accept_recovery_ticket(
             Err(PeerManagerError::RecoveryTicket(error))
         }
     }
+}
+
+fn try_acquire_recovery_ticket(
+    inner: &PeerManagerInner,
+    slot: &PeerSlot,
+    generation: u64,
+    attempt: u8,
+    fresh_ticket: &mut Option<RecoveryTicketGrant>,
+) {
+    // Drain a bounded number of application-delivered fresh tickets.
+    // The channel itself bounds buffering; the app owns authentication.
+    {
+        let mut guard = slot
+            .recovery_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(receiver) = guard.as_mut() {
+            for _ in 0..8 {
+                match receiver.try_recv() {
+                    Ok(ticket) => {
+                        let _ = accept_recovery_ticket(inner, slot, generation, ticket);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        *guard = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if fresh_ticket.is_none() {
+        match inner
+            .recovery_tickets
+            .take(slot.peer_id, generation, unix_now())
+        {
+            Ok(Some(grant)) => {
+                slot.replace_ticket(grant.ticket().clone(), grant.verified().clone());
+                *fresh_ticket = Some(grant);
+                let mut runtime = slot.lock();
+                slot.push_event(
+                    &mut runtime,
+                    inner.now_ms(),
+                    PeerEvent::RecoveryTicketUsed { attempt },
+                );
+            }
+            Ok(None) => {}
+            Err(RecoveryTicketError::StaleGeneration { submitted, .. }) => {
+                inner.recovery_tickets.discard(slot.peer_id, submitted);
+                let mut runtime = slot.lock();
+                runtime.counters.recovery_tickets_rejected =
+                    runtime.counters.recovery_tickets_rejected.saturating_add(1);
+                slot.push_event(
+                    &mut runtime,
+                    inner.now_ms(),
+                    PeerEvent::RecoveryTicketRejected {
+                        reason: RecoveryTicketRejectReason::Stale,
+                    },
+                );
+            }
+            Err(error) => {
+                let mut runtime = slot.lock();
+                runtime.counters.recovery_tickets_rejected =
+                    runtime.counters.recovery_tickets_rejected.saturating_add(1);
+                slot.push_event(
+                    &mut runtime,
+                    inner.now_ms(),
+                    PeerEvent::RecoveryTicketRejected {
+                        reason: RecoveryTicketRejectReason::from(&error),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Fail recovery without another network attempt because no fresh ticket came.
+fn fail_recovery_ticket_unavailable(
+    inner: &PeerManagerInner,
+    slot: &PeerSlot,
+    generation: u64,
+    attempt: u8,
+) {
+    let mut runtime = slot.lock();
+    if runtime.generation != generation {
+        return;
+    }
+    runtime.counters.recovery_failures = runtime.counters.recovery_failures.saturating_add(1);
+    runtime.state = PeerState::Failed {
+        class: FailureClass::Timeout,
+    };
+    slot.push_event(
+        &mut runtime,
+        inner.now_ms(),
+        PeerEvent::RecoveryTicketUnavailable { attempt },
+    );
+    slot.push_event(
+        &mut runtime,
+        inner.now_ms(),
+        PeerEvent::RecoveryAbandoned {
+            class: FailureClass::Timeout,
+        },
+    );
+    let mut aggregate = inner.aggregate();
+    aggregate.recovery_failures = aggregate.recovery_failures.saturating_add(1);
 }
 
 fn snapshot_outbox(outbox: &Outbox) -> OutboxSnapshot {
@@ -2230,6 +2914,7 @@ fn node_config(
     slot: &PeerSlot,
     family: AddressFamily,
     strategy: &StrategyDecision,
+    phases: Option<mpsc::Sender<AttemptPhase>>,
 ) -> NodeConfig {
     let ip = match family {
         AddressFamily::Ipv4 => {
@@ -2252,6 +2937,7 @@ fn node_config(
     config.ticket_ttl = inner.config.ticket_ttl;
     config.replay = inner.config.replay.clone();
     config.pair_scheduler = inner.config.pair_scheduler.clone();
+    config.attempt_phases = phases;
     config
 }
 
@@ -2268,7 +2954,10 @@ fn record_attempt_started(
     if runtime.generation != generation
         || !matches!(
             runtime.state,
-            PeerState::Connecting { .. } | PeerState::Racing { .. } | PeerState::Recovering { .. }
+            PeerState::Connecting { .. }
+                | PeerState::Racing { .. }
+                | PeerState::Recovering { .. }
+                | PeerState::Reconnecting { .. }
         )
     {
         return false;
@@ -2394,7 +3083,9 @@ fn set_failed(slot: &PeerSlot, class: FailureClass, generation: u64) {
 
 fn record_cancelled(inner: &PeerManagerInner, slot: &PeerSlot, generation: u64) {
     let mut runtime = slot.lock();
-    if runtime.generation != generation {
+    // A stop request bumps the generation before waking the attempt loop; the
+    // stop reason distinguishes that intentional cancel from stale work.
+    if runtime.generation != generation && runtime.cancel_reason.is_none() {
         return;
     }
     runtime.state = PeerState::Cancelled;
@@ -2449,6 +3140,71 @@ enum RaceOutcome {
     Won,
     Failed,
     Stale,
+    Cancelled,
+    Invalidated,
+}
+
+type AttemptStopSender = watch::Sender<Option<AttemptCancelReason>>;
+type AttemptStopReceiver = watch::Receiver<Option<AttemptCancelReason>>;
+
+async fn wait_attempt_stop(stop: &mut AttemptStopReceiver) -> AttemptCancelReason {
+    loop {
+        if let Some(reason) = *stop.borrow_and_update() {
+            return reason;
+        }
+        if stop.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn stop_race_outcome(reason: AttemptCancelReason) -> RaceOutcome {
+    if reason == AttemptCancelReason::PathChanged {
+        RaceOutcome::Invalidated
+    } else {
+        RaceOutcome::Cancelled
+    }
+}
+
+fn signal_stop(stop: &AttemptStopSender, reason: AttemptCancelReason) {
+    let _ = stop.send(Some(reason));
+}
+
+/// Record a lane that authenticated but was not adopted.
+#[allow(clippy::too_many_arguments)]
+fn record_abandoned_session(
+    slot: &PeerSlot,
+    attempt: u8,
+    generation: u64,
+    path_epoch: u64,
+    lane: u8,
+    lanes: u8,
+    family: AddressFamily,
+    duration: Duration,
+    reason: AttemptCancelReason,
+) {
+    let outcome = if reason == AttemptCancelReason::PathChanged {
+        AttemptOutcome::Invalidated
+    } else {
+        AttemptOutcome::Cancelled
+    };
+    record_attempt(
+        slot,
+        attempt,
+        generation,
+        path_epoch,
+        Some(lane),
+        lanes,
+        Some(family),
+        outcome,
+        AttemptClassification {
+            stage: AttemptStage::Adoption,
+            ..AttemptClassification::default()
+        },
+        Some(reason),
+        None,
+        duration,
+    );
 }
 
 const RACE_SELECTION_MAGIC: &[u8] = b"VecSpear race selection v1";
@@ -2511,7 +3267,17 @@ async fn collect_tickets<T>(
     tickets
 }
 
-async fn await_race_selection(mut session: PeerSession, wait: Duration) -> Option<PeerSession> {
+enum RaceSelection {
+    Selected(Box<PeerSession>),
+    Cancelled,
+    Failed,
+}
+
+async fn await_race_selection(
+    mut session: PeerSession,
+    wait: Duration,
+    mut stop: AttemptStopReceiver,
+) -> RaceSelection {
     let deadline = Instant::now() + wait;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2521,19 +3287,30 @@ async fn await_race_selection(mut session: PeerSession, wait: Duration) -> Optio
                 session.close(0, "race selection timeout"),
             )
             .await;
-            return None;
+            return RaceSelection::Failed;
         }
-        match timeout(remaining, session.recv_frame()).await {
+        let frame = tokio::select! {
+            _ = wait_attempt_stop(&mut stop) => {
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    session.close(0, "race lost"),
+                )
+                .await;
+                return RaceSelection::Cancelled;
+            }
+            frame = timeout(remaining, session.recv_frame()) => frame,
+        };
+        match frame {
             Ok(Ok(Frame::Message(message))) => {
                 if parse_race_selection(&message).is_some() {
-                    return Some(session);
+                    return RaceSelection::Selected(Box::new(session));
                 }
                 let _ = timeout(
                     Duration::from_secs(1),
                     session.close(0, "unexpected race frame"),
                 )
                 .await;
-                return None;
+                return RaceSelection::Failed;
             }
             Ok(Ok(Frame::Ping(ping))) => {
                 if session
@@ -2541,11 +3318,11 @@ async fn await_race_selection(mut session: PeerSession, wait: Duration) -> Optio
                     .await
                     .is_err()
                 {
-                    return None;
+                    return RaceSelection::Failed;
                 }
             }
             Ok(Ok(Frame::Pong(_))) => {}
-            _ => return None,
+            _ => return RaceSelection::Failed,
         }
     }
 }
@@ -2560,6 +3337,11 @@ async fn coordinated_dial_lane(
     lane: u8,
     family: AddressFamily,
     attempt: u8,
+    generation: u64,
+    lanes: u8,
+    attempt_epoch: u64,
+    mut phase_rx: mpsc::Receiver<AttemptPhase>,
+    mut stop: AttemptStopReceiver,
 ) -> CoordinatedLane {
     let started = Instant::now();
     let duration_timeout = if family == AddressFamily::Ipv6 {
@@ -2567,14 +3349,72 @@ async fn coordinated_dial_lane(
     } else {
         inner.config.attempt_timeout
     };
-    let outcome = timeout(duration_timeout, node.connect(&accept_ticket)).await;
-    drop(permit);
-    let duration = started.elapsed();
-    let result = match outcome {
-        Ok(Ok(session)) => Ok(session),
-        Ok(Err(error)) => Err(error.failure_class()),
-        Err(_) => Err(FailureClass::Timeout),
+    let outcome = tokio::select! {
+        reason = wait_attempt_stop(&mut stop) => {
+            drop(permit);
+            let classification = cancellation_classification(
+                drain_phase(&mut phase_rx),
+                AttemptStage::QuicConnect,
+            );
+            record_interrupted_attempt(
+                &slot,
+                attempt,
+                generation,
+                attempt_epoch,
+
+                Some(lane),
+                lanes,
+                Some(family),
+                classification,
+                reason,
+                started.elapsed(),
+            );
+            return CoordinatedLane {
+                lane,
+                family,
+                duration: started.elapsed(),
+                result: Err(FailureClass::Cancelled),
+            };
+        }
+        outcome = timeout(duration_timeout, node.connect(&accept_ticket)) => {
+            drop(permit);
+            outcome
+        }
     };
+    let duration = started.elapsed();
+    let phase = drain_phase(&mut phase_rx);
+    let (result, classification, timed_out) = match outcome {
+        Ok(Ok(session)) => (Ok(session), AttemptClassification::default(), false),
+        Ok(Err(error)) => {
+            let classification = refine_with_phase(classify_node_error(&error), phase);
+            (Err(error.failure_class()), classification, false)
+        }
+        Err(_) => (
+            Err(FailureClass::Timeout),
+            deadline_classification(phase),
+            true,
+        ),
+    };
+    if result.is_err() {
+        record_attempt(
+            &slot,
+            attempt,
+            generation,
+            attempt_epoch,
+            Some(lane),
+            lanes,
+            Some(family),
+            if timed_out {
+                AttemptOutcome::TimedOut
+            } else {
+                AttemptOutcome::Failed
+            },
+            classification,
+            None,
+            None,
+            duration,
+        );
+    }
     record_attempt_finished(
         &inner,
         &slot,
@@ -2604,6 +3444,11 @@ async fn coordinated_accept_lane(
     lane: u8,
     family: AddressFamily,
     attempt: u8,
+    generation: u64,
+    lanes: u8,
+    attempt_epoch: u64,
+    mut phase_rx: mpsc::Receiver<AttemptPhase>,
+    mut stop: AttemptStopReceiver,
 ) -> CoordinatedLane {
     let started = Instant::now();
     let duration_timeout = if family == AddressFamily::Ipv6 {
@@ -2611,14 +3456,72 @@ async fn coordinated_accept_lane(
     } else {
         inner.config.attempt_timeout
     };
-    let outcome = timeout(duration_timeout, node.accept(&dial_ticket)).await;
-    drop(permit);
-    let duration = started.elapsed();
-    let result = match outcome {
-        Ok(Ok(session)) => Ok(session),
-        Ok(Err(error)) => Err(error.failure_class()),
-        Err(_) => Err(FailureClass::Timeout),
+    let outcome = tokio::select! {
+        reason = wait_attempt_stop(&mut stop) => {
+            drop(permit);
+            let classification = cancellation_classification(
+                drain_phase(&mut phase_rx),
+                AttemptStage::QuicConnect,
+            );
+            record_interrupted_attempt(
+                &slot,
+                attempt,
+                generation,
+                attempt_epoch,
+
+                Some(lane),
+                lanes,
+                Some(family),
+                classification,
+                reason,
+                started.elapsed(),
+            );
+            return CoordinatedLane {
+                lane,
+                family,
+                duration: started.elapsed(),
+                result: Err(FailureClass::Cancelled),
+            };
+        }
+        outcome = timeout(duration_timeout, node.accept(&dial_ticket)) => {
+            drop(permit);
+            outcome
+        }
     };
+    let duration = started.elapsed();
+    let phase = drain_phase(&mut phase_rx);
+    let (result, classification, timed_out) = match outcome {
+        Ok(Ok(session)) => (Ok(session), AttemptClassification::default(), false),
+        Ok(Err(error)) => {
+            let classification = refine_with_phase(classify_node_error(&error), phase);
+            (Err(error.failure_class()), classification, false)
+        }
+        Err(_) => (
+            Err(FailureClass::Timeout),
+            deadline_classification(phase),
+            true,
+        ),
+    };
+    if result.is_err() {
+        record_attempt(
+            &slot,
+            attempt,
+            generation,
+            attempt_epoch,
+            Some(lane),
+            lanes,
+            Some(family),
+            if timed_out {
+                AttemptOutcome::TimedOut
+            } else {
+                AttemptOutcome::Failed
+            },
+            classification,
+            None,
+            None,
+            duration,
+        );
+    }
     record_attempt_finished(
         &inner,
         &slot,
@@ -2638,11 +3541,74 @@ async fn coordinated_accept_lane(
     }
 }
 
+struct BoundLane {
+    lane: u8,
+    family: AddressFamily,
+    node: Node,
+    permit: OwnedSemaphorePermit,
+    started: Instant,
+    phase_rx: mpsc::Receiver<AttemptPhase>,
+}
+
+fn record_bound_lanes_interrupted(
+    slot: &PeerSlot,
+    attempt: u8,
+    generation: u64,
+    path_epoch: u64,
+    lanes: u8,
+    local: &[BoundLane],
+    reason: AttemptCancelReason,
+) {
+    for bound in local {
+        record_interrupted_attempt(
+            slot,
+            attempt,
+            generation,
+            path_epoch,
+            Some(bound.lane),
+            lanes,
+            Some(bound.family),
+            cancellation_classification(None, AttemptStage::Candidate),
+            reason,
+            bound.started.elapsed(),
+        );
+    }
+}
+
+/// Drain lanes after a stop signal; lanes record their own interrupted
+/// diagnostics, while a lane that already authenticated is closed here.
+async fn drain_coordinated_lanes(
+    slot: &PeerSlot,
+    set: &mut JoinSet<CoordinatedLane>,
+    attempt: u8,
+    generation: u64,
+    path_epoch: u64,
+    lanes: u8,
+    reason: AttemptCancelReason,
+) {
+    while let Some(joined) = set.join_next().await {
+        if let Ok(CoordinatedLane {
+            lane,
+            family,
+            duration,
+            result: Ok(session),
+            ..
+        }) = joined
+        {
+            session.close(0, "race cancelled").await;
+            record_abandoned_session(
+                slot, attempt, generation, path_epoch, lane, lanes, family, duration, reason,
+            );
+        }
+    }
+}
+
 /// Race several paired lanes and arbitrate exactly one adopted session.
 ///
 /// The dial side is the arbiter: the first authenticated dial lane sends a
 /// selection message on its session and adopts it. Accept lanes authenticate
 /// independently, then wait for that selection before exposing a session.
+#[allow(clippy::too_many_arguments)]
 async fn run_coordinated_race(
     inner: &Arc<PeerManagerInner>,
     slot: &Arc<PeerSlot>,
@@ -2650,7 +3616,9 @@ async fn run_coordinated_race(
     attempt: u8,
     generation: u64,
     peer_tickets: &mut mpsc::Receiver<RaceTicket>,
+    mut stop: AttemptStopReceiver,
 ) -> RaceOutcome {
+    let attempt_epoch = slot.lock().attempt_epoch;
     let candidates = slot.candidates();
     let has_ipv6 = candidates.iter().any(|c| c.addr.is_ipv6());
     let has_ipv4 = candidates.iter().any(|c| c.addr.is_ipv4());
@@ -2660,19 +3628,42 @@ async fn run_coordinated_race(
         return RaceOutcome::Failed;
     }
     let lane_count = plan.len().min(u8::MAX as usize) as u8;
+    {
+        let mut runtime = slot.lock();
+        if runtime.generation != generation {
+            return RaceOutcome::Stale;
+        }
+        runtime.attempt_lanes = lane_count;
+    }
     let race_started = Instant::now();
+    let (lane_stop_tx, lane_stop_rx) = watch::channel(None);
 
     if slot.mode == PeerMode::Accept {
-        let mut local: Vec<(u8, AddressFamily, Node, OwnedSemaphorePermit, Instant)> = Vec::new();
+        let mut local: Vec<BoundLane> = Vec::new();
         for (index, (family, _, _)) in plan.iter().enumerate() {
             let lane = index.min(u8::MAX as usize) as u8;
-            let permit = match Arc::clone(&inner.attempts).acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => break,
+            let permit = tokio::select! {
+                reason = wait_attempt_stop(&mut stop) => {
+                    record_bound_lanes_interrupted(slot, attempt, generation, attempt_epoch, lane_count, &local, reason);
+                    return stop_race_outcome(reason);
+                }
+                permit = Arc::clone(&inner.attempts).acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                },
             };
-            let config = node_config(inner, slot, *family, strategy);
+            let (phase_tx, phase_rx) = mpsc::channel(8);
+            let config = node_config(inner, slot, *family, strategy, Some(phase_tx));
             let started = Instant::now();
-            match Node::bind_with_metrics(config, Arc::clone(&inner.metrics)).await {
+            let bind = tokio::select! {
+                reason = wait_attempt_stop(&mut stop) => {
+                    drop(permit);
+                    record_bound_lanes_interrupted(slot, attempt, generation, attempt_epoch, lane_count, &local, reason);
+                    return stop_race_outcome(reason);
+                }
+                bind = Node::bind_with_metrics(config, Arc::clone(&inner.metrics)) => bind,
+            };
+            match bind {
                 Ok(node) => {
                     if let Some(sender) = &slot.race_tickets {
                         if sender
@@ -2680,13 +3671,31 @@ async fn run_coordinated_race(
                             .is_err()
                         {
                             drop(permit);
+                            let duration = started.elapsed();
                             record_attempt_finished(
                                 inner,
                                 slot,
                                 attempt,
                                 *family,
-                                started.elapsed(),
+                                duration,
                                 Err(FailureClass::Resource),
+                            );
+                            record_attempt(
+                                slot,
+                                attempt,
+                                generation,
+                                attempt_epoch,
+                                Some(lane),
+                                lane_count,
+                                Some(*family),
+                                AttemptOutcome::Failed,
+                                AttemptClassification {
+                                    stage: AttemptStage::Resource,
+                                    ..AttemptClassification::default()
+                                },
+                                None,
+                                None,
+                                duration,
                             );
                             continue;
                         }
@@ -2700,19 +3709,49 @@ async fn run_coordinated_race(
                         Some(lane_count),
                         generation,
                     ) {
-                        local.push((lane, *family, node, permit, started));
+                        local.push(BoundLane {
+                            lane,
+                            family: *family,
+                            node,
+                            permit,
+                            started,
+                            phase_rx,
+                        });
                     } else {
                         drop(permit);
                     }
                 }
                 Err(error) => {
                     drop(permit);
+                    let duration = started.elapsed();
+                    let mut classification = classify_node_error(&error);
+                    if classification.stage == AttemptStage::Other {
+                        classification.stage = AttemptStage::Candidate;
+                    }
+                    record_attempt(
+                        slot,
+                        attempt,
+                        generation,
+                        attempt_epoch,
+                        Some(lane),
+                        lane_count,
+                        Some(*family),
+                        if classification.timeout.is_some() {
+                            AttemptOutcome::TimedOut
+                        } else {
+                            AttemptOutcome::Failed
+                        },
+                        classification,
+                        None,
+                        None,
+                        duration,
+                    );
                     record_attempt_finished(
                         inner,
                         slot,
                         attempt,
                         *family,
-                        started.elapsed(),
+                        duration,
                         Err(error.failure_class()),
                     );
                 }
@@ -2721,27 +3760,63 @@ async fn run_coordinated_race(
         if local.is_empty() {
             return RaceOutcome::Failed;
         }
+        let tickets = tokio::select! {
+            reason = wait_attempt_stop(&mut stop) => {
+                record_bound_lanes_interrupted(slot, attempt, generation, attempt_epoch, lane_count, &local, reason);
+                return stop_race_outcome(reason);
+            }
+            tickets = collect_tickets(
+                peer_tickets,
+                local.len(),
+                inner.config.race_collect_timeout,
+            ) => tickets,
+        };
         let mut paired: Vec<Option<RaceTicket>> = (0..lane_count as usize).map(|_| None).collect();
-        for ticket in
-            collect_tickets(peer_tickets, local.len(), inner.config.race_collect_timeout).await
-        {
-            if let Some(slot) = paired.get_mut(ticket.lane as usize) {
-                if slot.is_none() {
-                    *slot = Some(ticket);
+        for ticket in tickets {
+            if let Some(entry) = paired.get_mut(ticket.lane as usize) {
+                if entry.is_none() {
+                    *entry = Some(ticket);
                 }
             }
         }
         let mut set = JoinSet::new();
-        for (lane, family, node, permit, _) in local {
-            let Some(dial_ticket) = paired[lane as usize].take() else {
+        for BoundLane {
+            lane,
+            family,
+            node,
+            permit,
+            started,
+            phase_rx,
+        } in local
+        {
+            let selected = paired.get_mut(lane as usize).and_then(Option::take);
+            let Some(dial_ticket) = selected else {
                 drop(node);
                 drop(permit);
+                let duration = started.elapsed();
+                record_attempt(
+                    slot,
+                    attempt,
+                    generation,
+                    attempt_epoch,
+                    Some(lane),
+                    lane_count,
+                    Some(family),
+                    AttemptOutcome::TimedOut,
+                    AttemptClassification {
+                        stage: AttemptStage::Candidate,
+                        ..AttemptClassification::default()
+                    },
+                    None,
+                    None,
+                    duration,
+                );
                 record_attempt_finished(
                     inner,
                     slot,
                     attempt,
                     family,
-                    Duration::ZERO,
+                    duration,
                     Err(FailureClass::Timeout),
                 );
                 continue;
@@ -2755,23 +3830,67 @@ async fn run_coordinated_race(
                 lane,
                 family,
                 attempt,
+                generation,
+                lane_count,
+                attempt_epoch,
+                phase_rx,
+                lane_stop_rx.clone(),
             ));
         }
         if set.is_empty() {
             return RaceOutcome::Failed;
         }
-        let mut readers: JoinSet<Option<(AddressFamily, PeerSession)>> = JoinSet::new();
+        let mut readers: JoinSet<(u8, AddressFamily, RaceSelection)> = JoinSet::new();
         loop {
             if set.is_empty() && readers.is_empty() {
                 return RaceOutcome::Failed;
             }
             tokio::select! {
+                reason = wait_attempt_stop(&mut stop) => {
+                    signal_stop(&lane_stop_tx, reason);
+                    drain_coordinated_lanes(slot, &mut set, attempt, generation, attempt_epoch, lane_count, reason).await;
+                    while let Some(joined) = readers.join_next().await {
+                        if let Ok((lane, family, selection)) = joined {
+                            match selection {
+                                RaceSelection::Selected(session) => {
+                                    session.close(0, "race cancelled").await;
+                                    record_abandoned_session(slot, attempt, generation, attempt_epoch, lane, lane_count, family, Duration::ZERO, reason);
+                                }
+                                RaceSelection::Cancelled => {
+                                    record_abandoned_session(slot, attempt, generation, attempt_epoch, lane, lane_count, family, Duration::ZERO, reason);
+                                }
+                                RaceSelection::Failed => {
+                                    record_attempt(
+                                        slot,
+                                        attempt,
+                                        generation,
+                                        attempt_epoch,
+
+                                        Some(lane),
+                                        lane_count,
+                                        Some(family),
+                                        AttemptOutcome::Failed,
+                                        AttemptClassification {
+                                            stage: AttemptStage::Adoption,
+                                            ..AttemptClassification::default()
+                                        },
+                                        None,
+                                        None,
+                                        Duration::ZERO,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return stop_race_outcome(reason);
+                }
                 joined = set.join_next(), if !set.is_empty() => {
                     match joined {
-                        Some(Ok(CoordinatedLane { family, result: Ok(session), .. })) => {
+                        Some(Ok(CoordinatedLane { lane, family, result: Ok(session), .. })) => {
                             let wait = inner.config.command_timeout;
+                            let lane_stop = lane_stop_rx.clone();
                             readers.spawn(async move {
-                                await_race_selection(session, wait).await.map(|session| (family, session))
+                                (lane, family, await_race_selection(session, wait, lane_stop).await)
                             });
                         }
                         Some(Ok(CoordinatedLane { family, duration, result: Err(class), .. })) => {
@@ -2786,31 +3905,80 @@ async fn run_coordinated_race(
                 }
                 selected = readers.join_next(), if !readers.is_empty() => {
                     match selected {
-                        Some(Ok(Some((family, session)))) => {
-                            set.abort_all();
-                            readers.abort_all();
-                            while let Some(other) = set.join_next().await {
-                                if let Ok(CoordinatedLane { family, duration, result, .. }) = other {
-                                    match result {
-                                        Ok(loser) => { loser.close(0, "race lost").await; record_race_lost(inner, slot, family, None, duration); }
-                                        Err(class) => record_race_lost(inner, slot, family, Some(class), duration),
+                        Some(Ok((lane, family, RaceSelection::Selected(session)))) => {
+                            signal_stop(&lane_stop_tx, AttemptCancelReason::RaceLost);
+                            drain_coordinated_lanes(slot, &mut set, attempt, generation, attempt_epoch, lane_count, AttemptCancelReason::RaceLost).await;
+                            while let Some(joined) = readers.join_next().await {
+                                if let Ok((lane, family, selection)) = joined {
+                                    match selection {
+                                        RaceSelection::Selected(session) => {
+                                            session.close(0, "race lost").await;
+                                            record_abandoned_session(slot, attempt, generation, attempt_epoch, lane, lane_count, family, Duration::ZERO, AttemptCancelReason::RaceLost);
+                                        }
+                                        RaceSelection::Cancelled => {
+                                            record_abandoned_session(slot, attempt, generation, attempt_epoch, lane, lane_count, family, Duration::ZERO, AttemptCancelReason::RaceLost);
+                                        }
+                                        RaceSelection::Failed => {
+                                            record_attempt(
+                                                slot,
+                                                attempt,
+                                                generation,
+                                                attempt_epoch,
+
+                                                Some(lane),
+                                                lane_count,
+                                                Some(family),
+                                                AttemptOutcome::Failed,
+                                                AttemptClassification {
+                                                    stage: AttemptStage::Adoption,
+                                                    ..AttemptClassification::default()
+                                                },
+                                                None,
+                                                None,
+                                                Duration::ZERO,
+                                            );
+                                        }
                                     }
                                 }
                             }
-                            while readers.join_next().await.is_some() {}
-                            if establish_session(inner, slot, session, family, generation) {
-                                record_race_finished(
-                                    inner,
-                                    slot,
-                                    family,
-                                    lane_count.saturating_sub(1),
-                                    race_started.elapsed(),
-                                );
-                                return RaceOutcome::Won;
+                            match establish_session(inner, slot, *session, family, generation, attempt, Some(lane), attempt_epoch) {
+                                Ok(()) => {
+                                    record_race_finished(
+                                        inner,
+                                        slot,
+                                        family,
+                                        lane_count.saturating_sub(1),
+                                        race_started.elapsed(),
+                                    );
+                                    return RaceOutcome::Won;
+                                }
+                                Err(AdoptionRejectReason::StalePath) => return RaceOutcome::Invalidated,
+                                Err(_) => return RaceOutcome::Stale,
                             }
-                            return RaceOutcome::Stale;
                         }
-                        Some(Ok(None)) => {}
+                        Some(Ok((lane, family, RaceSelection::Cancelled))) => {
+                            record_abandoned_session(slot, attempt, generation, attempt_epoch, lane, lane_count, family, Duration::ZERO, AttemptCancelReason::RaceLost);
+                        }
+                        Some(Ok((lane, family, RaceSelection::Failed))) => {
+                            record_attempt(
+                                slot,
+                                attempt,
+                                generation,
+                                attempt_epoch,
+
+                                Some(lane),
+                                lane_count,
+                                Some(family),
+                                AttemptOutcome::Failed,
+                                AttemptClassification {
+                                    stage: AttemptStage::Adoption,
+                                    ..AttemptClassification::default()
+                                },
+                                None,
+                                None,
+                                Duration::ZERO,
+                            );
+                        }
                         Some(Err(_)) => {}
                         None => {
                             if set.is_empty() {
@@ -2825,27 +3993,42 @@ async fn run_coordinated_race(
 
     // Dial side: collect the accept side's lane tickets, bind one node per
     // lane index, publish the matching lane ticket, then connect.
-    let accept_tickets = collect_tickets(
-        peer_tickets,
-        inner.config.max_race_lanes,
-        inner.config.race_collect_timeout,
-    )
-    .await;
+    let accept_tickets = tokio::select! {
+        reason = wait_attempt_stop(&mut stop) => return stop_race_outcome(reason),
+        tickets = collect_tickets(
+            peer_tickets,
+            inner.config.max_race_lanes,
+            inner.config.race_collect_timeout,
+        ) => tickets,
+    };
     if accept_tickets.is_empty() {
         return RaceOutcome::Failed;
     }
     let lanes = accept_tickets.len().min(u8::MAX as usize) as u8;
+    {
+        let mut runtime = slot.lock();
+        if runtime.generation != generation {
+            return RaceOutcome::Stale;
+        }
+        runtime.attempt_lanes = lanes;
+    }
     let mut set = JoinSet::new();
     for accept in accept_tickets {
         let lane = accept.lane;
         let Some(family) = ticket_family(&accept.ticket, &inner.config.candidate_policy) else {
             continue;
         };
-        let permit = match Arc::clone(&inner.attempts).acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => break,
+        let permit = tokio::select! {
+            reason = wait_attempt_stop(&mut stop) => {
+                signal_stop(&lane_stop_tx, reason);
+                drain_coordinated_lanes(slot, &mut set, attempt, generation, attempt_epoch, lanes, reason).await;
+                return stop_race_outcome(reason);
+            }
+            permit = Arc::clone(&inner.attempts).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
         };
-        let config = node_config(inner, slot, family, strategy);
         let started = Instant::now();
         if !record_attempt_started(
             inner,
@@ -2859,16 +4042,67 @@ async fn run_coordinated_race(
             drop(permit);
             continue;
         }
-        let node = match Node::bind_with_metrics(config, Arc::clone(&inner.metrics)).await {
+        let (phase_tx, mut phase_rx) = mpsc::channel(8);
+        let config = node_config(inner, slot, family, strategy, Some(phase_tx));
+        let node = tokio::select! {
+            reason = wait_attempt_stop(&mut stop) => {
+                drop(permit);
+                let classification = cancellation_classification(
+                    drain_phase(&mut phase_rx),
+                    AttemptStage::Candidate,
+                );
+                record_interrupted_attempt(
+                    slot,
+                    attempt,
+                    generation,
+                    attempt_epoch,
+
+                    Some(lane),
+                    lanes,
+                    Some(family),
+                    classification,
+                    reason,
+                    started.elapsed(),
+                );
+                signal_stop(&lane_stop_tx, reason);
+                drain_coordinated_lanes(slot, &mut set, attempt, generation, attempt_epoch, lanes, reason).await;
+                return stop_race_outcome(reason);
+            }
+            node = Node::bind_with_metrics(config, Arc::clone(&inner.metrics)) => node,
+        };
+        let node = match node {
             Ok(node) => node,
             Err(error) => {
                 drop(permit);
+                let duration = started.elapsed();
+                let mut classification = classify_node_error(&error);
+                if classification.stage == AttemptStage::Other {
+                    classification.stage = AttemptStage::Candidate;
+                }
+                record_attempt(
+                    slot,
+                    attempt,
+                    generation,
+                    attempt_epoch,
+                    Some(lane),
+                    lanes,
+                    Some(family),
+                    if classification.timeout.is_some() {
+                        AttemptOutcome::TimedOut
+                    } else {
+                        AttemptOutcome::Failed
+                    },
+                    classification,
+                    None,
+                    None,
+                    duration,
+                );
                 record_attempt_finished(
                     inner,
                     slot,
                     attempt,
                     family,
-                    started.elapsed(),
+                    duration,
                     Err(error.failure_class()),
                 );
                 continue;
@@ -2876,6 +4110,32 @@ async fn run_coordinated_race(
         };
         let Some(sender) = &slot.race_tickets else {
             drop(permit);
+            let duration = started.elapsed();
+            record_attempt(
+                slot,
+                attempt,
+                generation,
+                attempt_epoch,
+                Some(lane),
+                lanes,
+                Some(family),
+                AttemptOutcome::Failed,
+                AttemptClassification {
+                    stage: AttemptStage::Resource,
+                    ..AttemptClassification::default()
+                },
+                None,
+                None,
+                duration,
+            );
+            record_attempt_finished(
+                inner,
+                slot,
+                attempt,
+                family,
+                duration,
+                Err(FailureClass::Resource),
+            );
             return RaceOutcome::Failed;
         };
         if sender
@@ -2883,12 +4143,30 @@ async fn run_coordinated_race(
             .is_err()
         {
             drop(permit);
+            let duration = started.elapsed();
+            record_attempt(
+                slot,
+                attempt,
+                generation,
+                attempt_epoch,
+                Some(lane),
+                lanes,
+                Some(family),
+                AttemptOutcome::Failed,
+                AttemptClassification {
+                    stage: AttemptStage::Resource,
+                    ..AttemptClassification::default()
+                },
+                None,
+                None,
+                duration,
+            );
             record_attempt_finished(
                 inner,
                 slot,
                 attempt,
                 family,
-                started.elapsed(),
+                duration,
                 Err(FailureClass::Resource),
             );
             continue;
@@ -2902,64 +4180,97 @@ async fn run_coordinated_race(
             lane,
             family,
             attempt,
+            generation,
+            lanes,
+            attempt_epoch,
+            phase_rx,
+            lane_stop_rx.clone(),
         ));
     }
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(CoordinatedLane {
-                lane,
-                family,
-                duration,
-                result: Ok(mut session),
-            }) => {
-                if session
-                    .send_message(&race_selection_payload(lane))
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
-                set.abort_all();
-                while let Some(other) = set.join_next().await {
-                    if let Ok(CoordinatedLane {
-                        family,
-                        duration,
-                        result,
-                        ..
-                    }) = other
-                    {
-                        match result {
-                            Ok(loser) => {
-                                loser.close(0, "race lost").await;
-                                record_race_lost(inner, slot, family, None, duration);
+    loop {
+        if set.is_empty() {
+            return RaceOutcome::Failed;
+        }
+        tokio::select! {
+            reason = wait_attempt_stop(&mut stop) => {
+                signal_stop(&lane_stop_tx, reason);
+                drain_coordinated_lanes(slot, &mut set, attempt, generation, attempt_epoch, lanes, reason).await;
+                return stop_race_outcome(reason);
+            }
+            joined = set.join_next() => {
+                match joined {
+                    Some(Ok(CoordinatedLane { lane, family, duration, result: Ok(mut session) })) => {
+                        if session
+                            .send_message(&race_selection_payload(lane))
+                            .await
+                            .is_err()
+                        {
+                            record_attempt(
+                                slot,
+                                attempt,
+                                generation,
+                                attempt_epoch,
+
+                                Some(lane),
+                                lanes,
+                                Some(family),
+                                AttemptOutcome::Failed,
+                                AttemptClassification {
+                                    stage: AttemptStage::Adoption,
+                                    ..AttemptClassification::default()
+                                },
+                                None,
+                                None,
+                                duration,
+                            );
+                            continue;
+                        }
+                        signal_stop(&lane_stop_tx, AttemptCancelReason::RaceLost);
+                        while let Some(other) = set.join_next().await {
+                            if let Ok(CoordinatedLane { lane, family, duration, result }) = other {
+                                match result {
+                                    Ok(loser) => {
+                                        loser.close(0, "race lost").await;
+                                        record_race_lost(inner, slot, family, None, duration);
+                                        record_abandoned_session(slot, attempt, generation, attempt_epoch, lane, lanes, family, duration, AttemptCancelReason::RaceLost);
+                                    }
+                                    Err(class) => {
+                                        record_race_lost(inner, slot, family, Some(class), duration)
+                                    }
+                                }
                             }
-                            Err(class) => {
-                                record_race_lost(inner, slot, family, Some(class), duration)
+                        }
+                        match establish_session(inner, slot, session, family, generation, attempt, Some(lane), attempt_epoch) {
+                            Ok(()) => {
+                                record_race_finished(
+                                    inner,
+                                    slot,
+                                    family,
+                                    lanes.saturating_sub(1),
+                                    duration,
+                                );
+                                return RaceOutcome::Won;
                             }
+                            Err(AdoptionRejectReason::StalePath) => return RaceOutcome::Invalidated,
+                            Err(_) => return RaceOutcome::Stale,
+                        }
+                    }
+                    Some(Ok(CoordinatedLane { family, duration, result: Err(class), .. })) => {
+                        record_race_lost(inner, slot, family, Some(class), duration);
+                    }
+                    Some(Err(_)) | None => {
+                        if set.is_empty() {
+                            return RaceOutcome::Failed;
                         }
                     }
                 }
-                if establish_session(inner, slot, session, family, generation) {
-                    record_race_finished(inner, slot, family, lanes.saturating_sub(1), duration);
-                    return RaceOutcome::Won;
-                }
-                return RaceOutcome::Stale;
             }
-            Ok(CoordinatedLane {
-                family,
-                duration,
-                result: Err(class),
-                ..
-            }) => {
-                record_race_lost(inner, slot, family, Some(class), duration);
-            }
-            Err(_) => {}
         }
     }
-    RaceOutcome::Failed
 }
 
 struct LaneOutcome {
+    lane: u8,
     family: AddressFamily,
     duration: Duration,
     result: Result<PeerSession, FailureClass>,
@@ -2992,6 +4303,47 @@ fn lane_distribution(
     lanes
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn drain_lane_set(
+    inner: &Arc<PeerManagerInner>,
+    slot: &Arc<PeerSlot>,
+    set: &mut JoinSet<LaneOutcome>,
+    attempt: u8,
+    generation: u64,
+    path_epoch: u64,
+    lanes: u8,
+    reason: AttemptCancelReason,
+) {
+    while let Some(joined) = set.join_next().await {
+        let Ok(outcome) = joined else {
+            continue;
+        };
+        match outcome.result {
+            Ok(session) => {
+                session.close(0, "race lost").await;
+                record_race_lost(inner, slot, outcome.family, None, outcome.duration);
+                record_abandoned_session(
+                    slot,
+                    attempt,
+                    generation,
+                    path_epoch,
+                    outcome.lane,
+                    lanes,
+                    outcome.family,
+                    outcome.duration,
+                    reason,
+                );
+            }
+            Err(class) => {
+                if class != FailureClass::Cancelled {
+                    record_race_lost(inner, slot, outcome.family, Some(class), outcome.duration);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn race_attempt(
     inner: &Arc<PeerManagerInner>,
     slot: &Arc<PeerSlot>,
@@ -2999,6 +4351,8 @@ async fn race_attempt(
     attempt: u8,
     families: &FamilySelection,
     generation: u64,
+    attempt_epoch: u64,
+    mut stop: AttemptStopReceiver,
 ) -> RaceOutcome {
     let lanes = lane_distribution(families, inner.config.max_race_lanes);
     if lanes.is_empty() {
@@ -3015,6 +4369,7 @@ async fn race_attempt(
             attempt,
             lanes: lane_label,
         };
+        runtime.attempt_lanes = lane_label;
         slot.push_event(
             &mut runtime,
             inner.now_ms(),
@@ -3025,12 +4380,14 @@ async fn race_attempt(
         );
     }
 
+    let (lane_stop_tx, lane_stop_rx) = watch::channel::<Option<AttemptCancelReason>>(None);
     let mut set = JoinSet::new();
     for (family, lane, family_lanes) in lanes {
         let inner = Arc::clone(inner);
         let slot = Arc::clone(slot);
         let peer_ticket = slot.ticket().ticket;
         let strategy = *strategy;
+        let lane_stop = lane_stop_rx.clone();
         set.spawn(async move {
             race_lane(
                 inner,
@@ -3040,61 +4397,98 @@ async fn race_attempt(
                 family,
                 strategy,
                 generation,
+                attempt_epoch,
                 lane,
                 family_lanes,
+                lane_stop,
             )
             .await
         });
     }
 
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(LaneOutcome {
-                family,
-                duration,
-                result: Ok(session),
-            }) => {
-                set.abort_all();
-                while let Some(other) = set.join_next().await {
-                    if let Ok(LaneOutcome {
+    loop {
+        if set.is_empty() {
+            return RaceOutcome::Failed;
+        }
+        tokio::select! {
+            reason = wait_attempt_stop(&mut stop) => {
+                signal_stop(&lane_stop_tx, reason);
+                drain_lane_set(
+                    inner,
+                    slot,
+                    &mut set,
+                    attempt,
+                    generation,
+                    attempt_epoch,
+                    lane_label,
+                    reason,
+                )
+                .await;
+                return stop_race_outcome(reason);
+            }
+            joined = set.join_next() => {
+                match joined {
+                    Some(Ok(LaneOutcome {
+                        lane,
                         family,
                         duration,
-                        result,
-                    }) = other
-                    {
-                        match result {
-                            Ok(loser) => {
-                                loser.close(0, "race lost").await;
-                                record_race_lost(inner, slot, family, None, duration);
+                        result: Ok(session),
+                    })) => {
+                        signal_stop(&lane_stop_tx, AttemptCancelReason::RaceLost);
+                        drain_lane_set(
+                            inner,
+                            slot,
+                            &mut set,
+                            attempt,
+                            generation,
+                            attempt_epoch,
+                            lane_label,
+                            AttemptCancelReason::RaceLost,
+                        )
+                        .await;
+                        match establish_session(
+                            inner,
+                            slot,
+                            session,
+                            family,
+                            generation,
+                            attempt,
+                            Some(lane),
+                            attempt_epoch,
+                        ) {
+                            Ok(()) => {
+                                record_race_finished(
+                                    inner,
+                                    slot,
+                                    family,
+                                    lane_count.saturating_sub(1) as u8,
+                                    duration,
+                                );
+                                return RaceOutcome::Won;
                             }
-                            Err(class) => {
-                                record_race_lost(inner, slot, family, Some(class), duration)
+                            Err(AdoptionRejectReason::StalePath) => {
+                                return RaceOutcome::Invalidated
                             }
+                            Err(_) => return RaceOutcome::Stale,
+                        }
+                    }
+                    Some(Ok(LaneOutcome {
+                        family,
+                        duration,
+                        result: Err(class),
+                        ..
+                    })) => {
+                        record_race_lost(inner, slot, family, Some(class), duration);
+                    }
+                    Some(Err(_)) | None => {
+                        if set.is_empty() {
+                            return RaceOutcome::Failed;
                         }
                     }
                 }
-                if establish_session(inner, slot, session, family, generation) {
-                    record_race_finished(
-                        inner,
-                        slot,
-                        family,
-                        lane_count.saturating_sub(1) as u8,
-                        duration,
-                    );
-                    return RaceOutcome::Won;
-                }
-                return RaceOutcome::Stale;
             }
-            Ok(LaneOutcome {
-                family,
-                duration,
-                result: Err(class),
-            }) => record_race_lost(inner, slot, family, Some(class), duration),
-            Err(error) if error.is_cancelled() => {}
-            Err(_) => {}
         }
     }
-    RaceOutcome::Failed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3106,53 +4500,230 @@ async fn race_lane(
     family: AddressFamily,
     strategy: StrategyDecision,
     generation: u64,
+    attempt_epoch: u64,
     lane: usize,
     lanes: usize,
+    mut stop: AttemptStopReceiver,
 ) -> LaneOutcome {
     let started = Instant::now();
-    let permit = match Arc::clone(&inner.attempts).acquire_owned().await {
-        Ok(permit) => permit,
-        Err(_) => {
+    let lane_u8 = lane.min(u8::MAX as usize) as u8;
+    let lanes_u8 = lanes.min(u8::MAX as usize).max(1) as u8;
+    let permit = tokio::select! {
+        reason = wait_attempt_stop(&mut stop) => {
+            record_interrupted_attempt(
+                &slot,
+                attempt,
+                generation,
+                attempt_epoch,
+                Some(lane_u8),
+                lanes_u8,
+                Some(family),
+                cancellation_classification(None, AttemptStage::Resource),
+                reason,
+                started.elapsed(),
+            );
             return LaneOutcome {
+                lane: lane_u8,
                 family,
                 duration: started.elapsed(),
+                result: Err(FailureClass::Cancelled),
+            };
+        }
+        permit = Arc::clone(&inner.attempts).acquire_owned() => permit,
+    };
+    let permit = match permit {
+        Ok(permit) => permit,
+        Err(_) => {
+            let duration = started.elapsed();
+            record_attempt(
+                &slot,
+                attempt,
+                generation,
+                attempt_epoch,
+                Some(lane_u8),
+                lanes_u8,
+                Some(family),
+                AttemptOutcome::Failed,
+                AttemptClassification {
+                    stage: AttemptStage::Resource,
+                    ..AttemptClassification::default()
+                },
+                None,
+                None,
+                duration,
+            );
+            return LaneOutcome {
+                lane: lane_u8,
+                family,
+                duration,
                 result: Err(FailureClass::Other),
-            }
+            };
         }
     };
-    if slot.lock().generation != generation {
+    let (generation_current, epoch_current) = {
+        let runtime = slot.lock();
+        (
+            runtime.generation == generation,
+            slot.path_epoch() == attempt_epoch,
+        )
+    };
+    if !generation_current || !epoch_current {
         drop(permit);
+        let duration = started.elapsed();
+        let (outcome, reason, class) = if !generation_current {
+            (
+                AttemptOutcome::Stale,
+                AttemptCancelReason::Superseded,
+                FailureClass::Cancelled,
+            )
+        } else {
+            (
+                AttemptOutcome::Invalidated,
+                AttemptCancelReason::PathChanged,
+                FailureClass::Cancelled,
+            )
+        };
+        record_attempt(
+            &slot,
+            attempt,
+            generation,
+            attempt_epoch,
+            Some(lane_u8),
+            lanes_u8,
+            Some(family),
+            outcome,
+            cancellation_classification(None, AttemptStage::Candidate),
+            Some(reason),
+            None,
+            duration,
+        );
         return LaneOutcome {
+            lane: lane_u8,
             family,
-            duration: started.elapsed(),
-            result: Err(FailureClass::Cancelled),
+            duration,
+            result: Err(class),
         };
     }
-    let config = node_config(&inner, &slot, family, &strategy);
+    let (phase_tx, mut phase_rx) = mpsc::channel(8);
+    let config = node_config(&inner, &slot, family, &strategy, Some(phase_tx));
     if !record_attempt_started(
         &inner,
         &slot,
         attempt,
         family,
         &strategy,
-        Some(lanes.min(u8::MAX as usize) as u8),
+        Some(lanes_u8),
         generation,
     ) {
         drop(permit);
+        let duration = started.elapsed();
+        record_attempt(
+            &slot,
+            attempt,
+            generation,
+            attempt_epoch,
+            Some(lane_u8),
+            lanes_u8,
+            Some(family),
+            AttemptOutcome::Stale,
+            cancellation_classification(None, AttemptStage::Candidate),
+            Some(AttemptCancelReason::Superseded),
+            None,
+            duration,
+        );
         return LaneOutcome {
+            lane: lane_u8,
             family,
-            duration: started.elapsed(),
+            duration,
             result: Err(FailureClass::Cancelled),
         };
     }
-    let node = match Node::bind_with_metrics(config, Arc::clone(&inner.metrics)).await {
+    let mut path_rx = slot.subscribe_path();
+    let node = tokio::select! {
+        reason = wait_attempt_stop(&mut stop) => {
+            drop(permit);
+            let classification = cancellation_classification(
+                drain_phase(&mut phase_rx),
+                AttemptStage::Candidate,
+            );
+            record_interrupted_attempt(
+                &slot,
+                attempt,
+                generation,
+                attempt_epoch,
+                Some(lane_u8),
+                lanes_u8,
+                Some(family),
+                classification,
+                reason,
+                started.elapsed(),
+            );
+            return LaneOutcome {
+                lane: lane_u8,
+                family,
+                duration: started.elapsed(),
+                result: Err(FailureClass::Cancelled),
+            };
+        }
+        _ = wait_path_change(&mut path_rx, attempt_epoch) => {
+            drop(permit);
+            let classification = cancellation_classification(
+                drain_phase(&mut phase_rx),
+                AttemptStage::Candidate,
+            );
+            record_interrupted_attempt(
+                &slot,
+                attempt,
+                generation,
+                attempt_epoch,
+                Some(lane_u8),
+                lanes_u8,
+                Some(family),
+                classification,
+                AttemptCancelReason::PathChanged,
+                started.elapsed(),
+            );
+            return LaneOutcome {
+                lane: lane_u8,
+                family,
+                duration: started.elapsed(),
+                result: Err(FailureClass::Cancelled),
+            };
+        }
+        node = Node::bind_with_metrics(config, Arc::clone(&inner.metrics)) => node,
+    };
+    let node = match node {
         Ok(node) => node,
         Err(error) => {
             drop(permit);
             let duration = started.elapsed();
+            let mut classification = classify_node_error(&error);
+            if classification.stage == AttemptStage::Other {
+                classification.stage = AttemptStage::Candidate;
+            }
+            let outcome = if classification.timeout.is_some() {
+                AttemptOutcome::TimedOut
+            } else {
+                AttemptOutcome::Failed
+            };
+            record_attempt(
+                &slot,
+                attempt,
+                generation,
+                attempt_epoch,
+                Some(lane_u8),
+                lanes_u8,
+                Some(family),
+                outcome,
+                classification,
+                None,
+                None,
+                duration,
+            );
             let class = error.failure_class();
             record_attempt_finished(&inner, &slot, attempt, family, duration, Err(class));
             return LaneOutcome {
+                lane: lane_u8,
                 family,
                 duration,
                 result: Err(class),
@@ -3163,6 +4734,23 @@ async fn race_lane(
         if sender.try_send(node.ticket().clone()).is_err() {
             drop(permit);
             let duration = started.elapsed();
+            record_attempt(
+                &slot,
+                attempt,
+                generation,
+                attempt_epoch,
+                Some(lane_u8),
+                lanes_u8,
+                Some(family),
+                AttemptOutcome::Failed,
+                AttemptClassification {
+                    stage: AttemptStage::Resource,
+                    ..AttemptClassification::default()
+                },
+                None,
+                None,
+                duration,
+            );
             record_attempt_finished(
                 &inner,
                 &slot,
@@ -3172,6 +4760,7 @@ async fn race_lane(
                 Err(FailureClass::Resource),
             );
             return LaneOutcome {
+                lane: lane_u8,
                 family,
                 duration,
                 result: Err(FailureClass::Resource),
@@ -3183,17 +4772,78 @@ async fn race_lane(
     } else {
         inner.config.attempt_timeout
     };
-    let outcome = timeout(
-        duration_timeout,
-        node.connect_lane(&peer_ticket, lane, lanes),
-    )
-    .await;
-    drop(permit);
+    let outcome = tokio::select! {
+        reason = wait_attempt_stop(&mut stop) => {
+            drop(permit);
+            let classification = cancellation_classification(
+                drain_phase(&mut phase_rx),
+                AttemptStage::QuicConnect,
+            );
+            record_interrupted_attempt(
+                &slot,
+                attempt,
+                generation,
+                attempt_epoch,
+                Some(lane_u8),
+                lanes_u8,
+                Some(family),
+                classification,
+                reason,
+                started.elapsed(),
+            );
+            return LaneOutcome {
+                lane: lane_u8,
+                family,
+                duration: started.elapsed(),
+                result: Err(FailureClass::Cancelled),
+            };
+        }
+        _ = wait_path_change(&mut path_rx, attempt_epoch) => {
+            drop(permit);
+            let classification = cancellation_classification(
+                drain_phase(&mut phase_rx),
+                AttemptStage::QuicConnect,
+            );
+            record_interrupted_attempt(
+                &slot,
+                attempt,
+                generation,
+                attempt_epoch,
+                Some(lane_u8),
+                lanes_u8,
+                Some(family),
+                classification,
+                AttemptCancelReason::PathChanged,
+                started.elapsed(),
+            );
+            return LaneOutcome {
+                lane: lane_u8,
+                family,
+                duration: started.elapsed(),
+                result: Err(FailureClass::Cancelled),
+            };
+        }
+        outcome = timeout(
+            duration_timeout,
+            node.connect_lane(&peer_ticket, lane, lanes),
+        ) => {
+            drop(permit);
+            outcome
+        }
+    };
+    let phase = drain_phase(&mut phase_rx);
     let duration = started.elapsed();
-    let result = match outcome {
-        Ok(Ok(session)) => Ok(session),
-        Ok(Err(error)) => Err(error.failure_class()),
-        Err(_) => Err(FailureClass::Timeout),
+    let (result, classification, timed_out) = match outcome {
+        Ok(Ok(session)) => (Ok(session), AttemptClassification::default(), false),
+        Ok(Err(error)) => {
+            let classification = refine_with_phase(classify_node_error(&error), phase);
+            (Err(error.failure_class()), classification, false)
+        }
+        Err(_) => (
+            Err(FailureClass::Timeout),
+            deadline_classification(phase),
+            true,
+        ),
     };
     let class = result.as_ref().err().copied();
     record_attempt_finished(
@@ -3207,7 +4857,28 @@ async fn race_lane(
             None => Ok(()),
         },
     );
+    if result.is_err() {
+        record_attempt(
+            &slot,
+            attempt,
+            generation,
+            attempt_epoch,
+            Some(lane_u8),
+            lanes_u8,
+            Some(family),
+            if timed_out {
+                AttemptOutcome::TimedOut
+            } else {
+                AttemptOutcome::Failed
+            },
+            classification,
+            None,
+            None,
+            duration,
+        );
+    }
     LaneOutcome {
+        lane: lane_u8,
         family,
         duration,
         result,
@@ -3251,6 +4922,10 @@ async fn run_peer(
     });
     let mut last_class = FailureClass::Timeout;
     let mut fresh_ticket: Option<RecoveryTicketGrant> = None;
+    let mut fresh_required = false;
+    let mut path_rx = slot.subscribe_path();
+    let mut path_restarts = 0u8;
+    let mut path_invalidated = false;
     let mut effective_mode = slot.mode;
     let _ticket_cleanup = recovery.map(|_| RecoveryTicketCleanup {
         book: &inner.recovery_tickets,
@@ -3259,97 +4934,63 @@ async fn run_peer(
     });
     loop {
         attempt = attempt.saturating_add(1);
-        if recovery.is_some() {
-            // Drain a bounded number of application-delivered fresh tickets.
-            // The channel itself bounds buffering; the app owns authentication.
-            {
-                let mut guard = slot
-                    .recovery_tickets
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(receiver) = guard.as_mut() {
-                    for _ in 0..8 {
-                        match receiver.try_recv() {
-                            Ok(ticket) => {
-                                let _ = accept_recovery_ticket(&inner, &slot, generation, ticket);
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                *guard = None;
-                                break;
-                            }
-                        }
-                    }
-                }
+        let attempt_epoch = *path_rx.borrow();
+        {
+            let mut runtime = slot.lock();
+            if runtime.generation != generation {
+                return;
             }
-            if fresh_ticket.is_none() {
-                match inner
-                    .recovery_tickets
-                    .take(slot.peer_id, generation, unix_now())
-                {
-                    Ok(Some(grant)) => {
-                        slot.replace_ticket(grant.ticket().clone(), grant.verified().clone());
-                        fresh_ticket = Some(grant);
-                        let mut runtime = slot.lock();
-                        slot.push_event(
-                            &mut runtime,
-                            inner.now_ms(),
-                            PeerEvent::RecoveryTicketUsed { attempt },
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(RecoveryTicketError::StaleGeneration { submitted, .. }) => {
-                        inner.recovery_tickets.discard(slot.peer_id, submitted);
-                        let mut runtime = slot.lock();
-                        runtime.counters.recovery_tickets_rejected =
-                            runtime.counters.recovery_tickets_rejected.saturating_add(1);
-                        slot.push_event(
-                            &mut runtime,
-                            inner.now_ms(),
-                            PeerEvent::RecoveryTicketRejected {
-                                reason: RecoveryTicketRejectReason::Stale,
-                            },
-                        );
-                    }
-                    Err(error) => {
-                        let mut runtime = slot.lock();
-                        runtime.counters.recovery_tickets_rejected =
-                            runtime.counters.recovery_tickets_rejected.saturating_add(1);
-                        slot.push_event(
-                            &mut runtime,
-                            inner.now_ms(),
-                            PeerEvent::RecoveryTicketRejected {
-                                reason: RecoveryTicketRejectReason::from(&error),
-                            },
-                        );
-                    }
-                }
+            runtime.attempt_epoch = attempt_epoch;
+            runtime.attempt_number = attempt;
+            runtime.attempt_lanes = 1;
+        }
+        if recovery.is_some() {
+            try_acquire_recovery_ticket(&inner, &slot, generation, attempt, &mut fresh_ticket);
+            if fresh_ticket.is_some() {
+                fresh_required = false;
             }
             let stale_limit = inner.config.recovery.max_stale_ticket_attempts;
             if stale_limit > 0 && u32::from(attempt) > stale_limit && fresh_ticket.is_none() {
-                let mut runtime = slot.lock();
-                if runtime.generation == generation {
-                    runtime.counters.recovery_failures =
-                        runtime.counters.recovery_failures.saturating_add(1);
-                    runtime.state = PeerState::Failed {
-                        class: FailureClass::Timeout,
-                    };
-                    slot.push_event(
-                        &mut runtime,
-                        inner.now_ms(),
-                        PeerEvent::RecoveryTicketUnavailable { attempt },
-                    );
-                    slot.push_event(
-                        &mut runtime,
-                        inner.now_ms(),
-                        PeerEvent::RecoveryAbandoned {
-                            class: FailureClass::Timeout,
-                        },
-                    );
-                    let mut aggregate = inner.aggregate();
-                    aggregate.recovery_failures = aggregate.recovery_failures.saturating_add(1);
-                }
+                fail_recovery_ticket_unavailable(&inner, &slot, generation, attempt);
                 return;
+            }
+            if fresh_required && fresh_ticket.is_none() {
+                // The ticket issued for the old path was discarded. Wait a
+                // bounded number of backoff rounds for a newly authenticated
+                // ticket instead of retrying over the old path.
+                let wait_rounds = max_attempts.saturating_sub(u32::from(attempt)).max(1);
+                let mut waited = 0u32;
+                while fresh_ticket.is_none() && waited < wait_rounds {
+                    waited = waited.saturating_add(1);
+                    let delay = recovery.map_or(inner.config.retry_backoff, |run| {
+                        run.policy.backoff(u32::from(attempt.saturating_sub(1)))
+                    });
+                    let delay = jittered_delay(
+                        delay,
+                        inner.config.retry_jitter_permille,
+                        jitter_seed(slot.peer_id, generation, attempt, attempt_epoch),
+                    );
+                    tokio::select! {
+                        _ = &mut cancel => {
+                            record_cancelled(&inner, &slot, generation);
+                            return;
+                        }
+                        _ = slot.recovery_notify.notified() => {}
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    try_acquire_recovery_ticket(
+                        &inner,
+                        &slot,
+                        generation,
+                        attempt,
+                        &mut fresh_ticket,
+                    );
+                }
+                if fresh_ticket.is_none() {
+                    fail_recovery_ticket_unavailable(&inner, &slot, generation, attempt);
+                    return;
+                }
+                fresh_required = false;
             }
             effective_mode = recovery_mode(&inner, &slot, attempt);
             if effective_mode != slot.mode && attempt > 1 {
@@ -3372,8 +5013,9 @@ async fn run_peer(
             set_failed(&slot, FailureClass::NoCandidates, generation);
             return;
         }
-        if inner.config.race_families && slot.race_tickets.is_some() {
+        if !path_invalidated && inner.config.race_families && slot.race_tickets.is_some() {
             if let Some(peer_ticket_rx) = peer_race_tickets.as_mut() {
+                let (stop_tx, stop_rx) = watch::channel::<Option<AttemptCancelReason>>(None);
                 let race = run_coordinated_race(
                     &inner,
                     &slot,
@@ -3381,19 +5023,33 @@ async fn run_peer(
                     attempt,
                     generation,
                     peer_ticket_rx,
+                    stop_rx,
                 );
+                tokio::pin!(race);
                 let outcome = tokio::select! {
                     _ = &mut cancel => {
+                        signal_stop(&stop_tx, stop_reason(&slot));
+                        let _ = race.await;
                         record_cancelled(&inner, &slot, generation);
                         return;
                     }
-                    outcome = race => outcome,
+                    _ = wait_path_change(&mut path_rx, attempt_epoch) => {
+                        path_invalidated = true;
+                        signal_stop(&stop_tx, AttemptCancelReason::PathChanged);
+                        race.await
+                    }
+                    outcome = &mut race => outcome,
                 };
                 match outcome {
                     RaceOutcome::Won | RaceOutcome::Stale => return,
+                    RaceOutcome::Cancelled => {
+                        record_cancelled(&inner, &slot, generation);
+                        return;
+                    }
+                    RaceOutcome::Invalidated => path_invalidated = true,
                     RaceOutcome::Failed => {
                         last_class = FailureClass::Timeout;
-                        if recovery.is_none() {
+                        if recovery.is_none() && !path_invalidated {
                             set_failed(&slot, FailureClass::Timeout, generation);
                             return;
                         }
@@ -3401,25 +5057,48 @@ async fn run_peer(
                 }
             }
         }
-        if inner.config.race_families
+        if !path_invalidated
+            && inner.config.race_families
             && effective_mode == PeerMode::Dial
             && families.plan.as_slice().len() > 1
             && inner.config.max_race_lanes >= families.plan.as_slice().len()
         {
-            let race = race_attempt(&inner, &slot, &strategy, attempt, &families, generation);
+            let (stop_tx, stop_rx) = watch::channel::<Option<AttemptCancelReason>>(None);
+            let race = race_attempt(
+                &inner,
+                &slot,
+                &strategy,
+                attempt,
+                &families,
+                generation,
+                attempt_epoch,
+                stop_rx,
+            );
+            tokio::pin!(race);
             let outcome = tokio::select! {
                 _ = &mut cancel => {
-                    // Dropping the race future aborts every lane.
+                    signal_stop(&stop_tx, stop_reason(&slot));
+                    let _ = race.await;
                     record_cancelled(&inner, &slot, generation);
                     return;
                 }
-                outcome = race => outcome,
+                _ = wait_path_change(&mut path_rx, attempt_epoch) => {
+                    path_invalidated = true;
+                    signal_stop(&stop_tx, AttemptCancelReason::PathChanged);
+                    race.await
+                }
+                outcome = &mut race => outcome,
             };
             match outcome {
                 RaceOutcome::Won | RaceOutcome::Stale => return,
+                RaceOutcome::Cancelled => {
+                    record_cancelled(&inner, &slot, generation);
+                    return;
+                }
+                RaceOutcome::Invalidated => path_invalidated = true,
                 RaceOutcome::Failed => {}
             }
-        } else {
+        } else if !path_invalidated {
             let mut tried_ipv6 = false;
             for family in families.plan.as_slice() {
                 if *family == AddressFamily::Ipv4 && tried_ipv6 {
@@ -3450,18 +5129,88 @@ async fn run_peer(
                 } else {
                     inner.config.attempt_timeout
                 };
-                let config = node_config(&inner, &slot, *family, &strategy);
+                let (phase_tx, mut phase_rx) = mpsc::channel(8);
+                let config = node_config(&inner, &slot, *family, &strategy, Some(phase_tx));
                 let started = Instant::now();
                 if !record_attempt_started(
                     &inner, &slot, attempt, *family, &strategy, None, generation,
                 ) {
                     return;
                 }
-                let node = match Node::bind_with_metrics(config, Arc::clone(&inner.metrics)).await {
+                let node = tokio::select! {
+                    _ = &mut cancel => {
+                        drop(permit);
+                        let classification = cancellation_classification(
+                            drain_phase(&mut phase_rx),
+                            AttemptStage::Candidate,
+                        );
+                        record_interrupted_attempt(
+                            &slot,
+                            attempt,
+                            generation,
+                            attempt_epoch,
+
+                            None,
+                            1,
+                            Some(*family),
+                            classification,
+                            stop_reason(&slot),
+                            started.elapsed(),
+                        );
+                        record_cancelled(&inner, &slot, generation);
+                        return;
+                    }
+                    _ = wait_path_change(&mut path_rx, attempt_epoch) => {
+                        drop(permit);
+                        let classification = cancellation_classification(
+                            drain_phase(&mut phase_rx),
+                            AttemptStage::Candidate,
+                        );
+                        record_interrupted_attempt(
+                            &slot,
+                            attempt,
+                            generation,
+                            attempt_epoch,
+
+                            None,
+                            1,
+                            Some(*family),
+                            classification,
+                            AttemptCancelReason::PathChanged,
+                            started.elapsed(),
+                        );
+                        path_invalidated = true;
+                        break;
+                    }
+                    node = Node::bind_with_metrics(config, Arc::clone(&inner.metrics)) => node,
+                };
+                let node = match node {
                     Ok(node) => node,
                     Err(error) => {
                         drop(permit);
                         last_class = error.failure_class();
+                        let mut classification = classify_node_error(&error);
+                        if classification.stage == AttemptStage::Other {
+                            classification.stage = AttemptStage::Candidate;
+                        }
+                        record_attempt(
+                            &slot,
+                            attempt,
+                            generation,
+                            attempt_epoch,
+                            None,
+                            1,
+                            Some(*family),
+                            if classification.timeout.is_some() {
+                                AttemptOutcome::TimedOut
+                            } else {
+                                AttemptOutcome::Failed
+                            },
+                            classification,
+                            None,
+                            None,
+                            started.elapsed(),
+                        );
                         record_attempt_finished(
                             &inner,
                             &slot,
@@ -3476,6 +5225,23 @@ async fn run_peer(
                 if let Some(sender) = &slot.local_tickets {
                     if sender.try_send(node.ticket().clone()).is_err() {
                         drop(permit);
+                        record_attempt(
+                            &slot,
+                            attempt,
+                            generation,
+                            attempt_epoch,
+                            None,
+                            1,
+                            Some(*family),
+                            AttemptOutcome::Failed,
+                            AttemptClassification {
+                                stage: AttemptStage::Resource,
+                                ..AttemptClassification::default()
+                            },
+                            None,
+                            None,
+                            started.elapsed(),
+                        );
                         record_attempt_finished(
                             &inner,
                             &slot,
@@ -3492,8 +5258,47 @@ async fn run_peer(
                 let outcome = tokio::select! {
                     _ = &mut cancel => {
                         drop(permit);
+                        let classification = cancellation_classification(
+                            drain_phase(&mut phase_rx),
+                            AttemptStage::Other,
+                        );
+                        record_interrupted_attempt(
+                            &slot,
+                            attempt,
+                            generation,
+                            attempt_epoch,
+
+                            None,
+                            1,
+                            Some(*family),
+                            classification,
+                            stop_reason(&slot),
+                            started.elapsed(),
+                        );
                         record_cancelled(&inner, &slot, generation);
                         return;
+                    }
+                    _ = wait_path_change(&mut path_rx, attempt_epoch) => {
+                        drop(permit);
+                        let classification = cancellation_classification(
+                            drain_phase(&mut phase_rx),
+                            AttemptStage::Other,
+                        );
+                        record_interrupted_attempt(
+                            &slot,
+                            attempt,
+                            generation,
+                            attempt_epoch,
+
+                            None,
+                            1,
+                            Some(*family),
+                            classification,
+                            AttemptCancelReason::PathChanged,
+                            started.elapsed(),
+                        );
+                        path_invalidated = true;
+                        break;
                     }
                     result = timeout(duration_timeout, async {
                         match effective_mode {
@@ -3513,11 +5318,48 @@ async fn run_peer(
                             started.elapsed(),
                             Ok(()),
                         );
-                        let _ = establish_session(&inner, &slot, session, *family, generation);
-                        return;
+                        match establish_session(
+                            &inner,
+                            &slot,
+                            session,
+                            *family,
+                            generation,
+                            attempt,
+                            None,
+                            attempt_epoch,
+                        ) {
+                            Ok(()) => return,
+                            Err(AdoptionRejectReason::StalePath) => {
+                                path_invalidated = true;
+                                break;
+                            }
+                            Err(_) => return,
+                        }
                     }
                     Ok(Err(error)) => {
                         last_class = error.failure_class();
+                        let classification = refine_with_phase(
+                            classify_node_error(&error),
+                            drain_phase(&mut phase_rx),
+                        );
+                        record_attempt(
+                            &slot,
+                            attempt,
+                            generation,
+                            attempt_epoch,
+                            None,
+                            1,
+                            Some(*family),
+                            if classification.timeout.is_some() {
+                                AttemptOutcome::TimedOut
+                            } else {
+                                AttemptOutcome::Failed
+                            },
+                            classification,
+                            None,
+                            None,
+                            started.elapsed(),
+                        );
                         record_attempt_finished(
                             &inner,
                             &slot,
@@ -3529,6 +5371,21 @@ async fn run_peer(
                     }
                     Err(_) => {
                         last_class = FailureClass::Timeout;
+                        let classification = deadline_classification(drain_phase(&mut phase_rx));
+                        record_attempt(
+                            &slot,
+                            attempt,
+                            generation,
+                            attempt_epoch,
+                            None,
+                            1,
+                            Some(*family),
+                            AttemptOutcome::TimedOut,
+                            classification,
+                            None,
+                            None,
+                            started.elapsed(),
+                        );
                         record_attempt_finished(
                             &inner,
                             &slot,
@@ -3540,6 +5397,58 @@ async fn run_peer(
                     }
                 }
             }
+        }
+        if path_invalidated {
+            path_invalidated = false;
+            if u32::from(attempt) < max_attempts && path_restarts < inner.config.max_path_restarts {
+                path_restarts = path_restarts.saturating_add(1);
+                if let Some(grant) = fresh_ticket.take() {
+                    inner
+                        .recovery_tickets
+                        .discard(slot.peer_id, grant.generation());
+                }
+                if recovery.is_some() {
+                    fresh_required = true;
+                }
+                let delay = {
+                    let mut runtime = slot.lock();
+                    if runtime.generation != generation {
+                        return;
+                    }
+                    runtime.counters.attempt_summary.path_restarts = runtime
+                        .counters
+                        .attempt_summary
+                        .path_restarts
+                        .saturating_add(1);
+                    let base = recovery.map_or(inner.config.retry_backoff, |run| {
+                        run.policy.backoff(u32::from(attempt.saturating_sub(1)))
+                    });
+                    jittered_delay(
+                        base,
+                        inner.config.retry_jitter_permille,
+                        jitter_seed(slot.peer_id, generation, attempt, attempt_epoch),
+                    )
+                };
+                tokio::select! {
+                    _ = &mut cancel => {
+                        record_cancelled(&inner, &slot, generation);
+                        return;
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                continue;
+            }
+            {
+                let mut runtime = slot.lock();
+                if runtime.generation == generation {
+                    runtime.counters.attempt_summary.path_restarts_exhausted = runtime
+                        .counters
+                        .attempt_summary
+                        .path_restarts_exhausted
+                        .saturating_add(1);
+                }
+            }
+            last_class = FailureClass::Timeout;
         }
         if u32::from(attempt) >= max_attempts {
             match recovery {
@@ -3577,9 +5486,21 @@ async fn run_peer(
                 };
             }
             runtime.counters.reconnects = runtime.counters.reconnects.saturating_add(1);
-            let delay = recovery.map_or(inner.config.retry_backoff, |run| {
+            let base = recovery.map_or(inner.config.retry_backoff, |run| {
                 run.policy.backoff(u32::from(attempt.saturating_sub(1)))
             });
+            let delay = jittered_delay(
+                base,
+                inner.config.retry_jitter_permille,
+                jitter_seed(slot.peer_id, generation, attempt, attempt_epoch),
+            );
+            if delay != base {
+                runtime.counters.attempt_summary.jittered_retries = runtime
+                    .counters
+                    .attempt_summary
+                    .jittered_retries
+                    .saturating_add(1);
+            }
             slot.push_event(
                 &mut runtime,
                 inner.now_ms(),
@@ -3600,14 +5521,27 @@ async fn run_peer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn establish_session(
     inner: &Arc<PeerManagerInner>,
     slot: &Arc<PeerSlot>,
     session: PeerSession,
     family: AddressFamily,
     generation: u64,
-) -> bool {
+    attempt: u8,
+    lane: Option<u8>,
+    attempt_epoch: u64,
+) -> Result<(), AdoptionRejectReason> {
     let (command_tx, command_rx) = mpsc::channel(inner.config.command_capacity);
+    let session_metrics = session.metrics();
+    let duration_ms = session_metrics.total.as_millis().min(u128::from(u64::MAX)) as u64;
+    let punch_ms = session_metrics
+        .punch
+        .elapsed
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let quic_ms = session_metrics.quic.as_millis().min(u128::from(u64::MAX)) as u64;
+    let auth_ms = session_metrics.auth.as_millis().min(u128::from(u64::MAX)) as u64;
     let mut runtime = slot.lock();
     let recovery_attempt = if runtime.generation == generation {
         match runtime.state {
@@ -3617,7 +5551,11 @@ fn establish_session(
     } else {
         None
     };
-    let current = runtime.generation == generation
+    let generation_current = runtime.generation == generation;
+    let epoch_current =
+        slot.path_epoch() == attempt_epoch && runtime.attempt_epoch == attempt_epoch;
+    let current = generation_current
+        && epoch_current
         && matches!(
             runtime.state,
             PeerState::Connecting { .. } | PeerState::Racing { .. } | PeerState::Recovering { .. }
@@ -3631,12 +5569,83 @@ fn establish_session(
             inner.now_ms(),
             PeerEvent::StaleAttemptDiscarded { family },
         );
+        let (reason, outcome, cancel) = if !generation_current {
+            (
+                AdoptionRejectReason::StaleGeneration,
+                AttemptOutcome::Stale,
+                Some(AttemptCancelReason::Superseded),
+            )
+        } else if !epoch_current {
+            (
+                AdoptionRejectReason::StalePath,
+                AttemptOutcome::Invalidated,
+                Some(AttemptCancelReason::PathChanged),
+            )
+        } else {
+            (
+                AdoptionRejectReason::NotCurrent,
+                AttemptOutcome::Stale,
+                Some(AttemptCancelReason::Superseded),
+            )
+        };
+        let attempt_lanes = runtime.attempt_lanes.max(1);
+        slot.push_attempt(
+            &mut runtime,
+            AttemptDiagnostic {
+                peer_id: slot.peer_id,
+                attempt,
+                generation,
+                path_epoch: attempt_epoch,
+                lane,
+                lanes: attempt_lanes,
+                family: Some(family),
+                stage: AttemptStage::Adoption,
+                timeout: None,
+                punch_timeout: None,
+                punch_probes_sent: session_metrics.punch.probes_sent,
+                punch_probes_received: session_metrics.punch.probes_received,
+                punch_acks_received: session_metrics.punch.acks_received,
+                adoption: Some(Err(reason)),
+                cancel,
+                outcome,
+                duration_ms,
+                punch_ms,
+                quic_ms,
+                auth_ms,
+            },
+        );
         // Close off the async path; no mutex guard may cross an await.
         tokio::spawn(async move {
             session.close(0, "stale attempt").await;
         });
-        return false;
+        return Err(reason);
     }
+    let attempt_lanes = runtime.attempt_lanes.max(1);
+    slot.push_attempt(
+        &mut runtime,
+        AttemptDiagnostic {
+            peer_id: slot.peer_id,
+            attempt,
+            generation,
+            path_epoch: attempt_epoch,
+            lane,
+            lanes: attempt_lanes,
+            family: Some(family),
+            stage: AttemptStage::Adoption,
+            timeout: None,
+            punch_timeout: None,
+            punch_probes_sent: session_metrics.punch.probes_sent,
+            punch_probes_received: session_metrics.punch.probes_received,
+            punch_acks_received: session_metrics.punch.acks_received,
+            adoption: Some(Ok(())),
+            cancel: None,
+            outcome: AttemptOutcome::Succeeded,
+            duration_ms,
+            punch_ms,
+            quic_ms,
+            auth_ms,
+        },
+    );
     runtime.state = PeerState::Connected { family };
     runtime.command = Some(command_tx);
     runtime.counters.successes = runtime.counters.successes.saturating_add(1);
@@ -3677,7 +5686,7 @@ fn establish_session(
             aggregate.recovery_successes = aggregate.recovery_successes.saturating_add(1);
         }
     }
-    true
+    Ok(())
 }
 
 async fn session_actor(
@@ -4280,6 +6289,381 @@ fn begin_recovery(
     }
 }
 
+/// Classified terminal evidence for one attempt.
+#[derive(Debug, Clone, Copy)]
+struct AttemptClassification {
+    stage: AttemptStage,
+    timeout: Option<AttemptTimeout>,
+    punch_timeout: Option<PunchTimeoutClass>,
+    probes_sent: u32,
+    probes_received: u32,
+    acks_received: u32,
+}
+
+impl Default for AttemptClassification {
+    fn default() -> Self {
+        Self {
+            stage: AttemptStage::Other,
+            timeout: None,
+            punch_timeout: None,
+            probes_sent: 0,
+            probes_received: 0,
+            acks_received: 0,
+        }
+    }
+}
+
+fn classify_punch_timeout(class: PunchTimeoutClass) -> AttemptTimeout {
+    match class {
+        PunchTimeoutClass::ProbesSeenNoAck => AttemptTimeout::PunchAck,
+        PunchTimeoutClass::NoResponse | PunchTimeoutClass::UnverifiedTraffic => {
+            AttemptTimeout::Punch
+        }
+    }
+}
+
+/// Map a terminal node error to a non-secret phase and timeout kind.
+fn classify_node_error(error: &NodeError) -> AttemptClassification {
+    match error {
+        NodeError::Punch(PunchError::V3TimedOut {
+            class,
+            probes_sent,
+            probes_received,
+            acks_received,
+            ..
+        }) => AttemptClassification {
+            stage: if *class == PunchTimeoutClass::ProbesSeenNoAck {
+                AttemptStage::PunchAck
+            } else {
+                AttemptStage::Punch
+            },
+            timeout: Some(classify_punch_timeout(*class)),
+            punch_timeout: Some(*class),
+            probes_sent: *probes_sent,
+            probes_received: *probes_received,
+            acks_received: *acks_received,
+        },
+        NodeError::Punch(PunchError::TimedOut {
+            probes_sent,
+            probes_received,
+            acks_received,
+            ..
+        }) => AttemptClassification {
+            stage: if *acks_received == 0 && *probes_received > 0 {
+                AttemptStage::PunchAck
+            } else {
+                AttemptStage::Punch
+            },
+            timeout: Some(if *acks_received == 0 && *probes_received > 0 {
+                AttemptTimeout::PunchAck
+            } else {
+                AttemptTimeout::Punch
+            }),
+            punch_timeout: None,
+            probes_sent: *probes_sent,
+            probes_received: *probes_received,
+            acks_received: *acks_received,
+        },
+        NodeError::Punch(PunchError::NoCandidates) => AttemptClassification {
+            stage: AttemptStage::Candidate,
+            ..AttemptClassification::default()
+        },
+        NodeError::Punch(_) => AttemptClassification {
+            stage: AttemptStage::Punch,
+            ..AttemptClassification::default()
+        },
+        NodeError::Transport(TransportError::ConnectTimeout) => AttemptClassification {
+            stage: AttemptStage::QuicConnect,
+            timeout: Some(AttemptTimeout::QuicConnect),
+            ..AttemptClassification::default()
+        },
+        NodeError::Transport(TransportError::HandshakeTimeout) => AttemptClassification {
+            stage: AttemptStage::Authentication,
+            timeout: Some(AttemptTimeout::Authentication),
+            ..AttemptClassification::default()
+        },
+        NodeError::Transport(TransportError::Connection(_))
+        | NodeError::Transport(TransportError::Session(
+            vecspear_transport::session::SessionError::Connection(_),
+        )) => AttemptClassification {
+            stage: AttemptStage::QuicHandshake,
+            ..AttemptClassification::default()
+        },
+        NodeError::Transport(_) => AttemptClassification {
+            stage: AttemptStage::QuicConnect,
+            ..AttemptClassification::default()
+        },
+        NodeError::Session(_)
+        | NodeError::PeerProtocolError { .. }
+        | NodeError::UnexpectedFrame(_) => AttemptClassification {
+            stage: AttemptStage::Authentication,
+            ..AttemptClassification::default()
+        },
+        NodeError::Ticket(_) | NodeError::Replay(_) => AttemptClassification {
+            stage: AttemptStage::Ticket,
+            ..AttemptClassification::default()
+        },
+        NodeError::NoCandidates { .. } => AttemptClassification {
+            stage: AttemptStage::Candidate,
+            ..AttemptClassification::default()
+        },
+        _ => AttemptClassification::default(),
+    }
+}
+
+/// Refine an ambiguous failure with the furthest phase the attempt reported.
+fn refine_with_phase(
+    mut classification: AttemptClassification,
+    phase: Option<AttemptPhase>,
+) -> AttemptClassification {
+    let Some(phase) = phase else {
+        return classification;
+    };
+    if classification.timeout.is_some() {
+        return classification;
+    }
+    match phase {
+        AttemptPhase::PunchStarted => {
+            classification.stage = AttemptStage::Punch;
+        }
+        AttemptPhase::PunchAcknowledged | AttemptPhase::PunchCompleted => {
+            classification.stage = AttemptStage::QuicConnect;
+        }
+        AttemptPhase::QuicStarted => {
+            classification.stage = AttemptStage::QuicHandshake;
+        }
+        AttemptPhase::QuicConnected => {
+            classification.stage = AttemptStage::Authentication;
+        }
+        AttemptPhase::Authenticated
+        | AttemptPhase::TicketVerified
+        | AttemptPhase::CandidatePrepared => {}
+    }
+    classification
+}
+
+/// Classify a cancellation by the furthest phase the attempt reached.
+fn cancellation_classification(
+    phase: Option<AttemptPhase>,
+    fallback_stage: AttemptStage,
+) -> AttemptClassification {
+    let stage = match phase {
+        Some(AttemptPhase::TicketVerified) => AttemptStage::Ticket,
+        Some(AttemptPhase::CandidatePrepared) => AttemptStage::Candidate,
+        Some(AttemptPhase::PunchStarted) => AttemptStage::Punch,
+        Some(AttemptPhase::PunchAcknowledged | AttemptPhase::PunchCompleted) => {
+            AttemptStage::QuicConnect
+        }
+        Some(AttemptPhase::QuicStarted) => AttemptStage::QuicHandshake,
+        Some(AttemptPhase::QuicConnected) => AttemptStage::Authentication,
+        Some(AttemptPhase::Authenticated) => AttemptStage::Adoption,
+        None => fallback_stage,
+    };
+    AttemptClassification {
+        stage,
+        ..AttemptClassification::default()
+    }
+}
+
+/// Classify a manager-enforced outer attempt deadline by the furthest phase.
+fn deadline_classification(phase: Option<AttemptPhase>) -> AttemptClassification {
+    let (stage, timeout) = match phase {
+        Some(AttemptPhase::TicketVerified | AttemptPhase::CandidatePrepared) => {
+            (AttemptStage::QuicConnect, AttemptTimeout::QuicConnect)
+        }
+        Some(AttemptPhase::PunchStarted) => (AttemptStage::Punch, AttemptTimeout::Punch),
+        Some(AttemptPhase::PunchAcknowledged | AttemptPhase::PunchCompleted) => {
+            (AttemptStage::QuicConnect, AttemptTimeout::QuicConnect)
+        }
+        Some(AttemptPhase::QuicStarted) => {
+            (AttemptStage::QuicHandshake, AttemptTimeout::QuicHandshake)
+        }
+        Some(AttemptPhase::QuicConnected) => {
+            (AttemptStage::Authentication, AttemptTimeout::Authentication)
+        }
+        Some(AttemptPhase::Authenticated) => {
+            (AttemptStage::Adoption, AttemptTimeout::Authentication)
+        }
+        None => (AttemptStage::QuicHandshake, AttemptTimeout::QuicHandshake),
+    };
+    AttemptClassification {
+        stage,
+        timeout: Some(timeout),
+        ..AttemptClassification::default()
+    }
+}
+
+/// Record one cancellation or path invalidation with the slot's stop reason.
+#[allow(clippy::too_many_arguments)]
+fn record_interrupted_attempt(
+    slot: &PeerSlot,
+    attempt: u8,
+    generation: u64,
+    path_epoch: u64,
+    lane: Option<u8>,
+    lanes: u8,
+    family: Option<AddressFamily>,
+    classification: AttemptClassification,
+    cancel: AttemptCancelReason,
+    duration: Duration,
+) {
+    let mut runtime = slot.lock();
+    let outcome = if cancel == AttemptCancelReason::PathChanged {
+        AttemptOutcome::Invalidated
+    } else {
+        AttemptOutcome::Cancelled
+    };
+    let diagnostic = AttemptDiagnostic {
+        peer_id: slot.peer_id,
+        attempt,
+        generation,
+        path_epoch,
+        lane,
+        lanes,
+        family,
+        stage: classification.stage,
+        timeout: classification.timeout,
+        punch_timeout: classification.punch_timeout,
+        punch_probes_sent: classification.probes_sent,
+        punch_probes_received: classification.probes_received,
+        punch_acks_received: classification.acks_received,
+        adoption: None,
+        cancel: Some(cancel),
+        outcome,
+        duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
+        punch_ms: 0,
+        quic_ms: 0,
+        auth_ms: 0,
+    };
+    slot.push_attempt(&mut runtime, diagnostic);
+}
+
+fn stop_reason(slot: &PeerSlot) -> AttemptCancelReason {
+    slot.lock()
+        .cancel_reason
+        .unwrap_or(AttemptCancelReason::Requested)
+}
+
+/// Record one bounded attempt diagnostic. No I/O, no await, no address.
+#[allow(clippy::too_many_arguments)]
+fn record_attempt(
+    slot: &PeerSlot,
+    attempt: u8,
+    generation: u64,
+    path_epoch: u64,
+    lane: Option<u8>,
+    lanes: u8,
+    family: Option<AddressFamily>,
+    outcome: AttemptOutcome,
+    classification: AttemptClassification,
+    cancel: Option<AttemptCancelReason>,
+    adoption: Option<Result<(), AdoptionRejectReason>>,
+    duration: Duration,
+) {
+    let mut runtime = slot.lock();
+    let diagnostic = AttemptDiagnostic {
+        peer_id: slot.peer_id,
+        attempt,
+        generation,
+        path_epoch,
+        lane,
+        lanes,
+        family,
+        stage: classification.stage,
+        timeout: classification.timeout,
+        punch_timeout: classification.punch_timeout,
+        punch_probes_sent: classification.probes_sent,
+        punch_probes_received: classification.probes_received,
+        punch_acks_received: classification.acks_received,
+        adoption,
+        cancel,
+        outcome,
+        duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
+        punch_ms: 0,
+        quic_ms: 0,
+        auth_ms: 0,
+    };
+    slot.push_attempt(&mut runtime, diagnostic);
+}
+
+/// Map an OS network event to a non-address reason.
+fn path_change_reason(event: &NetworkEvent) -> PathChangeReason {
+    match event {
+        NetworkEvent::InterfaceUp { .. } => PathChangeReason::InterfaceRestored,
+        NetworkEvent::InterfaceDown { .. } => PathChangeReason::InterfaceLost,
+        NetworkEvent::AddressAdded { .. } | NetworkEvent::AddressRemoved { .. } => {
+            PathChangeReason::AddressChanged
+        }
+        NetworkEvent::AvailabilityChanged { available } => {
+            if *available {
+                PathChangeReason::InterfaceRestored
+            } else {
+                PathChangeReason::InterfaceLost
+            }
+        }
+        NetworkEvent::PathDegraded { .. } => PathChangeReason::Degraded,
+        NetworkEvent::Resynchronized { .. } => PathChangeReason::Resynchronized,
+    }
+}
+
+/// Wait until the path epoch differs from `epoch`, or forever if the slot is gone.
+async fn wait_path_change(rx: &mut watch::Receiver<u64>, epoch: u64) {
+    loop {
+        if *rx.borrow() != epoch {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = value;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministic jitter seed: peer id, generation, attempt and path epoch.
+fn jitter_seed(peer_id: DeviceId, generation: u64, attempt: u8, epoch: u64) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for byte in peer_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    splitmix64(
+        hash ^ generation.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(attempt).rotate_left(32)
+            ^ epoch.rotate_left(17),
+    )
+}
+
+/// Apply bounded symmetric jitter to a retry delay.
+fn jittered_delay(base: Duration, permille: u32, seed: u64) -> Duration {
+    if permille == 0 || base.is_zero() {
+        return base;
+    }
+    let permille = permille.min(MAX_RETRY_JITTER_PERMILLE);
+    let millis = base.as_millis().min(u128::from(u64::MAX)) as u64;
+    let span = millis.saturating_mul(u64::from(permille)) / 1000;
+    if span == 0 {
+        return base;
+    }
+    let offset = splitmix64(seed) % (span.saturating_mul(2).saturating_add(1));
+    Duration::from_millis(millis.saturating_sub(span).saturating_add(offset))
+}
+
+/// Furthest phase received on a bounded phase channel.
+fn drain_phase(rx: &mut mpsc::Receiver<AttemptPhase>) -> Option<AttemptPhase> {
+    let mut furthest: Option<AttemptPhase> = None;
+    while let Ok(phase) = rx.try_recv() {
+        furthest = Some(furthest.map_or(phase, |current| current.max(phase)));
+    }
+    furthest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4382,14 +6766,18 @@ mod tests {
                 runtime.generation = runtime.generation.wrapping_add(1);
                 old
             };
-            assert!(
-                !establish_session(
+            assert_eq!(
+                establish_session(
                     &manager.inner,
                     &slot,
                     session,
                     AddressFamily::Ipv4,
-                    old_generation
+                    old_generation,
+                    1,
+                    None,
+                    slot.path_epoch()
                 ),
+                Err(AdoptionRejectReason::StaleGeneration),
                 "stale session adopted in round {round}"
             );
             let runtime = slot.lock();
@@ -4402,6 +6790,257 @@ mod tests {
                 "stale session replaced the newer state in round {round}"
             );
         }
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stale_path_epoch_cannot_adopt_a_session() {
+        let config = PeerManagerConfig {
+            candidate_policy: CandidatePolicy::loopback_for_tests(),
+            ipv4_bind_ip: Some(Ipv4Addr::LOCALHOST),
+            max_peers: 1,
+            max_concurrent_attempts: 1,
+            command_timeout: Duration::from_secs(2),
+            ..PeerManagerConfig::default()
+        };
+        let manager = PeerManager::new(
+            NodeIdentity::from_key(vecspear_identity::DeviceKey::from_seed(&[19; 32])),
+            config,
+        )
+        .expect("manager");
+        let remote = Node::bind(loop_config(20)).await.expect("remote");
+        let peer_id = remote.device_id();
+        manager
+            .register(PeerRegistration::accept(peer_id, remote.ticket().clone()))
+            .expect("register");
+        let slot = manager.slot(peer_id).expect("slot");
+
+        for round in 0..10u64 {
+            let dialer = Node::bind(loop_config(21)).await.expect("dialer");
+            let listener = Node::bind(loop_config(22)).await.expect("listener");
+            let dialer_ticket = dialer.ticket().clone();
+            let listener_ticket = listener.ticket().clone();
+            let accept = tokio::spawn(async move { listener.accept(&dialer_ticket).await });
+            let session = dialer.connect(&listener_ticket).await.expect("session");
+            let _accepted = accept.await.expect("join").expect("accept");
+
+            let epoch = slot.path_epoch();
+            let mut runtime = slot.lock();
+            runtime.state = PeerState::Recovering { attempt: 1 };
+            runtime.attempt_epoch = epoch;
+            runtime.attempt_number = 1;
+            let generation = runtime.generation;
+            drop(runtime);
+            slot.bump_path_epoch();
+            assert_eq!(
+                establish_session(
+                    &manager.inner,
+                    &slot,
+                    session,
+                    AddressFamily::Ipv4,
+                    generation,
+                    1,
+                    None,
+                    epoch
+                ),
+                Err(AdoptionRejectReason::StalePath),
+                "session from a stale path was adopted in round {round}"
+            );
+            let runtime = slot.lock();
+            assert!(runtime.attempts.iter().rev().any(|diagnostic| {
+                diagnostic.adoption == Some(Err(AdoptionRejectReason::StalePath))
+            }));
+            assert!(
+                !matches!(runtime.state, PeerState::Connected { .. }),
+                "stale path replaced the newer state in round {round}"
+            );
+        }
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn select_observes_path_change() {
+        let (tx, mut rx) = watch::channel(0u64);
+        let epoch = *rx.borrow();
+        let bump = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send_replace(1);
+        });
+        let outcome = tokio::select! {
+            _ = wait_path_change(&mut rx, epoch) => "path",
+            _ = tokio::time::sleep(Duration::from_secs(5)) => "timeout",
+        };
+        assert_eq!(outcome, "path");
+        bump.await.expect("bump");
+    }
+
+    #[tokio::test]
+    async fn wait_path_change_observes_epoch_bumps() {
+        let (tx, mut rx) = watch::channel(0u64);
+        let waiter = tokio::spawn(async move { wait_path_change(&mut rx, 0).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send_replace(1);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("wait did not observe the bump")
+            .expect("join");
+    }
+
+    #[test]
+    fn punch_and_quic_timeouts_stay_distinct() {
+        assert_eq!(
+            classify_punch_timeout(PunchTimeoutClass::NoResponse),
+            AttemptTimeout::Punch
+        );
+        assert_eq!(
+            classify_punch_timeout(PunchTimeoutClass::ProbesSeenNoAck),
+            AttemptTimeout::PunchAck
+        );
+        assert_eq!(
+            classify_punch_timeout(PunchTimeoutClass::UnverifiedTraffic),
+            AttemptTimeout::Punch
+        );
+
+        let handshake =
+            classify_node_error(&NodeError::Transport(TransportError::HandshakeTimeout));
+        assert_eq!(handshake.stage, AttemptStage::Authentication);
+        assert_eq!(handshake.timeout, Some(AttemptTimeout::Authentication));
+
+        let connect = classify_node_error(&NodeError::Transport(TransportError::ConnectTimeout));
+        assert_eq!(connect.stage, AttemptStage::QuicConnect);
+        assert_eq!(connect.timeout, Some(AttemptTimeout::QuicConnect));
+    }
+
+    #[test]
+    fn phase_refinement_never_overrides_a_known_timeout() {
+        let known = AttemptClassification {
+            stage: AttemptStage::Punch,
+            timeout: Some(AttemptTimeout::Punch),
+            ..AttemptClassification::default()
+        };
+        let refined = refine_with_phase(known, Some(AttemptPhase::Authenticated));
+        assert_eq!(refined.stage, AttemptStage::Punch);
+        assert_eq!(refined.timeout, Some(AttemptTimeout::Punch));
+
+        let ambiguous = AttemptClassification::default();
+        assert_eq!(
+            refine_with_phase(ambiguous, Some(AttemptPhase::PunchStarted)).stage,
+            AttemptStage::Punch
+        );
+        assert_eq!(
+            refine_with_phase(ambiguous, Some(AttemptPhase::QuicStarted)).stage,
+            AttemptStage::QuicHandshake
+        );
+    }
+
+    #[test]
+    fn jitter_is_bounded_and_decorrelated() {
+        let base = Duration::from_millis(1_000);
+        let mut distinct = std::collections::BTreeSet::new();
+        for attempt in 0..8u8 {
+            for peer_seed in 0..8u8 {
+                let peer = vecspear_identity::DeviceKey::from_seed(&[peer_seed; 32]).device_id();
+                let seed = jitter_seed(peer, 7, attempt, 3);
+                let delay = jittered_delay(base, 200, seed);
+                assert!(
+                    delay >= Duration::from_millis(800) && delay <= Duration::from_millis(1_200),
+                    "delay {delay:?} outside ±20%"
+                );
+                distinct.insert(delay);
+            }
+        }
+        assert!(distinct.len() > 1, "jitter did not decorrelate");
+        assert_eq!(
+            jittered_delay(base, 0, 1),
+            base,
+            "zero jitter must preserve the base delay"
+        );
+    }
+
+    #[test]
+    fn attempt_summary_counts_terminal_paths() {
+        let peer = vecspear_identity::DeviceKey::from_seed(&[3; 32]).device_id();
+        let mut summary = AttemptSummary::default();
+        let diagnostic = AttemptDiagnostic {
+            peer_id: peer,
+            attempt: 1,
+            generation: 2,
+            path_epoch: 3,
+            lane: Some(0),
+            lanes: 2,
+            family: Some(AddressFamily::Ipv4),
+            stage: AttemptStage::QuicHandshake,
+            timeout: Some(AttemptTimeout::QuicHandshake),
+            punch_timeout: None,
+            punch_probes_sent: 4,
+            punch_probes_received: 2,
+            punch_acks_received: 1,
+            adoption: Some(Err(AdoptionRejectReason::StalePath)),
+            cancel: None,
+            outcome: AttemptOutcome::TimedOut,
+            duration_ms: 10,
+            punch_ms: 3,
+            quic_ms: 5,
+            auth_ms: 2,
+        };
+        summary.record(&diagnostic);
+        assert_eq!(summary.recorded, 1);
+        assert_eq!(summary.timed_out, 1);
+        assert_eq!(summary.quic_handshake_timeouts, 1);
+        assert_eq!(summary.adoption_rejected, 1);
+        assert_eq!(summary.max_lanes, 2);
+        assert_eq!(summary.punch_ms_total, 3);
+
+        let mut merged = AttemptSummary::default();
+        merged.merge(&summary);
+        assert_eq!(merged.recorded, 1);
+        assert_eq!(merged.quic_ms_total, 5);
+    }
+
+    #[test]
+    fn availability_changes_map_to_path_reasons() {
+        assert_eq!(
+            path_change_reason(&NetworkEvent::AvailabilityChanged { available: false }),
+            PathChangeReason::InterfaceLost
+        );
+        assert_eq!(
+            path_change_reason(&NetworkEvent::AvailabilityChanged { available: true }),
+            PathChangeReason::InterfaceRestored
+        );
+    }
+
+    #[tokio::test]
+    async fn path_epoch_bumps_once_per_event_and_is_monotonic() {
+        let manager = PeerManager::new(
+            NodeIdentity::from_key(vecspear_identity::DeviceKey::from_seed(&[21; 32])),
+            PeerManagerConfig {
+                candidate_policy: CandidatePolicy::loopback_for_tests(),
+                ipv4_bind_ip: Some(Ipv4Addr::LOCALHOST),
+                ..PeerManagerConfig::default()
+            },
+        )
+        .expect("manager");
+        let remote_config = loop_config(22);
+        let remote = Node::bind(remote_config).await.expect("remote");
+        let peer_id = remote.device_id();
+        manager
+            .register(PeerRegistration::accept(peer_id, remote.ticket().clone()))
+            .expect("register");
+
+        let first =
+            manager.note_network_event(NetworkEvent::AvailabilityChanged { available: false });
+        assert_eq!(first.peers, 1);
+        let second =
+            manager.note_network_event(NetworkEvent::AvailabilityChanged { available: true });
+        assert_eq!(second.peers, 1);
+        assert!(second.epoch > first.epoch);
+        let snapshot = manager.peer_snapshot(peer_id).expect("snapshot");
+        assert_eq!(snapshot.path_epoch, second.epoch);
+        assert_eq!(
+            snapshot.last_path_change,
+            Some(PathChangeReason::InterfaceRestored)
+        );
+        assert_eq!(snapshot.counters.path_changes, 2);
         manager.shutdown().await;
     }
 }
